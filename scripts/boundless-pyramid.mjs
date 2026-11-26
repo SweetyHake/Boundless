@@ -957,7 +957,10 @@ export const pyramidMethods = {
       this.wallEditor.syncViewport(false, stableVp);
       this.layerEditors.syncViewport(false, stableVp);
     }
-    if (this.lightBatch.useDepthTexture || this.activeOverlays.size > 0 || this.visibleLevelLayers.length > 1 || this._hasMultiElevationDepth()) {
+    if (this._macroRoofDepthActive && this.lightBatch?.bakedRoofRepeat) {
+      this._syncMacroRoofDepthMeshes?.(stableVp);
+    }
+    if (this.lightBatch.useDepthTexture || this.activeOverlays.size > 0 || this.visibleLevelLayers.length > 1 || this._hasMultiElevationDepth() || this._macroRoofDepthActive) {
       // Set renderDirty directly without also raising _depthDirty (avoids rendering CanvasDepthMask twice on consecutive frames!)
       if (canvas.masks?.depth) canvas.masks.depth.renderDirty = true;
       else this._depthDirty = true;

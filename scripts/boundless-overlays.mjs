@@ -78,7 +78,157 @@ function resolveOcclusionMode(modeSpec, fallback = CONST.OCCLUSION_MODES.NONE) {
   return fallback;
 }
 
+const NOOP_RENDER = function () {};
+
 export const overlayMethods = {
+  _clearMacroRoofDepthMeshes() {
+    const list = this._macroRoofDepthMeshes;
+    const wasActive = Boolean(this._macroRoofDepthActive);
+    this._macroRoofDepthActive = false;
+    this._macroRoofDepthKey = "";
+    if (!list?.length) {
+      if (wasActive) this._markDepthDirty?.({ elev: true, syncElev: true });
+      return;
+    }
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i];
+      if (!m) continue;
+      m.parent?.removeChild?.(m);
+      try {
+        if (!m.destroyed) {
+          m.texture = PIXI.Texture.EMPTY;
+          m.destroy();
+        }
+      } catch {}
+    }
+    this._macroRoofDepthMeshes = [];
+    if (wasActive) this._markDepthDirty?.({ elev: true, syncElev: true });
+  },
+
+  _syncMacroRoofDepthMeshes(vp = null) {
+    const lb = this.lightBatch;
+    const PrimarySpriteMeshCls = globalThis.foundry?.canvas?.primary?.PrimarySpriteMesh;
+    const PrimaryCanvasGroup = globalThis.foundry?.canvas?.groups?.PrimaryCanvasGroup;
+    const want = Boolean(
+      this.active &&
+      lb?.useBakedRoofMask &&
+      isTextureUsable(lb.bakedRoofMask) &&
+      Number.isFinite(lb.bakedRoofElevation) &&
+      PrimarySpriteMeshCls &&
+      globalThis.canvas?.primary
+    );
+    if (!want) {
+      if (this._macroRoofDepthMeshes?.length) {
+        let hidAny = false;
+        for (let i = 0; i < this._macroRoofDepthMeshes.length; i++) {
+          const m = this._macroRoofDepthMeshes[i];
+          if (m && !m.destroyed && m.visible) {
+            m.visible = false;
+            hidAny = true;
+          }
+        }
+        if (hidAny || this._macroRoofDepthActive) {
+          this._macroRoofDepthActive = false;
+          this._macroRoofDepthKey = "";
+          this._markDepthDirty?.({ elev: true, syncElev: true });
+        }
+      } else {
+        this._macroRoofDepthActive = false;
+        this._macroRoofDepthKey = "";
+      }
+      return;
+    }
+
+    const rt = lb.bakedRoofMask;
+    const ox = lb.bakedRoofOrigin[0] || 0;
+    const oy = lb.bakedRoofOrigin[1] || 0;
+    const rw = Math.max(1, lb.bakedRoofRegion[0] || 100000);
+    const rh = Math.max(1, lb.bakedRoofRegion[1] || 100000);
+    const elev = lb.bakedRoofElevation;
+    const repeat = Boolean(lb.bakedRoofRepeat);
+
+    const rects = [];
+    if (repeat) {
+      const curVp = vp || this.getViewportWorldRect?.(0.1, null, { predictive: false });
+      const gx0 = curVp ? Math.floor((curVp.x0 - ox) / rw) : 0;
+      const gy0 = curVp ? Math.floor((curVp.y0 - oy) / rh) : 0;
+      const gx1 = curVp ? Math.floor((curVp.x1 - ox) / rw) : 0;
+      const gy1 = curVp ? Math.floor((curVp.y1 - oy) / rh) : 0;
+      const spanX = gx1 - gx0 + 1;
+      const spanY = gy1 - gy0 + 1;
+      if (spanX * spanY <= 16) {
+        for (let gy = gy0; gy <= gy1; gy++) {
+          for (let gx = gx0; gx <= gx1; gx++) {
+            rects.push([ox + gx * rw, oy + gy * rh, rw, rh]);
+          }
+        }
+      } else {
+        // Extreme continental zoom-out: cover viewport center 3x3 provinces (live lights only exist near tokens/viewport anyway)
+        const cgx = Math.floor((((curVp.x0 + curVp.x1) * 0.5) - ox) / rw);
+        const cgy = Math.floor((((curVp.y0 + curVp.y1) * 0.5) - oy) / rh);
+        for (let gy = cgy - 1; gy <= cgy + 1; gy++) {
+          for (let gx = cgx - 1; gx <= cgx + 1; gx++) {
+            rects.push([ox + gx * rw, oy + gy * rh, rw, rh]);
+          }
+        }
+      }
+    } else {
+      rects.push([ox, oy, rw, rh]);
+    }
+
+    const key = `${rt.baseTexture?.uid ?? 0}_${elev}_${rects.map(r => `${r[0]},${r[1]},${r[2]},${r[3]}`).join("|")}`;
+    if (this._macroRoofDepthActive && this._macroRoofDepthKey === key) return;
+
+    if (!this._macroRoofDepthMeshes) this._macroRoofDepthMeshes = [];
+    while (this._macroRoofDepthMeshes.length < rects.length) {
+      const m = new PrimarySpriteMeshCls({ texture: rt });
+      m._boundlessMesh = true;
+      m._boundlessMacroRoofDepth = true;
+      m.name = "Tile.BoundlessMacroRoofDepth";
+      m.anchor.set(0, 0);
+      m.render = NOOP_RENDER;
+      m.eventMode = "none";
+      m.interactive = false;
+      m.interactiveChildren = false;
+      m.occlusionMode = CONST.OCCLUSION_MODES.NONE;
+      m.hoverFade = false;
+      m.restrictsLight = true;
+      m.restrictsWeather = true;
+      m.textureAlphaThreshold = 0.65;
+      m.alpha = 1.0;
+      m.unoccludedAlpha = 1.0;
+      m.occludedAlpha = 1.0;
+      m.sortLayer = PrimaryCanvasGroup?.SORT_LAYERS?.TILES ?? 500;
+      m.sort = 45;
+      canvas.primary.addChild(m);
+      this._macroRoofDepthMeshes.push(m);
+    }
+
+    for (let i = 0; i < this._macroRoofDepthMeshes.length; i++) {
+      const m = this._macroRoofDepthMeshes[i];
+      if (!m || m.destroyed) continue;
+      if (i < rects.length) {
+        const [rx, ry, w, h] = rects[i];
+        if (!m.parent) canvas.primary.addChild(m);
+        if (m.texture !== rt) m.texture = rt;
+        m.position.set(rx, ry);
+        m.width = w;
+        m.height = h;
+        m.elevation = elev;
+        m.restrictsLight = true;
+        m.restrictsWeather = true;
+        m.visible = true;
+        m.updateCanvasTransform?.();
+      } else {
+        m.visible = false;
+      }
+    }
+
+    this._macroRoofDepthActive = true;
+    this._macroRoofDepthKey = key;
+    this._markDepthDirty?.({ elev: true, syncElev: true });
+  },
+
   _isRoofRevealed(rm, occSurfaces) {
     if (!rm || !rm.visible || rm.occlusionMode === CONST.OCCLUSION_MODES.NONE) return false;
     if (rm.occluded) return true;
@@ -337,6 +487,7 @@ export const overlayMethods = {
       container.destroy({ children: true, texture: false, baseTexture: false });
       container = null;
 
+      this._clearMacroRoofDepthMeshes?.();
       this.lightBatch.setBakedRoofMask(rt, {
         originX,
         originY,
@@ -413,6 +564,13 @@ export const overlayMethods = {
       this.lightBatch.setIndoorLightsHidden(false);
     }
 
+    this._syncMacroRoofDepthMeshes?.();
+
+    const roofMaskEngaged = (!prevBaked && this.lightBatch.useBakedRoofMask) || (!prevHidden && this.lightBatch.hideIndoorLights);
+    if (roofMaskEngaged) {
+      // Immediately strip any live indoor PointLightSources in the same frame so they never bleed through unloaded roofs during zoom-out
+      this._retireSuppressedIndoorDynamicLights?.();
+    }
     if (this.lightBatch.hideIndoorLights !== prevHidden || this.lightBatch.useBakedRoofMask !== prevBaked) {
       this.scheduleViewportLightSync(this.isActivelyMoving() ? 35 : 0);
     }

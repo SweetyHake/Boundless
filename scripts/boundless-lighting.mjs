@@ -106,13 +106,41 @@ export const lightingMethods = {
   },
 
   scheduleViewportLightSync(delayMs = 320) {
+    const safeDelay = Math.max(0, Number(delayMs) || 0);
+    const due = performance.now() + safeDelay;
+    if (this._vpLightSyncTimer && (this._vpLightSyncDueAt || 0) <= due) return;
     if (this._vpLightSyncTimer) clearTimeout(this._vpLightSyncTimer);
+    this._vpLightSyncDueAt = due;
     this._vpLightSyncTimer = setTimeout(() => {
       this._vpLightSyncTimer = null;
+      this._vpLightSyncDueAt = 0;
       if (this.active && !this._mounting) {
         this.updateSimAndLightBubbles(false);
       }
-    }, delayMs);
+    }, safeDelay);
+  },
+
+  _retireSuppressedIndoorDynamicLights() {
+    if (!this.active || !this.dynamicLights?.size || !this.lightBatch) return false;
+    let retiredAny = false;
+    for (const [lid, ls] of Array.from(this.dynamicLights.entries())) {
+      const meta = this.lightBatch.lightMetaById.get(lid);
+      if (!meta?.isIndoor) continue;
+      this._lightFades?.delete?.(lid);
+      this._emit("dynamicLightRetire", { id: lid, light: ls, meta });
+      if (ls && !ls.destroyed) { try { ls.destroy(); } catch {} }
+      this.dynamicLights.delete(lid);
+      this.lightBatch.setLightWeight(lid, 1.0);
+      retiredAny = true;
+    }
+    if (retiredAny) {
+      this.lastDynLightKey = "";
+      this.lightBatch.flushWeights();
+      if (canvas?.perception?.update) {
+        canvas.perception.update({ refreshLightSources: true, refreshLighting: true });
+      }
+    }
+    return retiredAny;
   },
 
   // Multi-Level Physics Sim-Bubble & Dynamic Lights: strictly driven by tokens (on their own level!), active visionSources, and open doors
@@ -127,19 +155,15 @@ export const lightingMethods = {
 
       // 1. Collect Dynamic PointLightSources FIRST so we guarantee their full light radius has wall edges in `level.edges`.
       //    Outdoor lights (`!meta.isIndoor`) ALWAYS stay eligible at all zoom levels so controlled/viewed tokens with sightRange=0
-      //    never lose vision on zoom-out! When macro bakedRoofMask is active (roofs unloaded from CanvasDepthMask), only suppress
-      //    indoor lights that are NOT directly inside an active visionSource's LOS polygon so they don't bleed through baked roofs.
+      //    never lose vision on zoom-out! When macro bakedRoofMask is active (interactive roofMeshes unloaded from CanvasDepthMask),
+      //    suppress ALL indoor dynamic PointLightSources so indoor lights render strictly through MegaLightBatch with bakedRoofMask.
       const neededDynLights = new Set();
       const suppressUnseenIndoorForMacroRoof = Boolean(this.lightBatch.useBakedRoofMask);
       const suppressIndoorDyn = Boolean(this.lightBatch.hideIndoorLights);
 
-      const isMetaEligibleDyn = (meta, visionSource = null) => {
+      const isMetaEligibleDyn = (meta) => {
         if (!meta || meta.sharedSuppressed) return false;
-        if (suppressIndoorDyn && meta.isIndoor) return false;
-        if (suppressUnseenIndoorForMacroRoof && meta.isIndoor) {
-          const canSeeIndoor = Boolean(visionSource?.los?.contains?.(meta.lx, meta.ly));
-          if (!canSeeIndoor) return false;
-        }
+        if ((suppressIndoorDyn || suppressUnseenIndoorForMacroRoof) && meta.isIndoor) return false;
         if (darkness < (meta.darkMin ?? 0) || darkness > (meta.darkMax ?? 1)) return false;
         return true;
       };
@@ -1528,6 +1552,7 @@ export const lightingMethods = {
             } else if (!this.lightBatch.bakedRoofLevelId || this.lightBatch.bakedRoofLevelId === bakeLayer.level?.id) {
               // All roof chunks unloaded on non-superGrid chunked map — cancel in-flight bake and release stale mask
               this._roofMaskGen = (this._roofMaskGen || 0) + 1;
+              this._clearMacroRoofDepthMeshes?.();
               this.lightBatch.disposeBakedRoofMask();
               this._syncIndoorLightVisibility();
             }

@@ -903,6 +903,7 @@ class MegaWorld1000 {
             layer.lastOverlayKey = "";
             layer.lastTileKey = "";
           }
+          this._clearMacroRoofDepthMeshes?.();
           this.lightBatch?.disposeBakedRoofMask?.();
           this.lightBatch?.invalidateUniformCache?.();
           this._syncIndoorLightVisibility?.();
@@ -1184,6 +1185,7 @@ class MegaWorld1000 {
       clearTimeout(this._vpLightSyncTimer);
       this._vpLightSyncTimer = null;
     }
+    this._vpLightSyncDueAt = 0;
     this.manifest = null;
     if (this._camSaveTimer !== null) {
       clearTimeout(this._camSaveTimer);
@@ -1350,6 +1352,7 @@ class MegaWorld1000 {
     this._lightFades.clear();
     this._lastActorSimKey = "";
     this.lightBatch.destroy();
+    this._clearMacroRoofDepthMeshes?.();
     this.lightBatch.disposeBakedRoofMask();
     this.lightBatch.hideIndoorLights = false;
     this._updatingBubbles = false;

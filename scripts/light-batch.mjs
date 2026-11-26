@@ -651,7 +651,7 @@ void main() {
     if (inRoofBounds) {
       vec2 roofUv = uBakedRoofRepeat ? fract(rawRoofUv) : rawRoofUv;
       float roofAlpha = texture2D(uBakedRoofMask, roofUv).a;
-      depthMask *= (1.0 - smoothstep(0.62, 0.80, roofAlpha));
+      depthMask *= (1.0 - smoothstep(0.45, 0.72, roofAlpha));
       if (depthMask <= 0.001) discard;
     }
   }
@@ -747,7 +747,7 @@ void main() {
     if (inRoofBounds) {
       vec2 roofUv = uBakedRoofRepeat ? fract(rawRoofUv) : rawRoofUv;
       float roofAlpha = texture2D(uBakedRoofMask, roofUv).a;
-      depthMask *= (1.0 - smoothstep(0.62, 0.80, roofAlpha));
+      depthMask *= (1.0 - smoothstep(0.45, 0.72, roofAlpha));
       if (depthMask <= 0.001) discard;
     }
   }
@@ -962,7 +962,7 @@ export class MegaLightBatch {
       uScreenDimensions: screenDims,
       uTime: 0,
       uStageScale: 1,
-      uMinScreenRadius: 2.5,
+      uMinScreenRadius: 0.0,
       uDarknessLevelTexture: PIXI.Texture.WHITE,
       uHasDarknessTexture: false,
       uDepthTexture: PIXI.Texture.WHITE,
@@ -987,7 +987,7 @@ export class MegaLightBatch {
       uScreenDimensions: screenDims,
       uTime: 0,
       uStageScale: 1,
-      uMinScreenRadius: 3.2,
+      uMinScreenRadius: 0.0,
       uPrimaryTexture: PIXI.Texture.WHITE,
       uHasPrimaryTexture: false,
       uDepthTexture: PIXI.Texture.WHITE,
