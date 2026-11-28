@@ -3610,3 +3610,79 @@ test("regression fixes: ChunkedFogManager.reset pins _fogGen for _savingSharedBy
   assert.equal(syncControlCalls, 0, "in-flight drawing token must NOT be controlled synchronously before draw() finishes");
   streamer._selectGen++; // cancel async pump
 });
+
+test("pyramidMethods._stepPyramidTileSwaps swaps LOD atomically in 1 frame and reveals z=0 without blank frames", async () => {
+  installBaseGlobals();
+  const { pyramidMethods } = await import("../scripts/boundless-pyramid.mjs");
+  globalThis.canvas = {
+    ready: true,
+    primary: { sortDirty: false, levelTextures: [] },
+    masks: { depth: { _elevationDirty: false, renderDirty: false } }
+  };
+
+  const layer = {
+    level: { id: "lvl1", index: 0, isView: true, elevation: { bottom: 0, top: 10 } },
+    hasPyramid: true,
+    hasForegroundPyramid: false,
+    isUpper: false,
+    zOffset: 0,
+    lastTargetZ: 3,
+    bounds: { x: 0, y: 0, w: 1000, h: 1000 }
+  };
+
+  const makeCtrl = (tiles, targetZ) => {
+    layer.lastTargetZ = targetZ;
+    const retired = [];
+    const ctrl = Object.assign({}, pyramidMethods, {
+      active: true,
+      visibleLevelLayers: [layer],
+      levelLayers: new Map([["lvl1", layer]]),
+      tilesByKey: new Map(tiles.map(t => [t.key, t])),
+      activeOverlays: new Map(),
+      pendingTileMounts: [],
+      pendingOverlayMounts: [],
+      overlayPending: new Set(),
+      _hiddenNativeLevelBg: new Map(),
+      _hiddenNativeLevelFg: new Map(),
+      texMgr: { needsPrune: () => false },
+      getViewportWorldRect: () => ({ x0: 0, y0: 0, x1: 1000, y1: 1000, scale: 1 }),
+      retireMesh: (m) => { m.visible = false; retired.push(m); },
+      _syncShowstopperMeshDof: () => {},
+      _markDepthDirty: () => {},
+      _hasPendingVisibleRoofs: () => false
+    });
+    return { ctrl, retired };
+  };
+
+  // 1) Atomic zoom-in swap: old z=2 inserted BEFORE new z=3 (awaitingSwap) must retire in the SAME frame z=3 reveals
+  const z0Mesh = { visible: false };
+  const oldZ2Mesh = { visible: true, unoccludedAlpha: 1 };
+  const newZ3Mesh = { visible: false, unoccludedAlpha: 1 };
+  const { ctrl: c1 } = makeCtrl([
+    { key: "lvl1::0_0_0", levelId: "lvl1", channel: "bg", layer, z: 0, x0: 0, y0: 0, sizePx: 1000, ready: true, desired: true, awaitingSwap: false, alpha: 1, mesh: z0Mesh },
+    { key: "lvl1::2_0_0", levelId: "lvl1", channel: "bg", layer, z: 2, x0: 0, y0: 0, sizePx: 1000, ready: true, desired: false, awaitingSwap: false, alpha: 1, mesh: oldZ2Mesh },
+    { key: "lvl1::3_0_0", levelId: "lvl1", channel: "bg", layer, z: 3, x0: 0, y0: 0, sizePx: 1000, ready: true, desired: true, awaitingSwap: true, alpha: 1, mesh: newZ3Mesh }
+  ], 3);
+  c1._stepPyramidTileSwaps(16.6, false, null);
+  assert.equal(newZ3Mesh.visible, true, "new z=3 tile must reveal immediately");
+  assert.equal(c1.tilesByKey.has("lvl1::2_0_0"), false, "old z=2 tile must retire in the SAME frame (no 1-frame double-overlap)");
+  assert.equal(z0Mesh.visible, false, "z=0 stays hidden when z=3 covers viewport");
+
+  // 2) Zoom-out to targetZ=0: dropping z=2 must reveal z=0 in the SAME frame (no blank flash!)
+  const z0Mesh2 = { visible: false };
+  const oldZ2Mesh2 = { visible: true, unoccludedAlpha: 1 };
+  const { ctrl: c2 } = makeCtrl([
+    { key: "lvl1::0_0_0", levelId: "lvl1", channel: "bg", layer, z: 0, x0: 0, y0: 0, sizePx: 1000, ready: true, desired: true, awaitingSwap: false, alpha: 1, mesh: z0Mesh2 },
+    { key: "lvl1::2_0_0", levelId: "lvl1", channel: "bg", layer, z: 2, x0: 0, y0: 0, sizePx: 1000, ready: true, desired: false, awaitingSwap: false, alpha: 1, mesh: oldZ2Mesh2 }
+  ], 0);
+  c2._stepPyramidTileSwaps(16.6, false, null);
+  assert.equal(c2.tilesByKey.has("lvl1::2_0_0"), false, "old z=2 tile must retire when targetZ=0");
+  assert.equal(z0Mesh2.visible, true, "z=0 fallback must reveal in the SAME frame to prevent 1-frame blank flash");
+
+  // 3) Edge coverage check: old tile must NOT be dropped if only its center [100..900] is covered while edge [900..1000] is uncovered
+  const oldEdge = { levelId: "lvl1", channel: "bg", layer, z: 2, x0: 0, y0: 0, sizePx: 1000 };
+  const partialBucket = [{ x0: 0, y0: 0, sizePx: 850 }];
+  assert.equal(c1.isTileFullyReplacedByDesired(oldEdge, { x0: 0, y0: 0, x1: 1000, y1: 1000 }, partialBucket), false, "uncovered right/bottom edge must block premature retirement");
+  const fullBucket = [{ x0: 0, y0: 0, sizePx: 1000 }];
+  assert.equal(c1.isTileFullyReplacedByDesired(oldEdge, { x0: 0, y0: 0, x1: 1000, y1: 1000 }, fullBucket), true, "fully covered tile may retire");
+});

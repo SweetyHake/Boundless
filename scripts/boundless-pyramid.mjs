@@ -1109,15 +1109,15 @@ export const pyramidMethods = {
     m.restrictsLight = !isFg && (e.z > 0 || needZ0Depth);
     m.restrictsWeather = !isFg && (e.z > 0 || needZ0Depth);
 
-    // Defer visibility (`awaitingSwap`) when zooming IN (`other.z < e.z`), and for semi-transparent layers (`isFg || layer.isUpper`)
-    // also when zooming OUT (`other.z !== e.z`) so overlapping LODs never double-blend dark halos.
+    // Defer visibility (`awaitingSwap`) when zooming IN (`other.z < e.z`), and for semi-transparent layers (`isFg || isTranslucentBg`)
+    // also when zooming OUT (`other.z !== e.z`) so overlapping LODs never double-blend dark halos or upper-floor openings.
     const eCh = e.channel || "bg";
-    const isTranslucentChannel = isFg || Boolean(layer.isUpper);
+    const isTranslucentChannel = isFg || this._isTranslucentBgLayer(layer);
     let hasOtherZCovering = false;
     if (!instant && e.z > 0 && !e.isReveal) {
       for (const [, other] of this.tilesByKey) {
         const zMatch = isTranslucentChannel ? (other.z !== e.z) : (other.z < e.z);
-        if (other.levelId === e.levelId && (other.channel || "bg") === eCh && other.ready && !other.awaitingSwap && other.z > 0 && zMatch && other.mesh?.visible && other.alpha >= 0.9 &&
+        if (other.levelId === e.levelId && (other.channel || "bg") === eCh && other.ready && !other.awaitingSwap && other.z >= 0 && zMatch && other.mesh?.visible && other.alpha >= 0.9 &&
             this.rectsOverlap(e.x0, e.y0, e.sizePx, other.x0, other.y0, other.sizePx)) {
           hasOtherZCovering = true;
           break;
@@ -1226,18 +1226,19 @@ export const pyramidMethods = {
         const fgZ0 = this.tilesByKey.get(`${lid}::fg::0_0_0`);
         // For sparse foreground pyramids, once targetZ > 0 and all visible desired fg tiles are ready
         // (even 0 tiles in an empty open-field area), hide the coarse z=0 fallback so walls never double-render.
-        let allVisDesiredFgReady = Boolean(layer.foregroundTileSet && stFg?.visDesiredReady);
-        if (!stFg && layer.lastForegroundTargetZ > 0 && layer.foregroundTileSet) {
-          allVisDesiredFgReady = true;
-          for (const [, tile] of this.tilesByKey) {
-            if (tile.levelId === lid && tile.channel === "fg" && tile.desired && tile.z === layer.lastForegroundTargetZ && (!tile.ready || tile.awaitingSwap)) {
-              allVisDesiredFgReady = false;
-              break;
-            }
+        let allVisDesiredFgReady = Boolean(layer.foregroundTileSet && (stFg ? stFg.visDesiredReady : layer.lastForegroundTargetZ > 0));
+        let hasAnyVisHigherFg = false;
+        for (const [, tile] of this.tilesByKey) {
+          if (tile.levelId !== lid || tile.channel !== "fg" || tile.z <= 0) continue;
+          if (tile.ready && !tile.awaitingSwap && tile.mesh?.visible && tile.alpha >= 0.9) {
+            hasAnyVisHigherFg = true;
+          }
+          if (!stFg && allVisDesiredFgReady && tile.desired && tile.z === layer.lastForegroundTargetZ && (!tile.ready || tile.awaitingSwap)) {
+            allVisDesiredFgReady = false;
           }
         }
         const fgCovered = Boolean(
-          layer.lastForegroundTargetZ > 0 && allVisDesiredFgReady
+          layer.lastForegroundTargetZ > 0 && (allVisDesiredFgReady || hasAnyVisHigherFg)
         ) || this._isViewportCoveredByHigherTiles(layer, visVp, "fg");
         if (fgZ0?.mesh) {
           const shouldShowFgBase = !fgCovered;
@@ -1263,9 +1264,21 @@ export const pyramidMethods = {
     return !(ax + asz <= bx + 1 || ax + 1 >= bx + bsz || ay + asz <= by + 1 || ay + 1 >= by + bsz);
   },
 
+  _isTranslucentBgLayer(layer) {
+    if (!layer) return false;
+    if (layer.isUpper) return true;
+    const vll = this.visibleLevelLayers;
+    if (!vll || vll.length <= 1) return false;
+    const myBottom = getLevelBottomElevation(layer.level);
+    for (let i = 0; i < vll.length; i++) {
+      if (vll[i] !== layer && getLevelBottomElevation(vll[i].level) < myBottom) return true;
+    }
+    return false;
+  },
+
   hasReadyOtherZCovering(e, bucket = null) {
     const ch = e.channel || "bg";
-    const isTranslucent = ch === "fg" || Boolean(e.layer?.isUpper);
+    const isTranslucent = ch === "fg" || this._isTranslucentBgLayer(e.layer);
     if (bucket) {
       for (let i = 0; i < bucket.length; i++) {
         const other = bucket[i];
@@ -1278,7 +1291,7 @@ export const pyramidMethods = {
     }
     for (const [, other] of this.tilesByKey) {
       const zMatch = isTranslucent ? (other.z !== e.z) : (other.z < e.z);
-      if (other.levelId === e.levelId && (other.channel || "bg") === ch && other.ready && !other.awaitingSwap && other.z > 0 && zMatch && other.mesh?.visible && other.alpha >= 0.9 &&
+      if (other.levelId === e.levelId && (other.channel || "bg") === ch && other.ready && !other.awaitingSwap && other.z >= 0 && zMatch && other.mesh?.visible && other.alpha >= 0.9 &&
           this.rectsOverlap(e.x0, e.y0, e.sizePx, other.x0, other.y0, other.sizePx)) {
         return true;
       }
@@ -1309,39 +1322,44 @@ export const pyramidMethods = {
     if (rx1 <= rx0 || ry1 <= ry0) return true;
     const rw = rx1 - rx0;
     const rh = ry1 - ry0;
-    const halfW = rw * 0.5;
-    const halfH = rh * 0.5;
-    const p0x = rx0 + rw * 0.25, p1x = rx0 + rw * 0.75;
-    const p0y = ry0 + rh * 0.25, p1y = ry0 + rh * 0.75;
     const isLowerLayer = Boolean(e.layer && !e.layer.level?.isView && !e.layer.isUpper && this.visibleLevelLayers.length > 1);
-    let c0 = isLowerLayer && this._isRectOccludedByUpperLevels(e.layer, rx0, ry0, halfW, halfH);
-    let c1 = isLowerLayer && this._isRectOccludedByUpperLevels(e.layer, rx0 + halfW, ry0, rw - halfW, halfH);
-    let c2 = isLowerLayer && this._isRectOccludedByUpperLevels(e.layer, rx0, ry0 + halfH, halfW, rh - halfH);
-    let c3 = isLowerLayer && this._isRectOccludedByUpperLevels(e.layer, rx0 + halfW, ry0 + halfH, rw - halfW, rh - halfH);
-    if (c0 && c1 && c2 && c3) return true;
-    if (bucket) {
-      for (let i = 0; i < bucket.length; i++) {
-        const other = bucket[i];
-        const ox0 = other.x0, oy0 = other.y0, ox1 = ox0 + other.sizePx, oy1 = oy0 + other.sizePx;
-        if (!c0 && p0x >= ox0 && p0x <= ox1 && p0y >= oy0 && p0y <= oy1) c0 = true;
-        if (!c1 && p1x >= ox0 && p1x <= ox1 && p0y >= oy0 && p0y <= oy1) c1 = true;
-        if (!c2 && p0x >= ox0 && p0x <= ox1 && p1y >= oy0 && p1y <= oy1) c2 = true;
-        if (!c3 && p1x >= ox0 && p1x <= ox1 && p1y >= oy0 && p1y <= oy1) c3 = true;
-        if (c0 && c1 && c2 && c3) return true;
-      }
-      return false;
-    }
-    for (const [, other] of this.tilesByKey) {
-      if (other.levelId === e.levelId && (other.channel || "bg") === ch && other.desired && other.ready && !other.awaitingSwap && other.mesh?.visible && other.z > 0 && other.alpha >= 0.98) {
-        const ox0 = other.x0, oy0 = other.y0, ox1 = ox0 + other.sizePx, oy1 = oy0 + other.sizePx;
-        if (!c0 && p0x >= ox0 && p0x <= ox1 && p0y >= oy0 && p0y <= oy1) c0 = true;
-        if (!c1 && p1x >= ox0 && p1x <= ox1 && p0y >= oy0 && p0y <= oy1) c1 = true;
-        if (!c2 && p0x >= ox0 && p0x <= ox1 && p1y >= oy0 && p1y <= oy1) c2 = true;
-        if (!c3 && p1x >= ox0 && p1x <= ox1 && p1y >= oy0 && p1y <= oy1) c3 = true;
-        if (c0 && c1 && c2 && c3) return true;
+    const fracs = [0.02, 0.34, 0.66, 0.98];
+    const cellW = rw * 0.25;
+    const cellH = rh * 0.25;
+    let src = bucket;
+    if (!src) {
+      src = [];
+      for (const [, other] of this.tilesByKey) {
+        if (other.levelId === e.levelId && (other.channel || "bg") === ch && other.desired && other.ready && !other.awaitingSwap && other.mesh?.visible && other.z > 0 && other.alpha >= 0.98) {
+          src.push(other);
+        }
       }
     }
-    return false;
+    for (let yi = 0; yi < 4; yi++) {
+      const py = ry0 + rh * fracs[yi];
+      for (let xi = 0; xi < 4; xi++) {
+        const px = rx0 + rw * fracs[xi];
+        let covered = false;
+        for (let i = 0; i < src.length; i++) {
+          const other = src[i];
+          if (px >= other.x0 && px <= other.x0 + other.sizePx && py >= other.y0 && py <= other.y0 + other.sizePx) {
+            covered = true;
+            break;
+          }
+        }
+        if (!covered && isLowerLayer) {
+          const cx0 = Math.max(rx0, px - cellW * 0.5);
+          const cy0 = Math.max(ry0, py - cellH * 0.5);
+          const cx1 = Math.min(rx1, px + cellW * 0.5);
+          const cy1 = Math.min(ry1, py + cellH * 0.5);
+          if (cx1 > cx0 && cy1 > cy0 && this._isRectOccludedByUpperLevels(e.layer, cx0, cy0, cx1 - cx0, cy1 - cy0)) {
+            covered = true;
+          }
+        }
+        if (!covered) return false;
+      }
+    }
+    return true;
   },
 
   _hasPendingVisibleRoofs(layer, visVp) {
@@ -1626,14 +1644,22 @@ export const pyramidMethods = {
     };
 
     // 1. Pyramid tiles first so zoom/pan never starves background chunks
+    // Allow mounting up to 32 already-GPU-resident tiles per frame (~0.02ms each from pool) so cached LOD
+    // transitions swap atomically in 1 frame instead of tearing across 3 frames, while still capping fresh uploads.
     if (this.pendingTileMounts.length > 0) {
-      const maxMounts = isMoving ? 6 : 16;
+      const maxCachedMounts = isMoving ? 32 : 48;
+      const maxFreshMounts = isMoving ? 6 : 16;
       let mounted = 0;
-      while (this.pendingTileMounts.length > 0 && mounted < maxMounts) {
-        if (mounted > 0 && (performance.now() - tFrameStart) >= stepBudgetMs) break;
+      let freshMounted = 0;
+      while (this.pendingTileMounts.length > 0 && mounted < maxCachedMounts) {
         const peek = this.pendingTileMounts[0];
         const estBytes = estimateFreshUploadBytes(peek?.tex);
-        if (!canUploadFresh(estBytes)) break;
+        if (estBytes > 0) {
+          if (freshMounted >= maxFreshMounts || !canUploadFresh(estBytes)) break;
+          if (mounted > 0 && (performance.now() - tFrameStart) >= stepBudgetMs) break;
+        } else if (mounted > 0 && (performance.now() - tFrameStart) >= stepBudgetMs * 1.5) {
+          break;
+        }
         const item = this.pendingTileMounts.shift();
         const e = this.tilesByKey.get(item.key);
         if (!e || e !== item.entry || e.ready || e.fadingOut || (!e.desired && e.z > 0)) continue;
@@ -1649,6 +1675,7 @@ export const pyramidMethods = {
         if (this._mountTileMesh(e, tex, item.instant)) {
           mounted++;
           if (estBytes > 0) {
+            freshMounted++;
             bindTextureNow(tex);
             recordFreshUpload(estBytes);
           }
@@ -1945,95 +1972,111 @@ export const pyramidMethods = {
     const readyVisBuckets = new Map();
     const readyDesBuckets = new Map();
     for (const e of this.tilesByKey.values()) {
-      if (!e.ready || e.awaitingSwap || e.z <= 0 || !e.mesh?.visible) continue;
+      if (!e.ready || e.awaitingSwap || !e.mesh?.visible) continue;
       const bk = `${e.levelId}::${e.channel || "bg"}`;
       if (e.alpha >= 0.9) {
         let arr = readyVisBuckets.get(bk);
         if (!arr) { arr = []; readyVisBuckets.set(bk, arr); }
         arr.push(e);
       }
-      if (e.desired && e.alpha >= 0.98) {
+      if (e.z > 0 && e.desired && e.alpha >= 0.98) {
         let arr = readyDesBuckets.get(bk);
         if (!arr) { arr = []; readyDesBuckets.set(bk, arr); }
         arr.push(e);
       }
     }
 
-    for (const [k, e] of this.tilesByKey) {
+    // Pass 1 (promote): reveal ready desired tiles atomically BEFORE retiring old LOD tiles so `readyDesBuckets`
+    // is populated in the same frame and old/new LODs never overlap for 1 frame during zoom transitions.
+    for (const [, e] of this.tilesByKey) {
+      if (e.z === 0 || !e.desired) continue;
       const isFg = e.channel === "fg";
       const st = isFg ? fgReadyState.get(e.levelId) : levelReadyState.get(e.levelId);
-      if (e.z === 0) continue;
       const bk = `${e.levelId}::${e.channel || "bg"}`;
 
-      if (e.desired) {
-        if (e.ready && e.awaitingSwap) {
-          const canSwapNow = Boolean(st?.visDesiredReady)
-            || !this.hasReadyOtherZCovering(e, readyVisBuckets.get(bk) || EMPTY_ARRAY);
-          if (canSwapNow) {
-            e.awaitingSwap = false;
-            e.alpha = 1.0;
-            if (e.mesh) {
-              e.mesh.unoccludedAlpha = 1.0;
-              e.mesh.visible = true;
-              this._syncShowstopperMeshDof(e.mesh);
-            }
-            let visArr = readyVisBuckets.get(bk);
-            if (!visArr) { visArr = []; readyVisBuckets.set(bk, visArr); }
-            visArr.push(e);
-            let desArr = readyDesBuckets.get(bk);
-            if (!desArr) { desArr = []; readyDesBuckets.set(bk, desArr); }
-            desArr.push(e);
-            anyPyramidSwapped = true;
-            if (!isFg) anyBgPyramidSwapped = true;
-          } else {
-            stillActive = true;
+      if (e.ready && e.awaitingSwap) {
+        const canSwapNow = Boolean(st?.visDesiredReady)
+          || !this.hasReadyOtherZCovering(e, readyVisBuckets.get(bk) || EMPTY_ARRAY);
+        if (canSwapNow) {
+          e.awaitingSwap = false;
+          e.alpha = 1.0;
+          if (e.mesh) {
+            e.mesh.unoccludedAlpha = 1.0;
+            e.mesh.visible = true;
+            this._syncShowstopperMeshDof(e.mesh);
           }
-        } else if (e.ready && e.alpha < 1.0) {
-          e.alpha = Math.min(1.0, e.alpha + step);
-          if (e.mesh) e.mesh.unoccludedAlpha = e.alpha;
-          if (e.alpha < 1.0) stillActive = true;
+          let visArr = readyVisBuckets.get(bk);
+          if (!visArr) { visArr = []; readyVisBuckets.set(bk, visArr); }
+          visArr.push(e);
+          let desArr = readyDesBuckets.get(bk);
+          if (!desArr) { desArr = []; readyDesBuckets.set(bk, desArr); }
+          desArr.push(e);
+          anyPyramidSwapped = true;
+          if (!isFg) anyBgPyramidSwapped = true;
+        } else {
+          stillActive = true;
         }
-        if (!isFg && st && e.layer && (e.z - e.layer.zOffset) >= 6 && !e.isReveal && e.ready && !e.awaitingSwap && e.alpha > st.finestZ6Alpha) {
-          st.finestZ6Alpha = e.alpha;
-        }
-      } else {
-        stillActive = true;
-        const onScreen = !(e.x0 + e.sizePx < vp.x0 || e.x0 > vp.x1 || e.y0 + e.sizePx < vp.y0 || e.y0 > vp.y1);
-        if (!onScreen || !e.ready) {
-          toDelete.push(k);
-          continue;
-        }
-        const curTargetZ = isFg ? e.layer.lastForegroundTargetZ : e.layer.lastTargetZ;
-        const baseKey = isFg ? `${e.levelId}::fg::0_0_0` : `${e.levelId}::0_0_0`;
-        const baseReady = Boolean(this.tilesByKey.get(baseKey)?.ready) || (isFg && !this.hasForegroundTile(e.layer, 0, 0, 0));
-        const inVis = !(e.x0 + e.sizePx < visVp.x0 || e.x0 > visVp.x1 || e.y0 + e.sizePx < visVp.y0 || e.y0 > visVp.y1);
-        const replacedByDesired = (!isFg && e.z < curTargetZ && inVis)
-          ? this.isTileFullyReplacedByDesired(e, visVp, readyDesBuckets.get(bk) || EMPTY_ARRAY)
-          : true;
-        const canDropOld = (curTargetZ === 0 && baseReady)
-          || (isFg
-              ? Boolean(st?.visDesiredReady && curTargetZ > 0)
-              : Boolean(st?.visDesiredReady && st?.hasVisDesiredNonZero && replacedByDesired));
-        if (
-          canDropOld ||
-          !inVis ||
-          (st?.visDesiredReady && !st.hasVisDesiredNonZero && (e.z > curTargetZ || (!isFg && !e.layer?.level?.isView && !e.layer?.isUpper && replacedByDesired)))
-        ) {
+      } else if (e.ready && e.alpha < 1.0) {
+        e.alpha = Math.min(1.0, e.alpha + step);
+        if (e.mesh) e.mesh.unoccludedAlpha = e.alpha;
+        if (e.alpha < 1.0) stillActive = true;
+      }
+      if (!isFg && st && e.layer && (e.z - e.layer.zOffset) >= 6 && !e.isReveal && e.ready && !e.awaitingSwap && e.alpha > st.finestZ6Alpha) {
+        st.finestZ6Alpha = e.alpha;
+      }
+    }
+
+    // Pass 2 (retire): drop old undesired tiles in the SAME frame once promoted desired tiles fully cover them.
+    for (const [k, e] of this.tilesByKey) {
+      if (e.z === 0 || e.desired) continue;
+      const isFg = e.channel === "fg";
+      const st = isFg ? fgReadyState.get(e.levelId) : levelReadyState.get(e.levelId);
+      const bk = `${e.levelId}::${e.channel || "bg"}`;
+
+      stillActive = true;
+      const onScreen = !(e.x0 + e.sizePx < vp.x0 || e.x0 > vp.x1 || e.y0 + e.sizePx < vp.y0 || e.y0 > vp.y1);
+      if (!onScreen || !e.ready) {
+        toDelete.push(k);
+        continue;
+      }
+      const curTargetZ = isFg ? e.layer.lastForegroundTargetZ : e.layer.lastTargetZ;
+      const baseKey = isFg ? `${e.levelId}::fg::0_0_0` : `${e.levelId}::0_0_0`;
+      const baseReady = Boolean(this.tilesByKey.get(baseKey)?.ready) || (isFg && !this.hasForegroundTile(e.layer, 0, 0, 0));
+      const inVis = !(e.x0 + e.sizePx < visVp.x0 || e.x0 > visVp.x1 || e.y0 + e.sizePx < visVp.y0 || e.y0 > visVp.y1);
+      const replacedByDesired = (!isFg && curTargetZ > 0 && inVis)
+        ? this.isTileFullyReplacedByDesired(e, visVp, readyDesBuckets.get(bk) || EMPTY_ARRAY)
+        : true;
+      const canDropOld = (curTargetZ === 0 && baseReady)
+        || (isFg
+            ? Boolean(st?.visDesiredReady && curTargetZ > 0)
+            : Boolean(st?.visDesiredReady && st?.hasVisDesiredNonZero && replacedByDesired));
+      if (
+        canDropOld ||
+        !inVis ||
+        (st?.visDesiredReady && !st.hasVisDesiredNonZero && (e.z > curTargetZ || (!isFg && !e.layer?.level?.isView && !e.layer?.isUpper && replacedByDesired)))
+      ) {
+        toDelete.push(k);
+        anyPyramidSwapped = true;
+        if (!isFg) anyBgPyramidSwapped = true;
+      } else if (e.z < curTargetZ) {
+        if (this.isTileFullyReplacedByDesired(e, vp, readyDesBuckets.get(bk) || EMPTY_ARRAY)) {
           toDelete.push(k);
           anyPyramidSwapped = true;
           if (!isFg) anyBgPyramidSwapped = true;
-        } else if (e.z < curTargetZ) {
-          if (this.isTileFullyReplacedByDesired(e, vp, readyDesBuckets.get(bk) || EMPTY_ARRAY)) {
-            toDelete.push(k);
-            anyPyramidSwapped = true;
-            if (!isFg) anyBgPyramidSwapped = true;
-          }
-        } else if (e.fadingOut) {
-          e.alpha = Math.max(0.0, e.alpha - step);
-          if (e.mesh) e.mesh.unoccludedAlpha = e.alpha;
-          if (e.alpha <= 0.01) toDelete.push(k);
         }
+      } else if (e.fadingOut) {
+        e.alpha = Math.max(0.0, e.alpha - step);
+        if (e.mesh) e.mesh.unoccludedAlpha = e.alpha;
+        if (e.alpha <= 0.01) toDelete.push(k);
       }
+    }
+
+    // Retire obsolete tiles BEFORE syncing z=0 fallback visibility so dropping z>0 tiles when targetZ reaches 0
+    // reveals z=0 in the SAME frame instead of flashing an empty/blank map for 1 frame!
+    for (const k of toDelete) {
+      const e = this.tilesByKey.get(k);
+      if (e?.mesh) this.retireMesh(e.mesh);
+      this.tilesByKey.delete(k);
     }
 
     if (this._syncBaseLayerVisibility(visVp, levelReadyState, fgReadyState)) {
@@ -2047,12 +2090,6 @@ export const pyramidMethods = {
 
     const ovRes = this._stepOverlayLifecycle(levelReadyState, vp, occSurfaces);
     if (ovRes.stillActive) stillActive = true;
-
-    for (const k of toDelete) {
-      const e = this.tilesByKey.get(k);
-      if (e?.mesh) this.retireMesh(e.mesh);
-      this.tilesByKey.delete(k);
-    }
 
     this._tilesDirty = stillActive;
     this._stepIdleVramPrune(isMoving, stillActive, ovRes.retiredCount > 0 || toDelete.length > 0);
