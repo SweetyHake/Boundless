@@ -103,15 +103,6 @@ export class LRUTextureManager {
     return tex || null;
   }
 
-  _configureBaseTexture(tex, mipmap) {
-    if (!tex?.baseTexture) return;
-    tex.baseTexture._boundlessManaged = true;
-    tex.baseTexture.mipmap = mipmap ? PIXI.MIPMAP_MODES.ON : PIXI.MIPMAP_MODES.OFF;
-    tex.baseTexture.scaleMode = PIXI.SCALE_MODES.LINEAR;
-    tex.baseTexture.wrapMode = PIXI.WRAP_MODES.CLAMP;
-    tex.baseTexture.update();
-  }
-
   _loadFallback(src, mipmap, gen = this._gen) {
     this.workerPool.stats.fallbackDecoded++;
     return foundry.canvas.loadTexture(src).then(tex => {

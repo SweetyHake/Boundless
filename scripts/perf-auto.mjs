@@ -4,7 +4,7 @@ import { PERF_CONFIG, perfStats } from "./perf-patcher.mjs";
 /**
  * Boundless Standard Scene Auto-Optimizer (Foundry VTT v14+).
  * Runs automatically on standard (non-Boundless) scenes with zero setup:
- *  1. Viewport frustum culling for dense tiles, light/sound/note control icons.
+ *  1. Viewport frustum culling for dense tiles, lights, sounds, notes, doors, walls, and offscreen light meshes.
  *  2. Smart idle VRAM disposal of stale large textures (>= 1024x1024) from previous scenes.
  *  3. Quiet idle pre-warming of sibling level backgrounds on multi-level v14 scenes.
  */
@@ -12,12 +12,12 @@ import { PERF_CONFIG, perfStats } from "./perf-patcher.mjs";
 let _autoInstalled = false;
 let _controllerRef = null;
 let _cullTimer = null;
+let _cullRaf = null;
 let _lightCullRaf = null;
 let _vramTimer = null;
 let _prewarmTimer = null;
 let _prewarmGen = 0;
 let _hasStandardCulling = false;
-let _tileShadersSynced = false;
 
 function isStandardSceneActive() {
   if (!globalThis.canvas?.ready || !globalThis.canvas?.scene) return false;
@@ -109,7 +109,6 @@ const restoreStdCull = (obj) => {
 export function restoreAllStandardCulling() {
   const c = globalThis.canvas;
   if (!c) return;
-  if (_hasFastBatchTiles || _tileShadersSynced) syncDecorativeTileShaders(false);
   if (!_hasStandardCulling) return;
   _hasStandardCulling = false;
   for (const tile of c.tiles?.placeables ?? []) restoreStdCull(tile.mesh);
@@ -134,7 +133,6 @@ export function updateStandardSceneCulling() {
     return;
   }
   if (!isStandardSceneActive()) return;
-  if (!_tileShadersSynced) syncDecorativeTileShaders(true);
   _hasStandardCulling = true;
 
   const c = globalThis.canvas;
@@ -154,10 +152,7 @@ export function updateStandardSceneCulling() {
       const mesh = t.mesh;
       if (!mesh || mesh.destroyed) continue;
       if (tilesHi || t.controlled || t.hover || t.isPreview) {
-        if (mesh._blStdCulled) {
-          mesh.renderable = true;
-          mesh._blStdCulled = false;
-        }
+        restoreStdCull(mesh);
         continue;
       }
       const cb = mesh.canvasBounds;
@@ -178,33 +173,16 @@ export function updateStandardSceneCulling() {
         const cy = y0 + absH * 0.5;
         const halfW = absW * scaleX * 0.5;
         const halfH = absH * scaleY * 0.5;
-        // Generous padding for rotated/scaled/flipped tiles
         const diagPad = doc.rotation ? Math.max(halfW, halfH) : 0;
         inView = rectsIntersect(cx - halfW - diagPad, cy - halfH - diagPad, cx + halfW + diagPad, cy + halfH + diagPad, vp);
       }
-      if (!inView) {
-        // Only cull meshes currently renderable so third-party hides (fa-nexus previews, burn-living-map machines) stay untouched
-        if (mesh.renderable) {
-          mesh.renderable = false;
-          mesh._blStdCulled = true;
-        }
-        culledTiles++;
-      } else if (mesh._blStdCulled) {
-        mesh.renderable = true;
-        mesh._blStdCulled = false;
-      }
+      if (applyStdCull(mesh, inView)) culledTiles++;
     }
   } else {
-    for (let i = 0; i < tiles.length; i++) {
-      const mesh = tiles[i].mesh;
-      if (mesh && !mesh.destroyed && mesh._blStdCulled) {
-        mesh.renderable = true;
-        mesh._blStdCulled = false;
-      }
-    }
+    for (let i = 0; i < tiles.length; i++) restoreStdCull(tiles[i].mesh);
   }
 
-  // Light control icons: skip when LightingLayer container is hidden (e.g. on TokensLayer)
+  // Light control icons
   const lights = c.lighting?.placeables ?? [];
   const lightsVisible = c.lighting?.objects?.visible !== false && c.lighting?.visible !== false;
   const lightsHi = Boolean(c.lighting?.highlightObjects);
@@ -227,7 +205,7 @@ export function updateStandardSceneCulling() {
     for (let i = 0; i < lights.length; i++) restoreStdCull(lights[i].controls ?? lights[i].controlIcon);
   }
 
-  // Sound control icons: skip when SoundsLayer container is hidden
+  // Sound control icons
   const sounds = c.sounds?.placeables ?? [];
   const soundsVisible = c.sounds?.objects?.visible !== false && c.sounds?.visible !== false;
   const soundsHi = Boolean(c.sounds?.highlightObjects);
@@ -250,7 +228,7 @@ export function updateStandardSceneCulling() {
     for (let i = 0; i < sounds.length; i++) restoreStdCull(sounds[i].controls ?? sounds[i].controlIcon);
   }
 
-  // Note control icons: skip when NotesLayer is hidden
+  // Note control icons
   const notes = c.notes?.placeables ?? [];
   const notesVisible = c.notes?.visible !== false && c.notes?.objects?.visible !== false;
   const notesHi = Boolean(c.notes?.highlightObjects);
@@ -271,7 +249,7 @@ export function updateStandardSceneCulling() {
     for (let i = 0; i < notes.length; i++) restoreStdCull(notes[i].controlIcon ?? notes[i].controls);
   }
 
-  // DoorControl icons: engage when scene has >= 12 doors
+  // DoorControl icons
   let culledDoors = 0;
   const doors = c.controls?.doors?.children ?? [];
   if (doors.length >= 12) {
@@ -285,7 +263,7 @@ export function updateStandardSceneCulling() {
     for (let i = 0; i < doors.length; i++) restoreStdCull(doors[i]);
   }
 
-  // WallsLayer frustum culling: skip when WallsLayer is hidden (saves O(N) walk of 1000+ walls on every gameplay pan!)
+  // WallsLayer frustum culling
   const walls = c.walls?.placeables ?? [];
   const wallsVisible = c.walls?.objects?.visible !== false && c.walls?.visible !== false;
   const wallsHi = Boolean(c.walls?.highlightObjects);
@@ -309,7 +287,6 @@ export function updateStandardSceneCulling() {
     for (let i = 0; i < walls.length; i++) restoreStdCull(walls[i]);
   }
 
-  // Offscreen PointLightSource / PointDarknessSource mesh culling (skips offscreen light shader passes!)
   const culledLightMeshes = updateStandardLightMeshCulling(vp);
 
   perfStats.autoCulledTiles = culledTiles;
@@ -389,80 +366,6 @@ export function updateStandardLightMeshCulling(vp = null) {
   return culledLightMeshes;
 }
 
-/**
- * Switch purely decorative native tiles (no occlusion, no light/weather restriction, non-video)
- * onto PIXI's lightweight `"batch"` shader instead of Foundry's heavier `"batchOcclusion"` shader.
- * Always resets to `null` (never `"batchOcclusion"`) so CanvasDepthMask's `"batchDepth"` stays intact.
- */
-let _hasFastBatchTiles = false;
-
-export function syncSingleDecorativeTile(t, allow) {
-  const m = t?.mesh;
-  if (!m || m.destroyed || m._boundlessMesh) return;
-  if (!allow) {
-    if (m._blFastBatch) {
-      m.pluginName = null;
-      m._blFastBatch = false;
-    }
-    return;
-  }
-  // If a third-party module replaced the tile's shader (setShaderClass, including custom direct shaders where pluginName === null), release our `"batch"` override
-  if (m._blFastBatch && m._shader && m._shader.pluginName !== "batchOcclusion") {
-    m.pluginName = null;
-    m._blFastBatch = false;
-    return;
-  }
-  const doc = t.document;
-  // Check both document & mesh fields: PIXI "batch" shader ignores unoccludedAlpha (Tile opacity < 1),
-  // occlusion modes, and light/weather depth restrictions.
-  const docAlpha = doc?.alpha ?? 1;
-  const unoccAlpha = m.unoccludedAlpha ?? 1;
-  const hasDocOcc = doc?.occlusion?.modes ? doc.occlusion.modes.size > 0 : Boolean(doc?.occlusion?.mode);
-  const hasDocRestrict = Boolean(doc?.restrictions?.light || doc?.restrictions?.weather);
-  const isDecorative =
-    docAlpha >= 0.999 &&
-    unoccAlpha >= 0.999 &&
-    !hasDocOcc &&
-    !hasDocRestrict &&
-    !m.occlusionMode &&
-    !m.hoverFade &&
-    !m.restrictsLight &&
-    !m.restrictsWeather &&
-    !t.isVideo;
-  if (isDecorative) {
-    // Only switch default Foundry batchOcclusion tiles; preserve any custom tile shader (FXMaster, Showstopper, TokenMagic)
-    const shaderPlugin = m._shader?.pluginName ?? m.pluginName;
-    if (shaderPlugin === "batchOcclusion" && !m._blFastBatch) {
-      m.pluginName = "batch";
-      m._blFastBatch = true;
-      _hasFastBatchTiles = true;
-    }
-  } else if (m._blFastBatch) {
-    m.pluginName = null;
-    m._blFastBatch = false;
-  }
-}
-
-export function syncDecorativeTileShaders(enable) {
-  const tiles = globalThis.canvas?.tiles?.placeables;
-  const allow = Boolean(enable && PERF_CONFIG.perfEnabled && PERF_CONFIG.perfAutoCulling && isStandardSceneActive());
-  if (!allow) {
-    _tileShadersSynced = false;
-    if (!_hasFastBatchTiles || !tiles?.length) {
-      _hasFastBatchTiles = false;
-      return;
-    }
-  } else {
-    _tileShadersSynced = true;
-    if (!tiles?.length) return;
-  }
-  for (let i = 0; i < tiles.length; i++) {
-    syncSingleDecorativeTile(tiles[i], allow);
-  }
-  if (!allow) _hasFastBatchTiles = false;
-}
-
-let _cullRaf = null;
 function scheduleStandardCulling(immediateFrame = false) {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
   if (immediateFrame && typeof globalThis.requestAnimationFrame === "function") {
@@ -483,7 +386,7 @@ function scheduleStandardCulling(immediateFrame = false) {
 
 function scheduleLightMeshCulling() {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
-  if (_cullRaf !== null) return; // full pass already queued for this frame
+  if (_cullRaf !== null) return;
   if (typeof globalThis.requestAnimationFrame === "function") {
     if (_lightCullRaf !== null) return;
     _lightCullRaf = globalThis.requestAnimationFrame(() => {
@@ -506,7 +409,6 @@ export function normalizeAssetKey(url) {
   if (origin && clean.startsWith(origin)) {
     clean = clean.slice(origin.length);
   }
-  // Strip Foundry server routePrefix (e.g. "/foundry/") when configured
   let routePrefix = "";
   try {
     const rawRoute = globalThis.foundry?.utils?.getRoute?.("") ?? globalThis.ROUTE_PREFIX ?? "";
@@ -531,7 +433,6 @@ export function collectSceneActiveAssetUrls(scene) {
   };
   if (!scene) return used;
 
-  // Read _source first on v14 Scene documents to avoid triggering deprecated scene.background/foreground getters
   const srcBg = scene._source ? scene._source.background?.src : scene.background?.src;
   const srcFg = scene._source ? (scene._source.foreground?.src ?? scene._source.foreground) : (scene.foreground?.src ?? scene.foreground);
   add(srcBg);
@@ -562,7 +463,6 @@ export function collectSceneActiveAssetUrls(scene) {
 
 export function disposeStaleSceneVramTextures() {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVramCleanup) return { disposed: 0, bytes: 0 };
-  // Boundless scenes manage their own byte-budgeted LRUTextureManager; never evict their streamed assets here
   if (!isStandardSceneActive()) return { disposed: 0, bytes: 0 };
   const renderer = globalThis.canvas?.app?.renderer;
   const scene = globalThis.canvas?.scene;
@@ -603,7 +503,6 @@ export function disposeStaleSceneVramTextures() {
   };
   protectTex(globalThis.CONFIG?.Token?.ring?.ringClass?.baseTexture);
   protectTex(globalThis.CONFIG?.Token?.ring?.spritesheet?.baseTexture);
-  // Recursively protect every live BaseTexture attached to active display trees (weatherEffects, fog, modules, doors, rings)
   const c = globalThis.canvas;
   protectTex(c?.primary?.background?.texture);
   protectTex(c?.primary?.foreground?.texture);
@@ -626,32 +525,39 @@ export function disposeStaleSceneVramTextures() {
   for (const reg of c?.regions?.placeables ?? []) protectTex(reg?.mesh?.texture ?? reg?.texture);
   protectTex(c?.visibility?.visibilityOverlay?.texture);
 
+  // Protect any BaseTexture shared by multiple named textures in PIXI.utils.TextureCache (spritesheets / atlases)
+  const texCache = globalThis.PIXI?.utils?.TextureCache;
+  if (texCache) {
+    const btRefCount = new Map();
+    for (const k of Object.keys(texCache)) {
+      const bt = texCache[k]?.baseTexture;
+      if (!bt) continue;
+      const n = (btRefCount.get(bt) || 0) + 1;
+      btRefCount.set(bt, n);
+      if (n >= 2) protectedBts.add(bt);
+    }
+  }
+
   let disposed = 0;
   let bytes = 0;
 
-  // Snapshot because dispose() mutates managedTextures
   const list = managed.slice();
   for (let i = 0; i < list.length; i++) {
     const bt = list[i];
     if (!bt || bt.destroyed || bt.isRenderTexture) continue;
     if (bt._boundlessManaged || protectedBts.has(bt)) continue;
-    // Only target large textures (>= 1024x1024, >= ~4 MB uncompressed RGBA)
     const w = bt.realWidth || bt.width || 0;
     const h = bt.realHeight || bt.height || 0;
     if (w * h < 1024 * 1024) continue;
 
-    // Require a real URL-backed resource so CanvasResource / dynamic spritesheets are never evicted
     const rawUrl = bt.resource?.url;
     if (!rawUrl || typeof rawUrl !== "string") continue;
     if (/\.(webm|mp4|m4v|ogg|ogv|mov|ktx2|dds|basis)(?:[?#]|$)/i.test(rawUrl)) continue;
     if (bt.resource?.constructor?.name?.includes?.("Compressed")) continue;
-    // Never evict global Foundry or module spritesheets / token packs (token rings, Hero in a Box, VFX, weather, UI atlases)
-    if (/(^|\/)(canvas\/tokens\/|multiple-rings\/|more-dynamic-token-rings\/|cs-rings\/|cs-hero-box\/|sh-hero-box[^/]*\/|showstopper\/|showstopper-plus\/|sequencer\/|fxmaster\/|fxmaster-plus\/|burn-living-map\/|jb2a|rings-[^/]+\.(webp|png))/i.test(rawUrl)) continue;
 
     const norm = normalizeAssetKey(rawUrl);
     if (!norm || activeUrls.has(norm)) continue;
 
-    // Dispose GPU texture handle only (keeps BaseTexture & JS cache intact)
     try {
       bt.dispose();
       const est = Math.round(w * h * 4 * (bt.mipmap ? 1.33 : 1));
@@ -706,7 +612,7 @@ function scheduleStandardLevelPrewarm() {
 
   _prewarmTimer = setTimeout(async () => {
     _prewarmTimer = null;
-    const loadTex = globalThis.foundry?.canvas?.loadTexture ?? globalThis.loadTexture;
+    const loadTex = globalThis.foundry?.canvas?.loadTexture;
     if (typeof loadTex !== "function") return;
     for (const src of urls) {
       if (gen !== _prewarmGen || !isStandardSceneActive() || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfIdleLevelPrewarm) {
@@ -727,31 +633,6 @@ function scheduleStandardLevelPrewarm() {
       } catch {}
     }
   }, 2200);
-}
-
-// ---------------------------------------------------------------------------
-// 4. One-Time Heavy Scene Optimize Hint for GMs
-// ---------------------------------------------------------------------------
-
-export function isHeavyStandardScene(scene) {
-  if (!scene) return false;
-  const sceneEnabled = Boolean(scene.flags?.[MODULE_ID]?.enabled);
-  const lvls = scene.levels ? Array.from(scene.levels) : [];
-  if (lvls.length > 0) {
-    const hasUnbaked = lvls.some((l) => {
-      const lc = l.flags?.[MODULE_ID];
-      return !(lc?.enabled === true || (sceneEnabled && lc?.enabled !== false));
-    });
-    if (!hasUnbaked) return false;
-  } else if (sceneEnabled) {
-    return false;
-  }
-  const w = Number(scene.width) || 0;
-  const h = Number(scene.height) || 0;
-  const pixels = w * h;
-  const tiles = scene.tiles?.size ?? scene.tiles?.length ?? 0;
-  const lights = scene.lights?.size ?? scene.lights?.length ?? 0;
-  return pixels >= 36_000_000 || tiles >= 30 || lights >= 60;
 }
 
 export function cancelAutoPerfTimers() {
@@ -780,7 +661,6 @@ export function installAutoPerfEngine(controller) {
   if (controller) {
     controller._restoreStandardCulling = restoreAllStandardCulling;
     controller._runStandardAutoPerf = () => {
-      syncDecorativeTileShaders(true);
       updateStandardSceneCulling();
       scheduleVramCleanup();
       scheduleStandardLevelPrewarm();
@@ -790,7 +670,6 @@ export function installAutoPerfEngine(controller) {
   if (globalThis.game?.settings?.get?.("core", "noCanvas")) return;
 
   Hooks.on("canvasReady", () => {
-    syncDecorativeTileShaders(true);
     updateStandardSceneCulling();
     scheduleVramCleanup();
     scheduleStandardLevelPrewarm();
@@ -806,35 +685,8 @@ export function installAutoPerfEngine(controller) {
     scheduleStandardCulling(true);
   });
 
-  Hooks.on("drawTile", (tile) => {
-    if (!isStandardSceneActive()) return;
-    if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfAutoCulling) {
-      syncSingleDecorativeTile(tile, true);
-      scheduleStandardCulling();
-    }
-  });
-
-  Hooks.on("refreshTile", (tile, flags) => {
-    if (!isStandardSceneActive()) return;
-    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
-    // O(1) update strictly for the refreshed tile (avoids O(N^2) 300ms+ freeze on 200+ tile scenes when TilesLayer activates or Showstopper slices tiles!)
-    if (!flags || flags.refreshMesh || flags.refreshShader || flags.refreshState || flags.refreshElevation) {
-      syncSingleDecorativeTile(tile, true);
-    }
-    scheduleStandardCulling();
-  });
-
-  for (const h of ["createTile", "updateTile", "deleteTile"]) {
-    Hooks.on(h, (doc) => {
-      if (!isStandardSceneActive()) return;
-      if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfAutoCulling) {
-        if (doc?.object) syncSingleDecorativeTile(doc.object, true);
-        scheduleStandardCulling();
-      }
-    });
-  }
-
   for (const h of [
+    "drawTile", "refreshTile", "createTile", "updateTile", "deleteTile",
     "createAmbientLight", "updateAmbientLight", "deleteAmbientLight",
     "createAmbientSound", "updateAmbientSound", "deleteAmbientSound",
     "createNote", "updateNote", "deleteNote",
@@ -852,23 +704,12 @@ export function installAutoPerfEngine(controller) {
     });
   }
 
-  // O(1) hover un-cull without triggering a full O(N) scene culling pass on every mouseover
   for (const h of ["hoverTile", "hoverAmbientLight", "hoverAmbientSound", "hoverNote", "hoverWall"]) {
     Hooks.on(h, (obj, hovered) => {
       if (!hovered || !obj || obj.destroyed || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling || !isStandardSceneActive()) return;
-      if (obj.mesh && !obj.mesh.destroyed && obj.mesh._blStdCulled) {
-        obj.mesh.renderable = true;
-        obj.mesh._blStdCulled = false;
-      }
-      const icon = obj.controls ?? obj.controlIcon;
-      if (icon && !icon.destroyed && icon._blStdCulled) {
-        icon.renderable = true;
-        icon._blStdCulled = false;
-      }
-      if (obj._blStdCulled) {
-        obj.renderable = true;
-        obj._blStdCulled = false;
-      }
+      restoreStdCull(obj.mesh);
+      restoreStdCull(obj.controls ?? obj.controlIcon);
+      restoreStdCull(obj);
     });
   }
 
@@ -886,8 +727,6 @@ export function installAutoPerfEngine(controller) {
 
   Hooks.on("canvasTearDown", () => {
     cancelAutoPerfTimers();
-    _hasFastBatchTiles = false;
     _hasStandardCulling = false;
-    _tileShadersSynced = false;
   });
 }

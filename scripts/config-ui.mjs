@@ -2,7 +2,6 @@ import {
   bakeSceneToBoundless,
   bakeSceneEditsToManifest,
   unbakeSceneFromBoundless,
-  buildDefaultBakeDir,
   isSceneBoundlessEditable,
   getUnbakedSceneLevels
 } from "./scene-baker.mjs";
@@ -12,9 +11,8 @@ const activeBakeScenes = new Set();
 const openBakeDialogs = new Set();
 
 function resolveSceneFromContextEl(li) {
-  const el = li instanceof HTMLElement ? li : li?.[0];
-  if (!el || el.dataset?.levelId) return null;
-  const sceneId = el.dataset?.sceneId || el.dataset?.entryId || el.dataset?.documentId;
+  if (!(li instanceof HTMLElement) || li.dataset?.levelId) return null;
+  const sceneId = li.dataset?.sceneId || li.dataset?.entryId || li.dataset?.documentId;
   return sceneId ? (game.scenes?.get?.(sceneId) ?? null) : null;
 }
 
@@ -299,38 +297,33 @@ export function registerConfigUI(controller) {
     if (!Array.isArray(options)) return;
 
     const pushOption = (label, icon, predicate, action) => {
-      if (options.some(opt => (opt.name ?? opt.label) === label)) return;
+      if (options.some(opt => (opt.label ?? opt.name) === label)) return;
       const run = (li) => {
         const scene = resolveSceneFromContextEl(li);
         if (scene) action(scene);
       };
       options.push({
-        name: label,
         label,
         icon,
-        condition: predicate,
         visible: predicate,
-        callback: (li) => run(li),
         onClick: (_event, li) => run(li)
       });
     };
 
-    const isChunkedOrSuperGrid = (scene) => {
-      const normUrl = (u) => String(u).replaceAll("modules/sh-megamap/", `modules/${MODULE_ID}/`);
+    const isChunkedScene = (scene) => {
       const cfg = scene?.flags?.[MODULE_ID];
       const urls = [];
-      const sUrl = cfg?.manifestUrl || (cfg?.enabled ? `modules/${MODULE_ID}/assets/pyramid/pyramid_manifest.json` : null);
-      if (sUrl) urls.push(normUrl(sUrl));
+      if (cfg?.manifestUrl) urls.push(String(cfg.manifestUrl));
       for (const lvl of scene?.levels || []) {
         const lUrl = lvl?.flags?.[MODULE_ID]?.manifestUrl;
-        if (lUrl) urls.push(normUrl(lUrl));
+        if (lUrl) urls.push(String(lUrl));
       }
       for (const u of urls) {
         const cached = controller?.manifestCache?.get?.(u);
-        if (cached?.chunks?.baseUrl || cached?.superGrid) return true;
+        if (cached?.chunks?.baseUrl) return true;
       }
       const man = (canvas?.scene?.id === scene?.id) ? controller?.manifest : null;
-      return Boolean(man?.chunks?.baseUrl || man?.superGrid);
+      return Boolean(man?.chunks?.baseUrl);
     };
 
     const canOptimize = (li) => {
@@ -342,7 +335,7 @@ export function registerConfigUI(controller) {
     const canManageBoundless = (li) => {
       if (!game.user?.isGM) return false;
       const scene = resolveSceneFromContextEl(li);
-      return Boolean(scene && !activeBakeScenes.has(scene.id) && !openBakeDialogs.has(scene.id) && isSceneBoundlessEditable(scene) && !isChunkedOrSuperGrid(scene));
+      return Boolean(scene && !activeBakeScenes.has(scene.id) && !openBakeDialogs.has(scene.id) && isSceneBoundlessEditable(scene) && !isChunkedScene(scene));
     };
 
     pushOption(

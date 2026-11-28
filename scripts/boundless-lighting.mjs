@@ -1,4 +1,5 @@
-import { MegaLightBatch, LIGHT_PAD_WORLD_PX } from "./light-batch.mjs";
+import { LIGHT_PAD_WORLD_PX } from "./light-batch.mjs";
+import { isShowstopperDoorLightingEnabled } from "./module-compat.mjs";
 import {
   MODULE_ID,
   getEffectiveScale,
@@ -6,7 +7,8 @@ import {
   getLevelRoofElevation,
   buildEdgeThresholdPx,
   resolveFoundryRoute,
-  hasPlayerOwnerLazy
+  hasPlayerOwnerLazy,
+  hasTokenPermissionLazy
 } from "./utils.mjs";
 
 export const SOCKET_NAME = `module.${MODULE_ID}`;
@@ -1133,7 +1135,7 @@ export const lightingMethods = {
     const mountedWall = this.wallEditor?.mountedByDoorKey?.get(dKey)?.wall;
     const deferRebakeMs = (!skipDeferRebake && !differsFromBaked && isOpen !== wasOpen
       && mountedWall && !mountedWall.destroyed && mountedWall.hasDoorMesh && mountedWall.doorMeshes?.size
-      && globalThis.showstopper?.doorLighting?.isEnabled?.())
+      && isShowstopperDoorLightingEnabled())
       ? (Number(mountedWall.document?.animation?.duration) || 750)
       : 0;
 
@@ -1145,6 +1147,11 @@ export const lightingMethods = {
 
     // Drive native Wall._onUpdate (DoorControl icon, DoorMesh animation, native door sound)
     const mountedUpdated = Boolean(this.wallEditor.applyDoorStateToMounted(dKey, ds, { playSound }));
+
+    // If an off-screen/unmounted door was closed remotely, sweep any lingering Showstopper open-leaf edges
+    if (!isOpen && !mountedUpdated) {
+      globalThis.showstopper?.doorLighting?.clearDoorAt?.(levelId, ptA.x, ptA.y, ptB.x, ptB.y);
+    }
 
     if (deferRebakeMs > 0) {
       let deferRetries = 0;
@@ -1210,7 +1217,7 @@ export const lightingMethods = {
     if (isOpen !== wasOpen && !deferRefresh) {
       const hasAnimatedDoorLighting = Boolean(
         mountedUpdated && mountedWall && !mountedWall.destroyed && mountedWall.hasDoorMesh && mountedWall.doorMeshes?.size
-        && globalThis.showstopper?.doorLighting?.isEnabled?.()
+        && isShowstopperDoorLightingEnabled()
       );
       this.updateSimAndLightBubbles(false);
       if (!hasAnimatedDoorLighting) {
@@ -1306,26 +1313,20 @@ export const lightingMethods = {
       doorType = Number(wallEdit.door) || 0;
       defaultDs = this._normalizeDoorState(wallEdit.ds, 0);
     } else if (!isConvertedWall) {
-      // Resolve raw door entry from inlineManifest, cached/fetched manifest, or chunk JSON
-      let spec = lvlCfg.inlineManifest || null;
-      if (!spec) {
-        const sceneCfg = targetScene.flags?.[MODULE_ID] || {};
-        const url = lvlCfg.manifestUrl
-          || sceneCfg.manifestUrl
-          || (sceneCfg.enabled ? `modules/${MODULE_ID}/assets/pyramid/pyramid_manifest.json` : null);
-        if (url && typeof this._fetchManifest === "function") {
-          try {
-            const m = await this._fetchManifest(url);
-            spec = m?.levels?.[levelId] || m || null;
-          } catch {}
-        }
+      // Resolve raw door entry from cached/fetched manifest or chunk JSON
+      let spec = null;
+      const sceneCfg = targetScene.flags?.[MODULE_ID] || {};
+      const url = lvlCfg.manifestUrl || sceneCfg.manifestUrl || null;
+      if (url && typeof this._fetchManifest === "function") {
+        try {
+          const m = await this._fetchManifest(url);
+          spec = m?.levels?.[levelId] || m || null;
+        } catch {}
       }
       let raw = spec?.sectors?.[sk]?.d?.[idx];
       if (!raw && spec?.chunks?.baseUrl && spec.chunks.chunkWorldPx > 0) {
         const simGrid = spec.simGrid || 40;
-        const sg = spec.superGrid;
-        const sgWorldPx = sg ? Math.max((sg.cols || 1) * (sg.regionPx || 100000), (sg.rows || 1) * (sg.regionPx || 100000)) : 0;
-        const simSectorPx = spec.simSectorPx || Math.ceil((sgWorldPx || spec.worldPx || 100000) / simGrid);
+        const simSectorPx = spec.simSectorPx || Math.ceil((spec.worldPx || 100000) / simGrid);
         const cx = Math.floor(((sx + 0.5) * simSectorPx) / spec.chunks.chunkWorldPx);
         const cy = Math.floor(((sy + 0.5) * simSectorPx) / spec.chunks.chunkWorldPx);
         if (cx >= 0 && cy >= 0) {
@@ -1511,51 +1512,31 @@ export const lightingMethods = {
           this.lightBatch.bakedRoofLevelId !== bakeLayer.level?.id
         );
         if (!hiddenUnderUpper && !ownedByViewedLevel) {
-          const isSuperGrid = Boolean(bakeLayer.spec?.superGrid);
-          const regionPx = bakeLayer.spec?.superGrid?.regionPx || 100000;
-          const b = bakeChunkData?.bounds || { x: 0, y: 0, w: regionPx, h: regionPx };
-          const isFullSuperGridProvince = isSuperGrid && (b.w === regionPx && b.h === regionPx);
-          if (isFullSuperGridProvince) {
-            if (!this.lightBatch.bakedRoofMask && !this._roofMaskBaking && bakeChunkData?.overlays) {
-              const ovList = Array.isArray(bakeChunkData.overlays) ? bakeChunkData.overlays : Object.values(bakeChunkData.overlays);
-              this._bakeRoofMaskFromList(ovList, {
-                originX: b.x || 0,
-                originY: b.y || 0,
-                regionW: b.w || regionPx,
-                regionH: b.h || regionPx,
-                repeat: true,
-                roofElevation: topElev,
-                roofLevelId: bakeLayer.level?.id || null
-              });
-            }
-          } else {
-            const allOvs = Object.values(bakeLayer.spec.overlays || {});
-            let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-            for (const ov of allOvs) {
-              if (!ov?.roof || ov.walls?.includes("anchor_")) continue;
-              const r = Math.hypot(ov.w || 0, ov.h || 0) * 0.5;
-              if (ov.cx - r < minX) minX = ov.cx - r;
-              if (ov.cy - r < minY) minY = ov.cy - r;
-              if (ov.cx + r > maxX) maxX = ov.cx + r;
-              if (ov.cy + r > maxY) maxY = ov.cy + r;
-            }
-            if (minX < maxX && minY < maxY) {
-              this._bakeRoofMaskFromList(allOvs, {
-                originX: minX,
-                originY: minY,
-                regionW: maxX - minX,
-                regionH: maxY - minY,
-                repeat: false,
-                roofElevation: topElev,
-                roofLevelId: bakeLayer.level?.id || null
-              });
-            } else if (!this.lightBatch.bakedRoofLevelId || this.lightBatch.bakedRoofLevelId === bakeLayer.level?.id) {
-              // All roof chunks unloaded on non-superGrid chunked map — cancel in-flight bake and release stale mask
-              this._roofMaskGen = (this._roofMaskGen || 0) + 1;
-              this._clearMacroRoofDepthMeshes?.();
-              this.lightBatch.disposeBakedRoofMask();
-              this._syncIndoorLightVisibility();
-            }
+          const allOvs = Object.values(bakeLayer.spec.overlays || {});
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          for (const ov of allOvs) {
+            if (!ov?.roof) continue;
+            const r = Math.hypot(ov.w || 0, ov.h || 0) * 0.5;
+            if (ov.cx - r < minX) minX = ov.cx - r;
+            if (ov.cy - r < minY) minY = ov.cy - r;
+            if (ov.cx + r > maxX) maxX = ov.cx + r;
+            if (ov.cy + r > maxY) maxY = ov.cy + r;
+          }
+          if (minX < maxX && minY < maxY) {
+            this._bakeRoofMaskFromList(allOvs, {
+              originX: minX,
+              originY: minY,
+              regionW: maxX - minX,
+              regionH: maxY - minY,
+              repeat: false,
+              roofElevation: topElev,
+              roofLevelId: bakeLayer.level?.id || null
+            });
+          } else if (!this.lightBatch.bakedRoofLevelId || this.lightBatch.bakedRoofLevelId === bakeLayer.level?.id) {
+            this._roofMaskGen = (this._roofMaskGen || 0) + 1;
+            this._clearMacroRoofDepthMeshes?.();
+            this.lightBatch.disposeBakedRoofMask();
+            this._syncIndoorLightVisibility();
           }
         }
       }
@@ -1650,10 +1631,10 @@ export const lightingMethods = {
     if (this.active) {
       const viewedBottom = getLevelBottomElevation(canvas.level);
       const hiddenUnderUpper = !layer.level?.isView && viewedBottom >= getLevelRoofElevation(layer.level);
-      const rebakeNonSuperGridRoof = Boolean(!hiddenUnderUpper && !layer.spec?.roofMaskUrl && !layer.spec?.superGrid);
+      const rebakeRoof = Boolean(!hiddenUnderUpper && !layer.spec?.roofMaskUrl);
       this._scheduleChunkBatchRefresh({
         needPyramid: !deferRefresh && !this._inUpdatePyramid,
-        roofBakeLayer: rebakeNonSuperGridRoof ? layer : null
+        roofBakeLayer: rebakeRoof ? layer : null
       });
     }
   }

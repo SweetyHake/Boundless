@@ -1,6 +1,11 @@
 import { TokenImpostorLayer } from "./token-impostors.mjs";
-import { MODULE_ID, getShowstopperMovementApi, getEffectiveScale, getLevelBaseElevation, hasTokenPermissionLazy, hasPlayerOwnerLazy } from "./utils.mjs";
-import { invalidateTokenLayerCache } from "./perf-gpu.mjs";
+import { MODULE_ID, getEffectiveScale, getLevelBaseElevation, hasTokenPermissionLazy, hasPlayerOwnerLazy } from "./utils.mjs";
+import {
+  getShowstopperMovementApi,
+  isTokenHiddenByShowstopper,
+  setTokenJumpShadowRenderable,
+  cleanupTokenShowstopperState
+} from "./module-compat.mjs";
 
 const TOKEN_SECTOR_PX = 4000;       // 40x40 cells per spatial bucket
 const MOUNT_ENTER_SCALE = 0.11;     // Start streaming native NPC placeables when descending past 0.11x (11px/token)
@@ -430,14 +435,11 @@ export class TokenStreamer {
         tok.renderable = true;
         if (tok.mesh && !tok.mesh.destroyed) {
           tok.mesh.renderable = true;
-          const hiddenByShowstopper = typeof tok._ssOcclusionAlpha === "number" && Number.isFinite(tok._ssOcclusionAlpha) && tok._ssOcclusionAlpha <= 0.01;
-          if (tok.visible !== false && !hiddenByShowstopper && tok.mesh.visible === false) {
+          if (tok.visible !== false && !isTokenHiddenByShowstopper(tok) && tok.mesh.visible === false) {
             tok.mesh.visible = true;
           }
         }
-        if (tok._ssJumpShadow && !tok._ssJumpShadow.destroyed) {
-          tok._ssJumpShadow.renderable = true;
-        }
+        setTokenJumpShadowRenderable(tok, true);
       }
     }
     this.impostors.unmount();
@@ -689,16 +691,11 @@ export class TokenStreamer {
           tok.mesh.renderable = wantRenderable;
           tokToggled = true;
         }
-        // Foundry v14 Token#_refreshVisibility sets mesh.visible = visible && renderable; restore it when returning to view,
-        // unless Showstopper intentionally hid the token (e.g. flying above camera lens occlusion).
-        const hiddenByShowstopper = typeof tok._ssOcclusionAlpha === "number" && Number.isFinite(tok._ssOcclusionAlpha) && tok._ssOcclusionAlpha <= 0.01;
-        if (wantRenderable && tok.visible !== false && !hiddenByShowstopper && tok.mesh.visible === false) {
+        if (wantRenderable && tok.visible !== false && !isTokenHiddenByShowstopper(tok) && tok.mesh.visible === false) {
           tok.mesh.visible = true;
         }
       }
-      if (tok._ssJumpShadow && !tok._ssJumpShadow.destroyed && tok._ssJumpShadow.renderable !== wantRenderable) {
-        tok._ssJumpShadow.renderable = wantRenderable;
-      }
+      setTokenJumpShadowRenderable(tok, wantRenderable);
       if (tokToggled) {
         if (!toggledDocs) toggledDocs = [];
         toggledDocs.push(doc);
@@ -714,9 +711,6 @@ export class TokenStreamer {
     }
 
     const anyRenderableToggled = Boolean(toggledDocs && toggledDocs.length > 0);
-    if (anyRenderableToggled || lodChanged) {
-      invalidateTokenLayerCache();
-    }
     if (anyRenderableToggled) {
       // Update ONLY the toggled tokens in O(K) on pan frames; on force sync, refresh all impostors too
       if (force) {
@@ -818,7 +812,7 @@ export class TokenStreamer {
 
   /** Kick off parallel non-blocking texture pre-decodes for the top queued tokens. */
   _primeQueueTextures() {
-    const loadTexFn = globalThis.foundry?.canvas?.loadTexture ?? globalThis.loadTexture;
+    const loadTexFn = globalThis.foundry?.canvas?.loadTexture;
     if (typeof loadTexFn !== "function" || this._drawQueue.length === 0) return;
 
     const gen = this._gen;
@@ -828,12 +822,14 @@ export class TokenStreamer {
       if (!qDoc || (globalThis.canvas?.scene?.tokens?.has && !globalThis.canvas.scene.tokens.has(qDoc.id))) continue;
       const src = this._getDocTexSrc(qDoc);
       if (!src || this._isTexReady(src) || this._inflightTexLoads.has(src)) continue;
+      let ok = false;
       const p = Promise.resolve(loadTexFn(src))
+        .then((tex) => { ok = Boolean(tex && !tex.destroyed); return tex; })
         .catch(() => null)
         .finally(() => {
           if (gen !== this._gen) return;
           this._inflightTexLoads.delete(src);
-          this._decodedTexSrcs.add(src);
+          if (ok) this._decodedTexSrcs.add(src);
           if (this.enabled && this._drawQueue.length > 0) {
             this._scheduleDrawPump();
           }
@@ -944,10 +940,10 @@ export class TokenStreamer {
         this._drawingIds.add(doc.id);
         let abortedPump = false;
         try {
-          const loadTexFn = globalThis.foundry?.canvas?.loadTexture ?? globalThis.loadTexture;
+          const loadTexFn = globalThis.foundry?.canvas?.loadTexture;
           if (texSrc && !this._isTexReady(texSrc) && typeof loadTexFn === "function") {
-            await loadTexFn(texSrc);
-            if (gen === this._gen) this._decodedTexSrcs.add(texSrc);
+            const loadedTex = await loadTexFn(texSrc);
+            if (gen === this._gen && loadedTex && !loadedTex.destroyed) this._decodedTexSrcs.add(texSrc);
           }
           if (!this.enabled || gen !== this._gen || !canvas?.ready) {
             abortedPump = true;
@@ -1016,7 +1012,7 @@ export class TokenStreamer {
           if ((!this._nativeTokensActive || offscreenAfterDraw) && !obj.controlled) {
             obj.renderable = false;
             if (obj.mesh && !obj.mesh.destroyed) obj.mesh.renderable = false;
-            if (obj._ssJumpShadow && !obj._ssJumpShadow.destroyed) obj._ssJumpShadow.renderable = false;
+            setTokenJumpShadowRenderable(obj, false);
             this.impostors.setFadeOverride(doc.id, null);
             this.impostors.upsertToken(doc);
             this.impostors.flush();
@@ -1031,7 +1027,7 @@ export class TokenStreamer {
             this.controller._roofHiddenTokens?.add?.(obj);
             obj.renderable = false;
             if (obj.mesh && !obj.mesh.destroyed) obj.mesh.renderable = false;
-            if (obj._ssJumpShadow && !obj._ssJumpShadow.destroyed) obj._ssJumpShadow.renderable = false;
+            setTokenJumpShadowRenderable(obj, false);
             this.impostors.upsertToken(doc);
             this.impostors.setFadeOverride(doc.id, null);
             this.impostors.flush();
@@ -1157,23 +1153,13 @@ export class TokenStreamer {
     if (candidates.length === 0) return;
     candidates.sort((a, b) => a.lastSeen - b.lastSeen);
 
-    const ssApi = getShowstopperMovementApi();
     const maxToEvict = Math.min(24, Math.max(0, placeables.length - targetKeep));
     let evicted = 0;
     for (let i = 0; i < candidates.length && i < maxToEvict; i++) {
       const { tok, doc } = candidates[i];
       try {
         this._finishFadeImmediate(doc.id);
-        // Clean up Showstopper jump/fly shadow & DoF filter references before destroying offscreen placeable
-        if (ssApi?.clearJumpStateForToken) {
-          try { ssApi.clearJumpStateForToken(tok, { destroyShadow: true }); } catch {}
-        } else if (tok._ssJumpShadow && !tok._ssJumpShadow.destroyed) {
-          try {
-            tok._ssJumpShadow.parent?.removeChild?.(tok._ssJumpShadow);
-            tok._ssJumpShadow.destroy?.();
-          } catch {}
-          tok._ssJumpShadow = null;
-        }
+        cleanupTokenShowstopperState(tok);
         this.controller?._roofHiddenTokens?.delete?.(tok);
         layer.objects.removeChild(tok);
         tok.destroy({ children: true });
@@ -1187,7 +1173,6 @@ export class TokenStreamer {
     }
 
     if (evicted > 0) {
-      invalidateTokenLayerCache();
       this.impostors.markVisibilityDirty();
     }
 
@@ -1294,7 +1279,7 @@ export class TokenStreamer {
       if (!this._nativeTokensActive && !tok.controlled) {
         tok.renderable = false;
         if (tok.mesh && !tok.mesh.destroyed) tok.mesh.renderable = false;
-        if (tok._ssJumpShadow && !tok._ssJumpShadow.destroyed) tok._ssJumpShadow.renderable = false;
+        setTokenJumpShadowRenderable(tok, false);
       } else if (this._lastVp) {
         this._queueSyncMicrotask(false);
       }
@@ -1446,8 +1431,7 @@ export class TokenStreamer {
       obj.renderable = true;
       if (obj.mesh && !obj.mesh.destroyed) {
         obj.mesh.renderable = true;
-        const hiddenByShowstopper = Boolean(obj._ssHideMesh || (typeof obj._ssOcclusionAlpha === "number" && Number.isFinite(obj._ssOcclusionAlpha) && obj._ssOcclusionAlpha <= 0.01));
-        if (obj.visible !== false && !hiddenByShowstopper && obj.mesh.visible === false) {
+        if (obj.visible !== false && !isTokenHiddenByShowstopper(obj) && obj.mesh.visible === false) {
           obj.mesh.visible = true;
         }
       }
@@ -1456,7 +1440,6 @@ export class TokenStreamer {
     if (obj && !obj.destroyed && obj.parent === canvas.tokens.objects && !this.isTokenDrawing(obj)) {
       if (!obj.renderable || (obj.mesh && !obj.mesh.destroyed && (!obj.mesh.renderable || obj.mesh.visible === false))) {
         revealObjMesh(obj);
-        invalidateTokenLayerCache();
         this.impostors.upsertToken(doc);
         this.impostors.flush();
       }
@@ -1477,7 +1460,6 @@ export class TokenStreamer {
       obj = doc._object;
       if (obj && !obj.destroyed && obj.parent === canvas.tokens?.objects) {
         revealObjMesh(obj);
-        invalidateTokenLayerCache();
         this.impostors.upsertToken(doc);
         this.impostors.flush();
         return obj;
@@ -1488,10 +1470,10 @@ export class TokenStreamer {
     this._drawingIds.add(doc.id);
     try {
       const texSrc = this._getDocTexSrc(doc);
-      const loadTexFn = globalThis.foundry?.canvas?.loadTexture ?? globalThis.loadTexture;
+      const loadTexFn = globalThis.foundry?.canvas?.loadTexture;
       if (texSrc && !this._isTexReady(texSrc) && typeof loadTexFn === "function") {
-        await loadTexFn(texSrc);
-        if (gen === this._gen) this._decodedTexSrcs.add(texSrc);
+        const loadedTex = await loadTexFn(texSrc);
+        if (gen === this._gen && loadedTex && !loadedTex.destroyed) this._decodedTexSrcs.add(texSrc);
       }
       if (!this.enabled || gen !== this._gen || !canvas?.ready) return null;
       if (!canvas.scene?.tokens?.has?.(doc.id) || !doc.viewed) return null;
@@ -1516,7 +1498,6 @@ export class TokenStreamer {
       obj.applyRenderFlags?.();
       revealObjMesh(obj);
       this.lastSeenMs.set(doc.id, performance.now());
-      invalidateTokenLayerCache();
       this.impostors.upsertToken(doc);
       this.impostors.flush();
       return obj;
@@ -1655,8 +1636,7 @@ export class TokenStreamer {
             tok.mesh.renderable = true;
             revealedAny = true;
           }
-          const hiddenByShowstopper = typeof tok._ssOcclusionAlpha === "number" && Number.isFinite(tok._ssOcclusionAlpha) && tok._ssOcclusionAlpha <= 0.01;
-          if (tok.visible !== false && !hiddenByShowstopper && tok.mesh.visible === false) {
+          if (tok.visible !== false && !isTokenHiddenByShowstopper(tok) && tok.mesh.visible === false) {
             tok.mesh.visible = true;
           }
         }
@@ -1665,7 +1645,6 @@ export class TokenStreamer {
       }
     }
     if (revealedAny) {
-      invalidateTokenLayerCache();
       this.impostors.refreshVisibility(true);
       this.impostors.flush();
     }
@@ -1755,20 +1734,24 @@ export class TokenStreamer {
     }
 
     // Pre-decode first lookahead textures in parallel so Token#draw() never stalls
-    const loadTexFn = globalThis.foundry?.canvas?.loadTexture ?? globalThis.loadTexture;
+    const loadTexFn = globalThis.foundry?.canvas?.loadTexture;
     const primeSlice = (queue) => {
       if (typeof loadTexFn !== "function") return;
       const n = Math.min(6, queue.length);
       for (let i = 0; i < n; i++) {
         const src = this._getDocTexSrc(queue[i]);
         if (!src || this._isTexReady(src) || this._inflightTexLoads.has(src)) continue;
-        const p = Promise.resolve(loadTexFn(src)).catch(() => null).finally(() => {
-          if (gen === this._gen) {
-            this._inflightTexLoads.delete(src);
-            this._decodedTexSrcs.add(src);
-            if (this.enabled && this._drawQueue.length > 0) this._scheduleDrawPump();
-          }
-        });
+        let ok = false;
+        const p = Promise.resolve(loadTexFn(src))
+          .then((tex) => { ok = Boolean(tex && !tex.destroyed); return tex; })
+          .catch(() => null)
+          .finally(() => {
+            if (gen === this._gen) {
+              this._inflightTexLoads.delete(src);
+              if (ok) this._decodedTexSrcs.add(src);
+              if (this.enabled && this._drawQueue.length > 0) this._scheduleDrawPump();
+            }
+          });
         this._inflightTexLoads.set(src, p);
       }
     };
@@ -1812,8 +1795,8 @@ export class TokenStreamer {
         try {
           const src = this._getDocTexSrc(doc);
           if (src && !this._isTexReady(src) && typeof loadTexFn === "function") {
-            await loadTexFn(src);
-            if (gen === this._gen) this._decodedTexSrcs.add(src);
+            const loadedTex = await loadTexFn(src);
+            if (gen === this._gen && loadedTex && !loadedTex.destroyed) this._decodedTexSrcs.add(src);
           }
           if (selectGen !== this._selectGen || gen !== this._gen || !this.enabled || !canvas?.ready || !layer.active) break;
           if (!canvas.scene?.tokens?.has?.(doc.id)) continue;
@@ -1829,7 +1812,7 @@ export class TokenStreamer {
             if (obj && !obj.destroyed && !this._nativeTokensActive && !obj.controlled) {
               obj.renderable = false;
               if (obj.mesh && !obj.mesh.destroyed) obj.mesh.renderable = false;
-              if (obj._ssJumpShadow && !obj._ssJumpShadow.destroyed) obj._ssJumpShadow.renderable = false;
+              setTokenJumpShadowRenderable(obj, false);
               this.impostors.markVisibilityDirty();
             }
             break;
@@ -1859,8 +1842,7 @@ export class TokenStreamer {
           obj.renderable = wantVis;
           if (obj.mesh && !obj.mesh.destroyed) {
             obj.mesh.renderable = wantVis;
-            const hiddenByShowstopper = typeof obj._ssOcclusionAlpha === "number" && Number.isFinite(obj._ssOcclusionAlpha) && obj._ssOcclusionAlpha <= 0.01;
-            if (wantVis && obj.visible !== false && !hiddenByShowstopper && obj.mesh.visible === false) {
+            if (wantVis && obj.visible !== false && !isTokenHiddenByShowstopper(obj) && obj.mesh.visible === false) {
               obj.mesh.visible = true;
             }
           }
@@ -1902,8 +1884,7 @@ export class TokenStreamer {
                     tok.renderable = true;
                     if (tok.mesh && !tok.mesh.destroyed) {
                       tok.mesh.renderable = true;
-                      const hiddenByShowstopper = Boolean(tok._ssHideMesh || (typeof tok._ssOcclusionAlpha === "number" && Number.isFinite(tok._ssOcclusionAlpha) && tok._ssOcclusionAlpha <= 0.01));
-                      if (tok.visible !== false && !hiddenByShowstopper && tok.mesh.visible === false) tok.mesh.visible = true;
+                      if (tok.visible !== false && !isTokenHiddenByShowstopper(tok) && tok.mesh.visible === false) tok.mesh.visible = true;
                     }
                   }
                 }
@@ -1913,7 +1894,6 @@ export class TokenStreamer {
             }
           }
         });
-        invalidateTokenLayerCache();
         this.impostors.markVisibilityDirty();
       }
 
@@ -1936,101 +1916,5 @@ export class TokenStreamer {
 
     this._selectRafId = sched(() => { step(); });
     return { immediate, queued: queue.length, capped };
-  }
-
-  /* ------------------------- Utility: Migrate / Populate Native Tokens ------------------------- */
-
-  /** Restore any legacy `flags["boundless"].virtualTokens` back into native `scene.tokens` and remove the flag. */
-  async restoreLegacyVirtualTokens(scene = canvas?.scene) {
-    if (!game.user?.isActiveGM || !scene) return 0;
-    const legacy = scene.flags?.[MODULE_ID]?.virtualTokens;
-    if (!legacy || typeof legacy !== "object") return 0;
-    const entries = Object.values(legacy).filter(Boolean);
-    if (!entries.length) {
-      await scene.unsetFlag(MODULE_ID, "virtualTokens");
-      return 0;
-    }
-
-    let restored = 0;
-    for (let i = 0; i < entries.length; i += 100) {
-      const slice = entries.slice(i, i + 100);
-      const batch = [];
-      for (const e of slice) {
-        const actor = e.actorId ? game.actors?.get?.(e.actorId) : null;
-        const ov = {
-          x: e.x, y: e.y, elevation: e.elevation ?? 0, rotation: e.rotation ?? 0,
-          width: e.width ?? 1, height: e.height ?? 1, hidden: Boolean(e.hidden),
-          disposition: e.disposition ?? CONST.TOKEN_DISPOSITIONS.HOSTILE, name: e.name || "NPC"
-        };
-        if (e.level && scene.levels?.has?.(e.level)) ov.level = e.level;
-        const obj = actor?.getTokenDocument ? (await actor.getTokenDocument(ov)).toObject() : { actorId: e.actorId, ...ov };
-        if (e.delta) obj.delta = foundry.utils.deepClone(e.delta);
-        delete obj._id;
-        batch.push(obj);
-      }
-      const created = await scene.createEmbeddedDocuments("Token", batch);
-      restored += created.length;
-    }
-    await scene.unsetFlag(MODULE_ID, "virtualTokens");
-    return restored;
-  }
-
-  /**
-   * Populate the scene with `count` 100% native `TokenDocument`s spread across cities/provinces.
-   * Thanks to `LazyTokenLayer`, only tokens inside the viewport actually draw or materialize `ActorDelta`.
-   */
-  async spawnNativePopulation(count = 500, { scene = canvas?.scene } = {}) {
-    if (!game.user?.isActiveGM || !scene) return 0;
-    const actors = (game.actors?.contents || []).filter(a => a.type !== "character" && a.prototypeToken?.texture?.src);
-    const pool = (actors.length ? actors : (game.actors?.contents || []).filter(a => a.prototypeToken?.texture?.src)).slice(0, 32);
-    if (!pool.length) {
-      ui.notifications?.warn("В мире нет актёров с текстурой токена для заселения.");
-      return 0;
-    }
-
-    const worldW = scene.width || 100000;
-    const worldH = scene.height || 100000;
-    const is6000 = worldW >= 500000;
-    const hubs = [];
-    if (is6000) {
-      for (let gy = 0; gy < 6; gy++) {
-        for (let gx = 0; gx < 6; gx++) {
-          hubs.push({ x: gx * 100000 + 26500, y: gy * 100000 + 53000, spread: 4200 });
-          hubs.push({ x: gx * 100000 + 72000, y: gy * 100000 + 28000, spread: 3600 });
-        }
-      }
-    } else {
-      hubs.push(
-        { x: 26500, y: 53000, spread: 5000 },
-        { x: 52000, y: 50000, spread: 4500 },
-        { x: 74000, y: 31000, spread: 4000 },
-        { x: 24000, y: 24000, spread: 4000 }
-      );
-    }
-
-    let seed = 1337;
-    const rand = () => {
-      seed = (seed * 1664525 + 1013904223) >>> 0;
-      return seed / 4294967296;
-    };
-
-    let createdTotal = 0;
-    for (let offset = 0; offset < count; offset += 150) {
-      const end = Math.min(count, offset + 150);
-      const batch = [];
-      for (let i = offset; i < end; i++) {
-        const actor = pool[i % pool.length];
-        const hub = hubs[i % hubs.length];
-        const angle = rand() * Math.PI * 2;
-        const dist = Math.sqrt(rand()) * hub.spread;
-        const x = Math.max(400, Math.min(worldW - 400, Math.round((hub.x + Math.cos(angle) * dist) / 100) * 100));
-        const y = Math.max(400, Math.min(worldH - 400, Math.round((hub.y + Math.sin(angle) * dist) / 100) * 100));
-        const td = await actor.getTokenDocument({ x, y });
-        batch.push(td.toObject());
-      }
-      const created = await scene.createEmbeddedDocuments("Token", batch);
-      createdTotal += created.length;
-    }
-    return createdTotal;
   }
 }

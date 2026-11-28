@@ -502,57 +502,6 @@ test("LRUTextureManager preserves Foundry PIXI.Assets on stale fallback textures
   assert.equal(tm.prune(null), 0, "prune(null) must not throw");
 });
 
-test("CharacterPinManager preserves PIXI/DOM on unchanged rebuild, clamps narrow safe bounds, and cleans up ticker on unmount", async () => {
-  installBaseGlobals();
-  let removedTicker = false;
-  const mockTicker = { add() {}, remove() { removedTicker = true; } };
-  globalThis.window = { innerWidth: 320, innerHeight: 480 };
-  globalThis.document = {
-    getElementById: () => null,
-    createElement: () => ({ style: {}, classList: { add() {}, remove() {} }, appendChild() {}, remove() {}, addEventListener() {} }),
-    body: { appendChild() {} }
-  };
-  globalThis.canvas = {
-    controls: new PIXI.Container(),
-    app: { ticker: mockTicker },
-    stage: { scale: { x: 1 }, pivot: { x: 0, y: 0 } },
-    screenDimensions: [320, 480],
-    level: { id: "lvl1" },
-    grid: { size: 100 }
-  };
-
-  const { CharacterPinManager } = await import("../scripts/character-pins.mjs");
-  const mgr = new CharacterPinManager({ active: true });
-  mgr._cachedLeftInset = 280;
-  mgr._cachedRightInset = 280;
-  mgr._lastSidebarCheckMs = performance.now();
-  const safe = mgr._getSafeScreenBounds();
-  assert.ok(safe.right >= safe.left + 80, `safe bounds must never invert (left=${safe.left}, right=${safe.right})`);
-
-  // Verify rebuild diffs targets and avoids destroying unchanged entries
-  mgr.container = new PIXI.Container();
-  mgr.edgeLayerEl = { style: {}, remove() {} };
-  mgr._ticker = mockTicker;
-  mgr._tickerFn = () => {};
-  mgr._tickerAdded = true;
-  let destroyCalls = 0;
-  const fakeEntry = {
-    id: "pc1", name: "Hero", colorCss: "#f5c96b", portraitSrc: "hero.webp", isSelf: true,
-    tokenDoc: { id: "pc1", parent: { id: "s1" }, x: 0, y: 0 },
-    root: { position: { set() {} }, visible: false, destroy() { destroyCalls++; } },
-    edgeEl: { style: {}, classList: { add() {}, remove() {} }, remove() {} },
-    arrowEl: { style: {} }, levelBadgeEl: { style: {} }, subEl: { textContent: "" }
-  };
-  mgr.entries = [fakeEntry];
-  mgr._collectTrackedTargets = () => [{ id: "pc1", name: "Hero", colorCss: "#f5c96b", portraitSrc: "hero.webp", isSelf: true, tokenDoc: fakeEntry.tokenDoc, actor: null, user: null }];
-  mgr.rebuild({ flags: {} });
-  assert.equal(destroyCalls, 0, "unchanged PC targets must not tear down existing PIXI/DOM pin entries");
-
-  mgr.unmount();
-  assert.equal(removedTicker, true, "unmount must remove ticker callback from stored ticker");
-  assert.equal(mgr.enabled, false, "unmount must reset enabled to false");
-});
-
 test("MegaLightBatch.syncDarknessLevel accumulates 240Hz micro-steps across darkMin threshold", async () => {
   installBaseGlobals();
   const { MegaLightBatch } = await import("../scripts/light-batch.mjs");
@@ -787,53 +736,43 @@ test("pyramidMethods.retireMesh / acquireMesh prevents double-pool corruption an
   assert.equal(reused._occludedBySameElevationSurfaces, true);
 });
 
-test("stepCrossfades survives NaN dtMs, retires superGrid z=0 roofs, and preserves blockFlags z=6 fallback at z=7", async () => {
+test("stepCrossfades survives NaN dtMs and retires z=0 roofs cleanly", async () => {
   installBaseGlobals();
   const { pyramidMethods } = await import("../scripts/boundless-pyramid.mjs");
 
   const retiredMeshes = [];
-  const sgLayer = {
+  const layer = {
     level: { id: "lvl1", isView: true },
     hasPyramid: true,
-    zOffset: 3,
     lastTargetZ: 0,
-    bounds: { x: 0, y: 0, w: 600000, h: 600000 },
-    spec: { blockFlags: ["6666"] }
-  };
-  const z7Layer = {
-    level: { id: "lvl2", isView: true },
-    hasPyramid: true,
-    zOffset: 0,
-    lastTargetZ: 7,
     bounds: { x: 0, y: 0, w: 100000, h: 100000 },
-    spec: { blockFlags: ["6666"] }
+    spec: {}
   };
 
   globalThis.canvas = {
     ready: true,
-    stage: { scale: { x: 0.01 }, pivot: { x: 300000, y: 300000 } },
+    stage: { scale: { x: 0.01 }, pivot: { x: 50000, y: 50000 } },
     screenDimensions: [1600, 1000],
-    dimensions: { width: 600000, height: 600000 },
+    dimensions: { width: 100000, height: 100000 },
     primary: { sortDirty: false, levelTextures: [] },
     masks: { occlusion: { occludedSurfaces: null }, depth: { renderDirty: false } },
     tiles: { placeables: [] }
   };
 
   const roofMesh = { visible: true, destroyed: false, occlusionMode: 1 };
-  const fadeTile = { key: "lvl1::1_0_0", levelId: "lvl1", channel: "bg", layer: sgLayer, z: 1, x: 0, y: 0, x0: 0, y0: 0, sizePx: 300000, ready: true, desired: true, alpha: 0.5, awaitingSwap: false, mesh: { visible: true, unoccludedAlpha: 0.5 } };
-  const fallbackZ6 = { key: "lvl2::6_0_0", levelId: "lvl2", channel: "bg", layer: z7Layer, z: 6, x: 0, y: 0, x0: 0, y0: 0, sizePx: 1562.5, ready: true, desired: true, isReveal: true, alpha: 1.0, awaitingSwap: false, mesh: { visible: true, unoccludedAlpha: 1.0 } };
+  const fadeTile = { key: "lvl1::1_0_0", levelId: "lvl1", channel: "bg", layer, z: 1, x: 0, y: 0, x0: 0, y0: 0, sizePx: 50000, ready: true, desired: true, alpha: 0.5, awaitingSwap: false, mesh: { visible: true, unoccludedAlpha: 0.5 } };
 
   const ctrl = Object.assign(Object.create(pyramidMethods), {
     active: true,
-    visibleLevelLayers: [sgLayer, z7Layer],
-    levelLayers: new Map([["lvl1", sgLayer], ["lvl2", z7Layer]]),
-    tilesByKey: new Map([[fadeTile.key, fadeTile], [fallbackZ6.key, fallbackZ6]]),
-    activeOverlays: new Map([["lvl1::ov1", { levelId: "lvl1", retiring: true, roofMesh, ovSpec: { cx: 300000, cy: 300000, w: 500, h: 500 } }]]),
+    visibleLevelLayers: [layer],
+    levelLayers: new Map([["lvl1", layer]]),
+    tilesByKey: new Map([[fadeTile.key, fadeTile]]),
+    activeOverlays: new Map([["lvl1::ov1", { levelId: "lvl1", retiring: true, roofMesh, ovSpec: { cx: 50000, cy: 50000, w: 500, h: 500 } }]]),
     activeVirtualTiles: new Map(),
     pendingTileMounts: [],
     pendingOverlayMounts: [],
     pendingVirtualTileMounts: [],
-    _revealTileKeys: new Set([fallbackZ6.key]),
+    _revealTileKeys: new Set(),
     _hiddenNativeLevelBg: new Map(),
     _hiddenNativeLevelFg: new Map(),
     _tilesDirty: true,
@@ -850,9 +789,8 @@ test("stepCrossfades survives NaN dtMs, retires superGrid z=0 roofs, and preserv
   ctrl.stepCrossfades(NaN);
 
   assert.ok(Number.isFinite(fadeTile.alpha) && fadeTile.alpha > 0.5, "NaN dtMs must fall back cleanly and advance fade");
-  assert.equal(ctrl.activeOverlays.size, 0, "superGrid z=0 retiring roof must retire even when localZ < 0");
+  assert.equal(ctrl.activeOverlays.size, 0, "z=0 retiring roof must retire cleanly");
   assert.equal(retiredMeshes.length, 1);
-  assert.equal(fallbackZ6.desired, true, "live blockFlags z=6 fallback tile at targetZ=7 must not be deleted on reveal cleanup");
 });
 
 test("computePredictiveViewportRect never inverts bounds and isLevelAbove handles Infinity/ties", async () => {
@@ -875,12 +813,12 @@ test("computePredictiveViewportRect never inverts bounds and isLevelAbove handle
   assert.equal(isLevelAbove(lvlA, lvlB), false);
 });
 
-test("perf-auto normalizeAssetKey strips routePrefix, protects live BaseTextures, and preserves custom tile shaders", async () => {
+test("perf-auto normalizeAssetKey strips routePrefix and protects live BaseTextures", async () => {
   installBaseGlobals();
   globalThis.location = { origin: "https://example.test" };
   globalThis.foundry = { utils: { getRoute: (p) => `/foundry/${p}` } };
 
-  const { normalizeAssetKey, disposeStaleSceneVramTextures, syncDecorativeTileShaders } = await import("../scripts/perf-auto.mjs");
+  const { normalizeAssetKey, disposeStaleSceneVramTextures } = await import("../scripts/perf-auto.mjs");
   const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
   PERF_CONFIG.perfEnabled = true;
   PERF_CONFIG.perfAutoCulling = true;
@@ -897,8 +835,7 @@ test("perf-auto normalizeAssetKey strips routePrefix, protects live BaseTextures
   const liveBt = { realWidth: 2048, realHeight: 2048, resource: { url: "https://example.test/foundry/custom/live.webp" }, dispose() { liveDisposed = true; } };
   const staleBt = { realWidth: 2048, realHeight: 2048, resource: { url: "https://example.test/foundry/maps/old_scene.webp" }, dispose() { staleDisposed = true; } };
 
-  const customTileMesh = { destroyed: false, pluginName: "customFxShader", occlusionMode: 0, restrictsLight: false, restrictsWeather: false, texture: { baseTexture: liveBt } };
-  const defaultTileMesh = { destroyed: false, pluginName: "batchOcclusion", occlusionMode: 0, restrictsLight: false, restrictsWeather: false, texture: { baseTexture: liveBt } };
+  const customTileMesh = { destroyed: false, texture: { baseTexture: liveBt } };
 
   globalThis.canvas = {
     ready: true,
@@ -906,8 +843,7 @@ test("perf-auto normalizeAssetKey strips routePrefix, protects live BaseTextures
     app: { renderer: { texture: { managedTextures: [liveBt, staleBt] } } },
     tiles: {
       placeables: [
-        { document: { alpha: 1, occlusion: {}, restrictions: {} }, isVideo: false, mesh: customTileMesh },
-        { document: { alpha: 1, occlusion: {}, restrictions: {} }, isVideo: false, mesh: defaultTileMesh }
+        { document: { alpha: 1, occlusion: {}, restrictions: {} }, isVideo: false, mesh: customTileMesh }
       ]
     }
   };
@@ -915,39 +851,15 @@ test("perf-auto normalizeAssetKey strips routePrefix, protects live BaseTextures
   disposeStaleSceneVramTextures();
   assert.equal(liveDisposed, false, "live scene tile BaseTexture must never be disposed from VRAM");
   assert.equal(staleDisposed, true, "stale off-scene large texture should be disposed");
-
-  syncDecorativeTileShaders(true);
-  assert.equal(customTileMesh.pluginName, "customFxShader", "custom tile shader must not be overwritten with batch");
-  assert.equal(defaultTileMesh.pluginName, "batch", "default decorative batchOcclusion tile should use batch");
 });
 
-test("buildMeasureCacheKey bails out on waypoint terrain/cost and rewriteShaderNoiseGlsl preserves custom shaders", async () => {
+test("buildMeasureCacheKey bails out on waypoint terrain/cost", async () => {
   installBaseGlobals();
   const { buildMeasureCacheKey } = await import("../scripts/perf-cpu.mjs");
-  const { rewriteShaderNoiseGlsl } = await import("../scripts/perf-gpu.mjs");
 
   assert.notEqual(buildMeasureCacheKey([{ x: 0, y: 0 }, { x: 100, y: 0 }], {}), null);
   assert.equal(buildMeasureCacheKey([{ x: 0, y: 0 }, { x: 100, y: 0, terrain: { difficulty: 2 } }], {}), null, "waypoint terrain must bypass memo cache");
   assert.equal(buildMeasureCacheKey([{ x: 0, y: 0 }, { x: 100, y: 0, cost: 10 }], {}), null, "waypoint explicit cost must bypass memo cache");
-
-  // Custom noise() without return mix() followed by another function with return mix() must NOT be corrupted
-  const customGlsl = [
-    "precision mediump float;",
-    "float noise(in vec2 uv) { return fract(sin(dot(uv, vec2(12.9898, 78.233)))); }",
-    "float helper(float a, float b) { return mix(a, b, 0.5); }"
-  ].join("\n");
-  const customRes = rewriteShaderNoiseGlsl(customGlsl);
-  assert.equal(customRes.modified, false, "non-Foundry noise() must not eat subsequent functions");
-  assert.equal(customRes.src, customGlsl);
-
-  // Shader without precision line but with #extension must place uniform AFTER #extension
-  const extGlsl = [
-    "#extension GL_OES_standard_derivatives : enable",
-    "float noise(in vec2 uv) { vec2 i = floor(uv); return mix(0.0, 1.0, i.x); }"
-  ].join("\n");
-  const extRes = rewriteShaderNoiseGlsl(extGlsl);
-  assert.equal(extRes.modified, true);
-  assert.ok(extRes.src.indexOf("#extension") < extRes.src.indexOf("uniform sampler2D uBoundlessNoise;"), "uniform must be inserted after #extension directives");
 });
 
 test("lang/ru.json and lang/en.json have identical keys and contain no forbidden UI characters", async () => {
@@ -1465,9 +1377,9 @@ test("ChunkedFogManager SHARED brush reveal does not taint privateCanvas, while 
   assert.equal(fog._dirtyPrivate.has("0_0"), true, "SHARED erase with hasPrivate must mark _dirtyPrivate");
 });
 
-test("perf-auto handles 90-degree rotated camera viewport and avoids deprecated TileDocument#occlusion.mode", async () => {
+test("perf-auto handles 90-degree rotated camera viewport", async () => {
   installBaseGlobals();
-  const { computeExpandedViewport, syncSingleDecorativeTile } = await import("../scripts/perf-auto.mjs");
+  const { computeExpandedViewport } = await import("../scripts/perf-auto.mjs");
 
   // 90 deg rotation matrix: a=0, b=1, c=-1, d=0 -> det = 1
   const stage = { worldTransform: { a: 0, b: 1, c: -1, d: 0, tx: 100, ty: 50 } };
@@ -1477,26 +1389,6 @@ test("perf-auto handles 90-degree rotated camera viewport and avoids deprecated 
   assert.equal(vp.maxX, 50);
   assert.equal(vp.minY, -100);
   assert.equal(vp.maxY, 100);
-
-  // TileDocument with v14 occlusion.modes Set must NEVER touch deprecated occlusion.mode getter
-  let deprecatedRead = false;
-  const occ = {
-    modes: new Set(),
-    get mode() { deprecatedRead = true; return 0; }
-  };
-  const mesh = { pluginName: "batchOcclusion", _shader: { pluginName: "batchOcclusion" }, unoccludedAlpha: 1, destroyed: false };
-  const tile = { mesh, document: { alpha: 1, occlusion: occ, restrictions: {} }, isVideo: false };
-
-  syncSingleDecorativeTile(tile, true);
-  assert.equal(deprecatedRead, false, "must not access deprecated doc.occlusion.mode when modes Set exists");
-  assert.equal(mesh.pluginName, "batch");
-  assert.equal(mesh._blFastBatch, true);
-
-  // If a third-party module swaps the tile's shader to a custom one, sync must release our batch override
-  mesh._shader = { pluginName: "customFxShader" };
-  syncSingleDecorativeTile(tile, true);
-  assert.equal(mesh.pluginName, null);
-  assert.equal(mesh._blFastBatch, false);
 });
 
 test("applyLightingRenderScale overrides Foundry v14 non-MAX no-op setter and restores original descriptor on full", async () => {
@@ -1720,9 +1612,10 @@ test("lightingMethods._onSocketMessage handles cross-scene fogReveal and doorReq
 
   const sceneUpdates = [];
   let fogHandled = 0;
+  const remoteManifest = { sectors: { "0_0": { d: [[0, 0, 100, 0, 1, 0], [0, 0, 100, 0, 2, 0], [0, 0, 100, 0, 1, 2]] } } };
   const remoteScene = {
     id: "otherScene",
-    levels: new Map([["lvl1", { id: "lvl1", flags: { boundless: { inlineManifest: { sectors: { "0_0": { d: [[0, 0, 100, 0, 1, 0], [0, 0, 100, 0, 2, 0], [0, 0, 100, 0, 1, 2]] } } } } } }]]),
+    levels: new Map([["lvl1", { id: "lvl1", flags: { boundless: { manifestUrl: "worlds/w/other_lvl1.json" } } }]]),
     flags: { boundless: { doorStates: {} } },
     async update(patch) { sceneUpdates.push(patch); }
   };
@@ -1732,6 +1625,7 @@ test("lightingMethods._onSocketMessage handles cross-scene fogReveal and doorReq
   const ctrl = {
     ...lightingMethods,
     active: false, // GM is on a standard non-Boundless scene!
+    async _fetchManifest(url) { return url === "worlds/w/other_lvl1.json" ? remoteManifest : null; },
     fogManager: {
       handleSocketMessage(payload) {
         if (payload.type === "fogReveal") { fogHandled++; return true; }
@@ -1797,35 +1691,6 @@ test("LRUTextureManager._loadFallback caches repeated missing URLs in missingSrc
   assert.equal(tm.missingSrcs.has("missing-prop.svg"), true);
   tm.clear(true);
   assert.equal(tm.missingSrcs.size, 0);
-});
-
-test("hasAnyCustomChild ignores hidden/non-renderable children (e.g. vision-5e SpriteMesh) so UI culling stays active", async () => {
-  const { hasAnyCustomChild } = await import("../scripts/perf-gpu.mjs");
-  const lvlInd = { visible: true, renderable: true, worldAlpha: 1, destroyed: false };
-  const hiddenV5eMesh = { visible: true, renderable: false, worldAlpha: 1, destroyed: false };
-  const visibleAura = { visible: true, renderable: true, worldAlpha: 1, destroyed: false };
-  const tokHidden = { levelIndicator: lvlInd, children: [lvlInd, hiddenV5eMesh] };
-  const tokAura = { levelIndicator: lvlInd, children: [lvlInd, visibleAura] };
-
-  assert.equal(hasAnyCustomChild(tokHidden), false, "non-renderable custom child must not disable token UI frustum culling");
-  assert.equal(hasAnyCustomChild(tokAura), true, "active visible custom child must still opt out of culling");
-});
-
-test("syncSingleDecorativeTile releases batch override when a custom direct shader has pluginName === null", async () => {
-  installBaseGlobals();
-  const { syncSingleDecorativeTile } = await import("../scripts/perf-auto.mjs");
-  const mesh = { pluginName: "batchOcclusion", _shader: { pluginName: "batchOcclusion" }, unoccludedAlpha: 1, destroyed: false };
-  const tile = { mesh, document: { alpha: 1, occlusion: { modes: new Set() }, restrictions: {} }, isVideo: false };
-
-  syncSingleDecorativeTile(tile, true);
-  assert.equal(mesh.pluginName, "batch");
-  assert.equal(mesh._blFastBatch, true);
-
-  // Direct non-batched shader (static classPluginName = null)
-  mesh._shader = { pluginName: null };
-  syncSingleDecorativeTile(tile, true);
-  assert.equal(mesh.pluginName, null, "must release batch override for custom direct shaders with pluginName === null");
-  assert.equal(mesh._blFastBatch, false);
 });
 
 test("MegaAudioStreamer.update never materializes lazy ActorDelta on canvasPan", async () => {
@@ -2000,7 +1865,7 @@ test("TokenStreamer.materializeAndSelect calls applyRenderFlags before hex _over
   assert.equal(controlled, true, "freshly materialized hex token overlapping selectionRect must be controlled");
 });
 
-test("editsMethods skips video tiles during baking and preserves cached manifest POIs for inactive scenes", async () => {
+test("editsMethods skips video tiles during baking", async () => {
   installBaseGlobals();
   globalThis.CONST.OCCLUSION_MODES = { NONE: 0, FADE: 1, RADIAL: 2, VISION: 3 };
   globalThis.foundry = { utils: { deepClone: (o) => structuredClone(o) } };
@@ -2023,19 +1888,6 @@ test("editsMethods skips video tiles during baking and preserves cached manifest
   const spatial = editsMethods.collectLevelSpatialData(scene, level);
   assert.equal(spatial.tiles.length, 1, "video tile must NOT be absorbed into static manifest");
   assert.deepEqual(spatial.tileIdsToDelete, ["tImg"]);
-
-  // getEffectivePOIs when viewing a different scene must still consult manifestCache
-  globalThis.canvas = { scene: { id: "otherScene" } };
-  const cachedManifest = { pois: [{ id: "p1", name: "Capital", x: 100, y: 100 }] };
-  const ctrl = {
-    ...editsMethods,
-    manifest: null,
-    manifestCache: new Map([["worlds/w/m.json", cachedManifest]]),
-    poiManager: { resolvePois: (_sc, man) => man?.pois ?? [] }
-  };
-  const pois = ctrl.getEffectivePOIs(scene);
-  assert.equal(pois.length, 1);
-  assert.equal(pois[0].name, "Capital");
 });
 
 test("bakeSceneToBoundless rejects direct API re-baking of an already-baked scene", async () => {
@@ -2334,31 +2186,6 @@ test("ChunkedFogManager._loadPersistedFog tolerates player clock skew when meta.
   mgr._loadPersistedFog(scene);
   assert.equal(mergedCount, 1, "valid player fog with matching resetId must survive GM/player clock skew");
   assert.equal(userDeleted, false, "valid player fog must NOT be deleted due to clock skew");
-});
-
-test("PoiManager blocks non-GM flyTo on hidden POIs and cleans incomplete superGrid buckets on zoom-out", async () => {
-  installBaseGlobals();
-  const { PoiManager } = await import("../scripts/poi.mjs");
-
-  const mgr = new PoiManager({});
-  globalThis.game.user = { id: "p1", isGM: false };
-  globalThis.canvas = { ready: true, stage: { scale: { x: 1 } } };
-  const okPlayer = await mgr.flyTo({ id: "secret", x: 500, y: 500, hidden: true });
-  assert.equal(okPlayer, false, "non-GM must not flyTo a hidden POI");
-
-  // Incomplete superGrid bucket must be evicted when pending sub-pins are cancelled on orbital zoom-out
-  let destroyedCount = 0;
-  mgr.container = {};
-  mgr._superGridInfo = { cols: 6, rows: 6, regionPx: 100000 };
-  mgr._superGridSubProvinces.set("0_0", {
-    lastUsedMs: 1,
-    entries: [{ root: { parent: null, destroy() { destroyedCount++; } } }]
-  });
-  mgr._pendingSubPins = [{ key: "0_0", subPoi: {}, orderIndex: 1001 }];
-  mgr._syncSuperGridSubPins(0.01, { a: 0.01, d: 0.01, tx: 0, ty: 0 }, 1000, 1000);
-  assert.equal(mgr._pendingSubPins.length, 0);
-  assert.equal(mgr._superGridSubProvinces.has("0_0"), false, "incomplete province bucket must be removed on orbital abort");
-  assert.equal(destroyedCount, 1);
 });
 
 test("VirtualLayerEditors._clearLights({ keepProtected: true }) keeps open config sheets alive on zoom-out", async () => {
@@ -3319,10 +3146,9 @@ test("MegaLightBatch resolves multi-level sharedLightAlias and suppresses other-
   assert.equal(lb._computeEffectiveWeight(otherLvlOutdoor), 1, "other-level outdoor light remains visible");
 });
 
-test("getUnbakedSceneLevels & isHeavyStandardScene detect partially baked multi-level scenes and extractNativeDocsFromLevelSpec exposes gids", async () => {
+test("getUnbakedSceneLevels detects partially baked multi-level scenes and extractNativeDocsFromLevelSpec exposes gids", async () => {
   installBaseGlobals();
   const { getUnbakedSceneLevels, extractNativeDocsFromLevelSpec } = await import("../scripts/scene-baker.mjs");
-  const { isHeavyStandardScene } = await import("../scripts/perf-auto.mjs");
 
   const scene = {
     width: 8000,
@@ -3335,14 +3161,12 @@ test("getUnbakedSceneLevels & isHeavyStandardScene detect partially baked multi-
   };
   const unbaked = getUnbakedSceneLevels(scene);
   assert.deepEqual(unbaked.map(l => l.id), ["l2"]);
-  assert.equal(isHeavyStandardScene(scene), true, "heavy scene with an unbaked level must still report heavy");
 
   const allBaked = {
     ...scene,
     levels: [{ id: "l1", flags: { boundless: { enabled: true } } }]
   };
   assert.deepEqual(getUnbakedSceneLevels(allBaked), []);
-  assert.equal(isHeavyStandardScene(allBaked), false);
 
   const extracted = extractNativeDocsFromLevelSpec({
     tiles: [{ src: "roof.webp", x: 100, y: 200, w: 300, h: 300, elevation: 10, gid: "tg_1" }],
@@ -3380,58 +3204,6 @@ test("LRUTextureManager._loadFallback uses transient backoff instead of permanen
   tm._fallbackRetryAfter.set("flaky.svg", performance.now() - 1);
   const r3 = await tm.load("flaky.svg");
   assert.ok(r3, "load must succeed after transient backoff expires");
-});
-
-test("CanvasVisibility#testVisibility matches Foundry v14 when visionSources is empty and keys cache by options.level", async () => {
-  installBaseGlobals();
-  let wrappedCalls = 0;
-  class MockCanvasVisibility {
-    constructor() { this.tokenVision = false; }
-    testVisibility(_points, options = {}) {
-      wrappedCalls++;
-      return options?.level === "lvl2";
-    }
-  }
-  globalThis.foundry = {
-    canvas: {
-      groups: { VisibilityCanvasGroup: null },
-      layers: { CanvasVisibility: MockCanvasVisibility }
-    }
-  };
-  globalThis.game.user = { id: "player1", isGM: false };
-  globalThis.canvas = {
-    level: { id: "lvl1", elevation: { base: 0 } },
-    effects: { visionSources: [] }
-  };
-
-  const { installCpuPerfEngine } = await import("../scripts/perf-cpu.mjs");
-  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
-  const prevEnabled = PERF_CONFIG.perfEnabled;
-  const prevCpu = PERF_CONFIG.perfCpuPerception;
-  PERF_CONFIG.perfEnabled = true;
-  PERF_CONFIG.perfCpuPerception = true;
-  try {
-    installCpuPerfEngine();
-    const vis = new MockCanvasVisibility();
-    // 1. Empty visionSources -> Foundry v14 returns game.user.isGM regardless of tokenVision
-    assert.equal(vis.testVisibility({ x: 100, y: 100 }), false, "non-GM gets false from testVisibility when visionSources is empty (v14 contract)");
-    globalThis.game.user.isGM = true;
-    assert.equal(vis.testVisibility({ x: 100, y: 100 }), true, "GM gets true from testVisibility when visionSources is empty");
-    globalThis.game.user.isGM = false;
-
-    // 2. tokenVision === true with active vision -> cache MUST separate options.level
-    vis.tokenVision = true;
-    globalThis.canvas.effects.visionSources = [{ active: true }];
-    assert.equal(vis.testVisibility({ x: 200, y: 200 }, { level: "lvl1" }), false);
-    assert.equal(vis.testVisibility({ x: 200, y: 200 }, { level: "lvl2" }), true, "options.level must not collide in _cellVisCache");
-    assert.equal(wrappedCalls, 2);
-    // Repeated call on lvl2 hits cache
-    assert.equal(vis.testVisibility({ x: 200, y: 200 }, { level: "lvl2" }), true);
-    assert.equal(wrappedCalls, 2);
-  } finally {
-    PERF_CONFIG.perfEnabled = prevEnabled;
-    PERF_CONFIG.perfCpuPerception = prevCpu;
-  }
 });
 
 test("TokenImpostorLayer._requestAtlasSlot retries failed slot via _pumpAtlasDecodes without throwing", async () => {
@@ -3509,55 +3281,6 @@ test("requestDoorState does not write queued commit to a newly switched Scene B"
 
   assert.equal(sceneAUpdates.length, 1);
   assert.equal(sceneBUpdates.length, 0, "queued door commit from Scene A must NEVER write to Scene B");
-});
-
-test("CharacterPinManager._collectTrackedTargets hides unlinked unauthorized PC clones and prefers actorLink", async () => {
-  installBaseGlobals();
-  const player = { id: "p1", isGM: false, character: { id: "actorPC" }, color: "#ffffff" };
-  globalThis.game.user = player;
-  globalThis.game.users = [player];
-  globalThis.foundry = { utils: { Color: { from: () => ({ valid: true, valueOf: () => 0xffffff }) } } };
-  globalThis.canvas = { level: { id: "lvl1" } };
-
-  const { CharacterPinManager } = await import("../scripts/character-pins.mjs");
-  const mgr = new CharacterPinManager({ active: true });
-  const baseActor = { id: "actorPC", name: "Hero", type: "character", ownership: { p1: 3, default: 0 }, testUserPermission: (u) => u?.id === "p1" };
-  const hostileClone = {
-    id: "tokClone", name: "Illusion", actorId: "actorPC", actorLink: false, hidden: false, level: "lvl1",
-    isLazyDelta: true, baseActor, _source: { actorId: "actorPC", delta: { ownership: { p1: 0, default: 0 } } }
-  };
-  const realPc = {
-    id: "tokReal", name: "Hero", actorId: "actorPC", actorLink: true, hidden: false, level: "lvl2",
-    isLazyDelta: false, actor: baseActor, baseActor, _source: { actorId: "actorPC" }
-  };
-
-  // Clone alone -> player must NOT get a pin pointing at unauthorized clone
-  const resCloneOnly = mgr._collectTrackedTargets({ tokens: new Set([hostileClone]) });
-  assert.equal(resCloneOnly.length, 0, "unauthorized unlinked clone must not leak position to non-GM");
-
-  // Clone + real linked PC -> must pick linked PC
-  const resBoth = mgr._collectTrackedTargets({ tokens: new Set([hostileClone, realPc]) });
-  assert.equal(resBoth.length, 1);
-  assert.equal(resBoth[0].id, "tokReal");
-});
-
-test("PoiManager + _sanitizePoisForSave preserves minor kind on superGrid secondary provinces", async () => {
-  installBaseGlobals();
-  const { PoiManager } = await import("../scripts/poi.mjs");
-  const { editsMethods } = await import("../scripts/boundless-edits.mjs");
-
-  const pm = new PoiManager({ active: true });
-  const resolved = pm.resolvePois({ flags: {} }, {
-    superGrid: { cols: 2, rows: 2 },
-    pois: [{ id: "p1", name: "SubProv", kind: "minor", x: 1000, y: 1000 }]
-  });
-  assert.equal(resolved[0].kind, "major", "runtime superGrid renders secondary province as major");
-  assert.equal(resolved[0]._isSecondaryProvince, true);
-
-  const sanitized = editsMethods._sanitizePoisForSave(resolved);
-  assert.equal(sanitized[0].kind, "minor", "saving POIs must restore original minor kind");
-  assert.equal("_origKind" in sanitized[0], false);
-  assert.equal("_isSecondaryProvince" in sanitized[0], false);
 });
 
 test("restoreAllStandardCulling preserves third-party renderable=false objects via _blStdCulled", async () => {
@@ -3680,20 +3403,6 @@ test("perf-gpu isMainScreenRender detects VoidFilter main pass vs offscreen Rend
   assert.equal(isMainScreenRender({ renderingToScreen: true, projection: { transform: null }, renderTexture: { current: { uid: 42 } }, filter: { defaultFilterStack: [{ renderTexture: null }, { renderTexture: { uid: 42 }, transform: { a: 1 } }] } }), false);
 });
 
-test("buildGtaFlightPath avoids frame-1 zoom jump when orbital scale0 < 0.012", async () => {
-  const { buildGtaFlightPath } = await import("../scripts/poi.mjs");
-
-  const path = buildGtaFlightPath({
-    x0: 10000, y0: 10000, scale0: 0.004,
-    x1: 50000, y1: 50000, scale1: 0.085,
-    viewportSize: 1200, minScale: 0.002, maxScale: 3
-  });
-  const s0 = path.sample(0);
-  const sEarly = path.sample(0.01);
-  assert.ok(Math.abs(s0.scale - 0.004) < 1e-4, `frame 0 scale (${s0.scale}) must start at orbital scale0 (0.004) without jumping to 0.012`);
-  assert.ok(sEarly.scale < 0.006, `early frame scale (${sEarly.scale}) must ramp smoothly from 0.004`);
-});
-
 test("MegaLightBatch.setLightWeight does not overwrite canonical baseWeight when retiring suppressed duplicate and notifies visibility change", async () => {
   installBaseGlobals();
   const { MegaLightBatch } = await import("../scripts/light-batch.mjs");
@@ -3795,12 +3504,11 @@ test("scene-baker getSceneManifestInfo avoids demo URL with per-level manifests,
   assert.equal(merged.counts.walls, 3, "2500px native wall in 1000px sectors must be subdivided into 3 segments");
 });
 
-test("regression fixes: per-scene _suppressAutoMountCounts, addPOI/updatePOI null coords, and Color equality in sourceInitWrapper", async () => {
+test("regression fixes: per-scene _suppressAutoMountCounts", async () => {
   installBaseGlobals();
-  globalThis.foundry = { utils: { deepClone: (o) => structuredClone(o), randomID: () => "poiNew1" } };
   const { editsMethods } = await import("../scripts/boundless-edits.mjs");
 
-  // 1. _suppressAutoMountCounts suppresses only the target scene, never another active scene
+  // _suppressAutoMountCounts suppresses only the target scene, never another active scene
   let mountCalls = 0;
   const scActive = { id: "scA", flags: { boundless: { enabled: true } }, levels: [] };
   globalThis.canvas = { ready: true, scene: scActive };
@@ -3815,27 +3523,6 @@ test("regression fixes: per-scene _suppressAutoMountCounts, addPOI/updatePOI nul
   ctrl._suppressAutoMountCounts.set("scA", 1);
   ctrl.onSceneUpdate(scActive, { flags: { boundless: { enabled: false } } });
   assert.equal(mountCalls, 1, "suppressing active scene itself must skip onSceneUpdate");
-
-  // 2. addPOI / updatePOI treat null/empty x,y as missing instead of coercing to 0
-  let savedPois = null;
-  const poiScene = {
-    id: "scPoi",
-    width: 4000,
-    height: 2000,
-    flags: { boundless: { pois: [{ id: "p1", name: "Keep", x: 1234, y: 567, kind: "major" }] } },
-    async update(patch) { savedPois = patch["flags.boundless.pois"]; }
-  };
-  const poiCtrl = {
-    ...editsMethods,
-    poiManager: { resolvePois: (sc) => sc.flags.boundless.pois }
-  };
-  const added = await poiCtrl.addPOI({ name: "Center", x: null, y: "" }, poiScene);
-  assert.equal(added.x, 2000, "null x must fall back to scene center, not 0");
-  assert.equal(added.y, 1000, "empty-string y must fall back to scene center, not 0");
-  const updated = await poiCtrl.updatePOI("p1", { x: null, y: "" }, poiScene);
-  assert.equal(updated.x, 1234, "null x in updatePOI must preserve existing x");
-  assert.equal(updated.y, 567, "empty y in updatePOI must preserve existing y");
-  assert.ok(Array.isArray(savedPois));
 });
 
 test("regression fixes: safeValuesEqual distinguishes Color/Date/Set and cloneMeasureResult relinks segments <-> waypoints", async () => {

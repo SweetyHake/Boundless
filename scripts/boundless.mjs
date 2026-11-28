@@ -1,6 +1,4 @@
-import { PoiManager, registerPoiControls } from "./poi.mjs";
-import { CharacterPinManager } from "./character-pins.mjs";
-import { ChunkedFogManager, registerFogControls } from "./chunked-fog.mjs";
+import { ChunkedFogManager } from "./chunked-fog.mjs";
 import { MegaAudioStreamer } from "./audio-streamer.mjs";
 import { VirtualWallEditor, registerWallEditorControls } from "./wall-editor.mjs";
 import { VirtualLayerEditors, registerLayerEditorControls } from "./layer-editors.mjs";
@@ -12,12 +10,12 @@ import { registerConfigUI } from "./config-ui.mjs";
 import { PERF_CONFIG, perfStats, resetPerfStats, getPerfStatus } from "./perf-patcher.mjs";
 import { applyLightingRenderScale, restoreFilterResolution } from "./perf-gpu.mjs";
 import { invalidateCpuGeometry } from "./perf-cpu.mjs";
-import { runPerfBenchmark } from "./perf-benchmark.mjs";
 import { WORLD_MIN_SCALE, pyramidMethods } from "./boundless-pyramid.mjs";
 import { overlayMethods } from "./boundless-overlays.mjs";
 import { lightingMethods } from "./boundless-lighting.mjs";
 import { editsMethods } from "./boundless-edits.mjs";
 import { MacroSelectionOverlay } from "./boundless-selection.mjs";
+import { cleanupMeshShowstopperDof, restoreTokenMeshVisibility } from "./module-compat.mjs";
 import {
   installLosHorizonPatch,
   installBulkSelectionPatch,
@@ -88,12 +86,9 @@ class MegaWorld1000 {
   tickerFn = null;
   lastTargetZ = -1;
   _tilesDirty = true;
-  _lastOverlayAlpha = -1;
   _occlusionDirty = false;
   _depthDirty = true;
   _depthElevSyncNeeded = false;
-  _lastDepthRenderMs = 0;
-  _depthDeferred = false;
   _origDepthAutoRender = null;
   pendingTileMounts = []; // Frame-budgeted queue (max 4 tile GPU uploads/frame)
   pendingOverlayMounts = []; // Frame-budgeted queue for building roofs/walls on zoom-in
@@ -109,11 +104,10 @@ class MegaWorld1000 {
   _roofMaskBaking = false;
   _roofMaskGen = 0;
 
-  // Interactive House & Anchor Overlays (per level: "${levelId}::${oid}")
+  // Interactive House Overlays (per level: "${levelId}::${oid}")
   activeOverlays = new Map();
   overlayPending = new Set();
   _roofHiddenTokens = new Set();
-  _lastRoofOccSig = "";
   _revealTileKeys = new Set();
 
   // Virtual Streamed Tiles (per level: "${levelId}::${tid}", supports all Foundry v14 Tile properties)
@@ -145,9 +139,7 @@ class MegaWorld1000 {
   _hiddenNativeLevelBg = new Map(); // levelId -> PrimarySpriteMesh
   _hiddenNativeLevelFg = new Map(); // levelId -> PrimarySpriteMesh
 
-  // Subsystems: POI fast-travel pins, character avatar tracker, high-res chunked Fog of War, spatial ambient audio, door socket sync
-  poiManager = new PoiManager(this);
-  charPins = new CharacterPinManager(this);
+  // Subsystems: high-res chunked Fog of War, spatial ambient audio, virtual editors, token virtualization streamer
   fogManager = new ChunkedFogManager();
   audioStreamer = new MegaAudioStreamer();
   wallEditor = new VirtualWallEditor(this);
@@ -165,14 +157,13 @@ class MegaWorld1000 {
   tileEditsRev = 0;
   _socketRegistered = false;
 
-  // Camera persistence (F5), cinematic POI flight & controlled-token zoom clamp
+  // Camera persistence (F5) & zoom bounds
   _worldMinScale = WORLD_MIN_SCALE;
   _origScaleMin = null;
   _origScaleMax = null;
   _camSaveTimer = null;
   _beforeUnloadFn = null;
   _restoringCamera = false;
-  _zoomSyncQueued = false;
   isCameraFlying = false;
   _lastPanMs = 0;
   _camPrevX = null;
@@ -195,147 +186,11 @@ class MegaWorld1000 {
   _lastSightBubbleMs = 0;
   _hadVisionSources = false;
 
-  async _expandSuperGridManifest(raw) {
-    const sg = raw?.superGrid;
-    if (!sg?.baseManifestUrl) return raw;
-    const base = await this._fetchManifest(sg.baseManifestUrl);
-    if (!base) return raw;
-
-    const cols = sg.cols || 6;
-    const rows = sg.rows || 6;
-    const regionPx = sg.regionPx || base.worldPx || 100000;
-    const baseSimGrid = base.simGrid || 40;
-    const baseSimSectorPx = base.simSectorPx || Math.ceil(regionPx / baseSimGrid);
-    const baseOverlays = base.overlays || [];
-    const baseSectors = base.sectors || {};
-    const parseTintHex = (hex) => {
-      if (typeof hex === "number") return Number.isFinite(hex) ? hex : 0xffffff;
-      const parsed = parseInt(String(hex).replace("#", ""), 16);
-      return Number.isFinite(parsed) ? parsed : 0xffffff;
-    };
-    const parsedTints = Array.isArray(sg.tints)
-      ? sg.tints.map(row => row.map(parseTintHex))
-      : null;
-
-    const overlays = [];
-    const sectors = {};
-    const exactSectorDiv = (regionPx % baseSimSectorPx) === 0;
-    const getOrCreateSector = (sk) => {
-      let s = sectors[sk];
-      if (!s) {
-        s = { w: [], d: [], l: [], o: [] };
-        sectors[sk] = s;
-      }
-      return s;
-    };
-    let totalWalls = 0, totalDoors = 0, totalLights = 0;
-
-    for (let gy = 0; gy < rows; gy++) {
-      const offY = gy * regionPx;
-      const secOffY = gy * baseSimGrid;
-      for (let gx = 0; gx < cols; gx++) {
-        const offX = gx * regionPx;
-        const secOffX = gx * baseSimGrid;
-        const ovOffset = overlays.length;
-        const tint = parsedTints?.[gy]?.[gx] ?? 0xffffff;
-
-        for (let oi = 0; oi < baseOverlays.length; oi++) {
-          const bo = baseOverlays[oi];
-          overlays.push({
-            ...bo,
-            cx: bo.cx + offX,
-            cy: bo.cy + offY,
-            tint
-          });
-        }
-
-        for (const [bsk, bsec] of Object.entries(baseSectors)) {
-          const [bsx, bsy] = bsk.split("_").map(Number);
-          const defaultSk = exactSectorDiv
-            ? `${secOffX + bsx}_${secOffY + bsy}`
-            : `${Math.floor((offX + bsx * baseSimSectorPx) / baseSimSectorPx)}_${Math.floor((offY + bsy * baseSimSectorPx) / baseSimSectorPx)}`;
-          if (bsec.w?.length) {
-            for (let i = 0; i < bsec.w.length; i++) {
-              const w = bsec.w[i];
-              const x0 = w[0] + offX, y0 = w[1] + offY, x1 = w[2] + offX, y1 = w[3] + offY;
-              const row = [x0, y0, x1, y1, w[4], w[5], w[6], w[7], w[8]];
-              if (w[9] !== undefined) row.push(w[9]);
-              const targetSk = exactSectorDiv ? defaultSk : `${Math.floor(((x0 + x1) * 0.5) / baseSimSectorPx)}_${Math.floor(((y0 + y1) * 0.5) / baseSimSectorPx)}`;
-              getOrCreateSector(targetSk).w.push(row);
-            }
-            totalWalls += bsec.w.length;
-          }
-          if (bsec.d?.length) {
-            for (let i = 0; i < bsec.d.length; i++) {
-              const d = bsec.d[i];
-              const x0 = d[0] + offX, y0 = d[1] + offY, x1 = d[2] + offX, y1 = d[3] + offY;
-              const row = [x0, y0, x1, y1, d[4], d[5]];
-              if (d[6] !== undefined) row.push(d[6]);
-              const targetSk = exactSectorDiv ? defaultSk : `${Math.floor(((x0 + x1) * 0.5) / baseSimSectorPx)}_${Math.floor(((y0 + y1) * 0.5) / baseSimSectorPx)}`;
-              getOrCreateSector(targetSk).d.push(row);
-            }
-            totalDoors += bsec.d.length;
-          }
-          if (bsec.l?.length) {
-            for (let i = 0; i < bsec.l.length; i++) {
-              const l = bsec.l[i];
-              const lx = l[0] + offX, ly = l[1] + offY;
-              const row = [lx, ly, l[2], l[3], l[4], l[5], l[6], l[7]];
-              if (l[8] !== undefined) row.push(l[8]);
-              const targetSk = exactSectorDiv ? defaultSk : `${Math.floor(lx / baseSimSectorPx)}_${Math.floor(ly / baseSimSectorPx)}`;
-              getOrCreateSector(targetSk).l.push(row);
-            }
-            totalLights += bsec.l.length;
-          }
-          if (bsec.o?.length) {
-            if (exactSectorDiv) {
-              const sec = getOrCreateSector(defaultSk);
-              for (let i = 0; i < bsec.o.length; i++) {
-                sec.o.push(bsec.o[i] + ovOffset);
-              }
-            } else {
-              for (let i = 0; i < bsec.o.length; i++) {
-                const ovIdx = bsec.o[i] + ovOffset;
-                const ov = overlays[ovIdx];
-                const targetSk = ov
-                  ? `${Math.floor(ov.cx / baseSimSectorPx)}_${Math.floor(ov.cy / baseSimSectorPx)}`
-                  : defaultSk;
-                getOrCreateSector(targetSk).o.push(ovIdx);
-              }
-            }
-          }
-        }
-      }
-    }
-
-    return {
-      ...raw,
-      worldPx: raw.worldPx || regionPx * Math.max(cols, rows),
-      worldCells: raw.worldCells || Math.round((regionPx * Math.max(cols, rows)) / 100),
-      tilePx: raw.tilePx || base.tilePx || 1024,
-      simGrid: baseSimGrid * Math.max(cols, rows),
-      simSectorPx: baseSimSectorPx,
-      blockFlags: base.blockFlags,
-      overlays,
-      sectors,
-      superGrid: { ...sg, parsedTints },
-      _superGridBase: base,
-      stats: {
-        totalWalls,
-        totalDoors,
-        totalLights,
-        overlays: overlays.length,
-        provinces: cols * rows
-      }
-    };
-  }
-
   async _fetchManifest(url) {
     if (!url) return null;
-    url = String(url).replaceAll("modules/sh-megamap/", `modules/${MODULE_ID}/`);
+    url = String(url);
     if (this.manifestCache.has(url)) {
       const cached = this.manifestCache.get(url);
-      // Refresh LRU recency on hit
       this.manifestCache.delete(url);
       this.manifestCache.set(url, cached);
       if (cached?.chunks?.baseUrl) {
@@ -351,24 +206,12 @@ class MegaWorld1000 {
         const sep = routed.includes("?") ? "&" : "?";
         const resp = await fetch(`${routed}${sep}v=${Date.now()}`);
         if (!resp.ok) throw new Error(`HTTP ${resp.status} loading manifest ${url}`);
-        let data = await resp.json();
-        // Chunked world manifests (`boundless-chunked-v1`) stream sectors/overlays lazily per-chunk; never expand all 36 provinces into RAM upfront!
+        const data = await resp.json();
         if (data?.chunks?.baseUrl) {
-          if (Array.isArray(data.superGrid?.tints) && !data.superGrid.parsedTints) {
-            data.superGrid.parsedTints = data.superGrid.tints.map(row =>
-              row.map(hex => {
-                if (typeof hex === "number") return Number.isFinite(hex) ? hex : 0xffffff;
-                const parsed = parseInt(String(hex).replace("#", ""), 16);
-                return Number.isFinite(parsed) ? parsed : 0xffffff;
-              })
-            );
-          }
           if (!data.sectors) data.sectors = {};
           if (!data.overlays) data.overlays = {};
           this._setManifestCache(url, data);
           return data;
-        } else if (data?.superGrid?.baseManifestUrl) {
-          data = await this._expandSuperGridManifest(data);
         }
         this._setManifestCache(url, data);
         return data;
@@ -399,24 +242,15 @@ class MegaWorld1000 {
 
   _normalizeLevelSpec(rawSpec, level, levelCfg = {}) {
     if (!rawSpec) return null;
-    const superGrid = rawSpec.superGrid || null;
-    const sgRegionPx = superGrid?.regionPx || 100000;
-    const sgW = superGrid ? (superGrid.cols || 6) * sgRegionPx : 0;
-    const sgH = superGrid ? (superGrid.rows || 6) * sgRegionPx : 0;
-    const worldPx = rawSpec.worldPx || Math.max(sgW, sgH, canvas.dimensions?.width || 100000, canvas.dimensions?.height || 100000);
+    const worldPx = rawSpec.worldPx || Math.max(canvas.dimensions?.width || 100000, canvas.dimensions?.height || 100000);
     const tilePx = rawSpec.tilePx || 1024;
     const simGrid = rawSpec.simGrid || 40;
     const simSectorPx = rawSpec.simSectorPx || Math.ceil(worldPx / simGrid);
-    const zOffset = superGrid ? ((superGrid.macroMaxZ ?? 2) + 1) : 0;
     const cfgBaseUrl = typeof levelCfg.pyramidBaseUrl === "string" ? levelCfg.pyramidBaseUrl.trim() : levelCfg.pyramidBaseUrl;
-    const pyramidBaseUrl = cfgBaseUrl
-      ? cfgBaseUrl
-      : (rawSpec.pyramidBaseUrl !== undefined
-          ? rawSpec.pyramidBaseUrl
-          : (rawSpec.blockFlags || rawSpec.maxZoomZ !== undefined ? `modules/${MODULE_ID}/assets/pyramid` : null));
+    const pyramidBaseUrl = cfgBaseUrl || (typeof rawSpec.pyramidBaseUrl === "string" ? rawSpec.pyramidBaseUrl.trim() : rawSpec.pyramidBaseUrl) || null;
 
     const hasPyramid = Boolean(pyramidBaseUrl);
-    const maxZoomZ = rawSpec.maxZoomZ ?? (hasPyramid ? (7 + zOffset) : 0);
+    const maxZoomZ = rawSpec.maxZoomZ ?? (hasPyramid ? 7 : 0);
 
     const cfgFgBaseUrl = typeof levelCfg.foregroundPyramidBaseUrl === "string"
       ? levelCfg.foregroundPyramidBaseUrl.trim()
@@ -426,17 +260,14 @@ class MegaWorld1000 {
       : rawSpec.foregroundPyramidBaseUrl;
     const foregroundPyramidBaseUrl = cfgFgBaseUrl || rawFgBaseUrl || null;
     const hasForegroundPyramid = Boolean(foregroundPyramidBaseUrl);
-    const foregroundMaxZoomZ = rawSpec.foregroundMaxZoomZ ?? (hasForegroundPyramid ? (rawSpec.maxZoomZ ?? (7 + zOffset)) : 0);
+    const foregroundMaxZoomZ = rawSpec.foregroundMaxZoomZ ?? (hasForegroundPyramid ? (rawSpec.maxZoomZ ?? 7) : 0);
     const cfgFgElev = levelCfg.foregroundElevation;
     const rawFgElev = rawSpec.foregroundElevation;
     const parseOptElev = (v) => (v !== undefined && v !== null && v !== "" && Number.isFinite(Number(v))) ? Number(v) : null;
     const foregroundElevation = parseOptElev(cfgFgElev) ?? parseOptElev(rawFgElev);
     const foregroundTileSet = parseSparseTileSet(rawSpec.foregroundTiles);
 
-    const defaultBounds = superGrid
-      ? { x: 0, y: 0, w: sgW || worldPx, h: sgH || worldPx }
-      : { x: 0, y: 0, w: worldPx, h: worldPx };
-    const bounds = levelCfg.bounds || rawSpec.bounds || defaultBounds;
+    const bounds = levelCfg.bounds || rawSpec.bounds || { x: 0, y: 0, w: worldPx, h: worldPx };
 
     return {
       level,
@@ -448,8 +279,7 @@ class MegaWorld1000 {
       foregroundMaxZoomZ,
       foregroundElevation,
       foregroundTileSet,
-      superGrid,
-      zOffset,
+      zOffset: 0,
       maxZoomZ,
       worldPx,
       tilePx,
@@ -472,9 +302,7 @@ class MegaWorld1000 {
     if (lCfg.enabled === false) return null;
 
     let rawSpec = null;
-    if (lCfg.inlineManifest) {
-      rawSpec = lCfg.inlineManifest;
-    } else if (lCfg.manifestUrl) {
+    if (lCfg.manifestUrl) {
       try {
         rawSpec = await this._fetchManifest(lCfg.manifestUrl);
       } catch (err) {
@@ -492,9 +320,9 @@ class MegaWorld1000 {
   /**
    * Resolve which visible Foundry v14 Levels have Boundless layers attached.
    * Supports:
-   *  1. Per-level flags: `level.flags["boundless"]` (`manifestUrl` or `inlineManifest`)
+   *  1. Per-level flags: `level.flags["boundless"].manifestUrl`
    *  2. Multi-level scene manifest: `manifest.levels[level.id]`
-   *  3. Legacy single-level scene manifest: attached to `scene.flags["boundless"].levelId || scene.initialLevel || scene.firstLevel.id`
+   *  3. Single-level scene manifest: attached to `scene.flags["boundless"].levelId || scene.initialLevel || scene.firstLevel.id`
    */
   async _resolveVisibleLevelLayers(scene, sceneCfg) {
     const visibleLevels = (scene.levels?.sorted || (canvas.level ? [canvas.level] : []))
@@ -506,12 +334,11 @@ class MegaWorld1000 {
       || scene.firstLevel?.id
       || visibleLevels[0]?.id;
     let sceneManifest = null;
-    if (sceneCfg.manifestUrl || sceneCfg.enabled) {
-      const mUrl = sceneCfg.manifestUrl || `modules/${MODULE_ID}/assets/pyramid/pyramid_manifest.json`;
+    if (sceneCfg.manifestUrl) {
       try {
-        sceneManifest = await this._fetchManifest(mUrl);
+        sceneManifest = await this._fetchManifest(sceneCfg.manifestUrl);
       } catch (err) {
-        console.warn(`${MODULE_ID} | Could not load scene manifest ${mUrl}:`, err);
+        console.warn(`${MODULE_ID} | Could not load scene manifest ${sceneCfg.manifestUrl}:`, err);
       }
     }
 
@@ -615,8 +442,7 @@ class MegaWorld1000 {
         if (this.texMgr.effectiveProfile !== "low" && this.texMgr.totalBytes < this.texMgr.maxVramBytes * 0.72) {
           const urls = [];
           if (layer.hasPyramid) {
-            const mBase = layer.superGrid?.macroPyramidUrl || layer.pyramidBaseUrl;
-            urls.push(`${mBase}/0/0_0.webp`);
+            urls.push(`${layer.pyramidBaseUrl}/0/0_0.webp`);
           }
           if (layer.hasForegroundPyramid && this.hasForegroundTile(layer, 0, 0, 0)) {
             urls.push(`${layer.foregroundPyramidBaseUrl}/0/0_0.webp`);
@@ -833,14 +659,13 @@ class MegaWorld1000 {
     }
 
     this.manifest = sceneManifest;
-    this.active = true;
     this._mountedSceneId = scene.id;
     this._cachedSceneId = scene.id;
     this.visibleLevelLayers = layers;
     this.levelLayers.clear();
     for (const l of layers) this.levelLayers.set(l.level.id, l);
 
-    // Allow full seamless zoom-out across giant worlds (including 6000x6000 continents) and deep 2.5x combat zoom-in
+    // Allow full seamless zoom-out across giant worlds and deep 2.5x combat zoom-in
     this._recomputeWorldMinScale();
 
     // Persist camera on F5 / tab close and restore last saved view immediately before tile streaming starts
@@ -874,7 +699,6 @@ class MegaWorld1000 {
           this._pendingOverlayKeys.clear();
           this.pendingVirtualTileMounts.length = 0;
           this._pendingVirtualTileKeys.clear();
-          // Purge active overlays, virtual tiles, and pyramid tiles referencing destroyed BaseTextures
           for (const [k, ov] of Array.from(this.activeOverlays.entries())) {
             if ((ov.roofMesh && !isTextureUsable(ov.roofMesh.texture)) || (ov.wallsMesh && !isTextureUsable(ov.wallsMesh.texture))) {
               if (ov.roofMesh) this._emit("overlayRetire", { key: k, ov, mesh: ov.roofMesh });
@@ -927,16 +751,15 @@ class MegaWorld1000 {
       glView.addEventListener("webglcontextrestored", this._webglContextRestoredFn, false);
     }
     this._restoreCamera(scene);
-    this.syncZoomLimits({ animate: false });
 
-    // Soft lighting/coloration/fog blur does not need 2x HiDPI FBO fill-rate (4x fewer shaded pixels at 144Hz)
+    // Soft lighting/coloration/fog blur does not need 2x HiDPI FBO fill-rate
     this._capFilterResolution(canvas.effects?.coloration?.filter, 1.0);
     this._capFilterResolution(canvas.effects?.illumination?.filter, 1.0);
     for (const f of canvas.visibility?.filters || []) {
       this._capFilterResolution(f, 1.0);
     }
 
-    // Disable heavy 3-pass fullscreen SMAAFilter on Boundless (mipmapped 2D tiles look sharper without it)
+    // Disable heavy 3-pass fullscreen SMAAFilter on Boundless
     const smaa = canvas.stage?.filters?.find(f => f?.constructor?.name === "SMAAFilter");
     if (smaa) {
       this._origSmaaEnabled = smaa.enabled;
@@ -952,7 +775,7 @@ class MegaWorld1000 {
       canvas.masks.depth.renderDirty = true;
     }
 
-    // Prevent PIXI TextureGCSystem from silently evicting _glTextures out from under our byte-budgeted LRUTextureManager every 60s
+    // Prevent PIXI TextureGCSystem from silently evicting _glTextures out from under our byte-budgeted LRUTextureManager
     if (canvas.app?.renderer?.textureGC && PIXI?.GC_MODES?.MANUAL !== undefined) {
       this._origTextureGcMode = canvas.app.renderer.textureGC.mode;
       canvas.app.renderer.textureGC.mode = PIXI.GC_MODES.MANUAL;
@@ -965,33 +788,31 @@ class MegaWorld1000 {
     this._loadTileEdits(scene);
     this._restoreDoorStates(scene);
 
-    // Mount chunked world streamer BEFORE lightBatch & first updateAll so active token/viewport chunks stream smoothly
+    // Mount chunked world streamer BEFORE lightBatch & first updateAll
     this.chunkStreamer.mount(layers);
 
     // Kick off z=0 base pyramid WebP fetch+decode in worker pool immediately so it overlaps with IDB hydration & light batching
     const preloadTasks = [];
     for (const layer of layers) {
       if (layer.hasPyramid) {
-        const mBase = layer.superGrid?.macroPyramidUrl || layer.pyramidBaseUrl;
-        preloadTasks.push(this.texMgr.load(`${mBase}/0/0_0.webp`, { mipmap: true, isPinned: true }));
+        preloadTasks.push(this.texMgr.load(`${layer.pyramidBaseUrl}/0/0_0.webp`, { mipmap: true, isPinned: true }));
       }
       if (layer.hasForegroundPyramid && this.hasForegroundTile(layer, 0, 0, 0)) {
         preloadTasks.push(this.texMgr.load(`${layer.foregroundPyramidBaseUrl}/0/0_0.webp`, { mipmap: true, isPinned: true }));
       }
     }
 
-    // Build unified GPU light batch across all visible Boundless levels (monolithic or chunked macroLights)
+    // Hydrate cached shadow polygons from IndexedDB before setting active=true
     const worldId = game.world?.id || "world";
     const visibleLevelIds = layers.map(l => l.level.id);
     await this.lightBatch.hydratePolyCacheFromDB(worldId, scene.id, visibleLevelIds);
-    if (this._mountGen !== mountGen || !this.active || !globalThis.canvas?.ready || !globalThis.canvas?.app?.ticker || canvas.scene?.id !== scene.id || canvas.level?.id !== mountedLevelId) {
+    if (this._mountGen !== mountGen || !globalThis.canvas?.ready || !globalThis.canvas?.app?.ticker || canvas.scene?.id !== scene.id || canvas.level?.id !== mountedLevelId) {
       if (this._mountGen === mountGen) this.unmount();
       return;
     }
 
     const pxPerFt = canvas.dimensions.size / Math.max(0.001, Number(canvas.dimensions.distance) || 5);
     const hasAnyOverlays = layers.some(l => l.spec?.overlays && (Array.isArray(l.spec.overlays) ? l.spec.overlays.length > 0 : Object.keys(l.spec.overlays).length > 0));
-    // Keep indoor lights suppressed briefly until pixel-accurate bakedRoofMask finishes (or roofs mount in depthMask)
     this._waitingForRoofsBeforeIndoor = hasAnyOverlays;
     this.lightBatch.hideIndoorLights = hasAnyOverlays;
     this.lightBatch.build(
@@ -1016,25 +837,28 @@ class MegaWorld1000 {
     }
     this.lightBatch.attachTo(canvas.effects);
 
-    // Asynchronously bake 2048x2048 pixel-accurate roof alpha mask so macro lighting (localZ < 5) matches depthMask 1:1
-    this._bakeRoofMask(layers, scene.id, mountedLevelId);
-
     await Promise.all(preloadTasks);
     if (this._mountGen !== mountGen) return;
-    if (!this.active || !globalThis.canvas?.ready || !globalThis.canvas?.app?.ticker || canvas.scene?.id !== scene.id || canvas.level?.id !== mountedLevelId) {
+    if (!globalThis.canvas?.ready || !globalThis.canvas?.app?.ticker || canvas.scene?.id !== scene.id || canvas.level?.id !== mountedLevelId) {
       this.unmount();
       return;
     }
+
+    // All async pre-mount steps succeeded — publish `active = true` atomically before synchronous subsystem mount
+    this.active = true;
+    this.syncZoomLimits({ animate: false });
+
+    // Asynchronously bake 2048x2048 pixel-accurate roof alpha mask so macro lighting (localZ < 5) matches depthMask 1:1
+    this._bakeRoofMask(layers, scene.id, mountedLevelId);
 
     // Warm z=1 tiles silently in background at lower priority so saved tactical views decode on-screen tiles first
     for (const layer of layers) {
       const z1TileSz = this._getPyramidTileSize(layer, 1);
       const maxX1 = Math.min(1, Math.floor((Math.max(1, layer.bounds?.w || layer.worldPx) - 0.001) / z1TileSz));
       const maxY1 = Math.min(1, Math.floor((Math.max(1, layer.bounds?.h || layer.worldPx) - 0.001) / z1TileSz));
-      if (layer.hasPyramid && layer.maxZoomZ >= 1 && (!layer.superGrid || (layer.superGrid.macroMaxZ ?? 2) >= 1)) {
-        const mBase = layer.superGrid?.macroPyramidUrl || layer.pyramidBaseUrl;
+      if (layer.hasPyramid && layer.maxZoomZ >= 1) {
         for (let y = 0; y <= maxY1; y++) for (let x = 0; x <= maxX1; x++) {
-          this.texMgr.load(`${mBase}/1/${x}_${y}.webp`, { mipmap: true, isPinned: true, priority: 2 });
+          this.texMgr.load(`${layer.pyramidBaseUrl}/1/${x}_${y}.webp`, { mipmap: true, isPinned: true, priority: 2 });
         }
       }
       if (layer.hasForegroundPyramid && layer.foregroundMaxZoomZ >= 1) {
@@ -1052,13 +876,12 @@ class MegaWorld1000 {
       if (layer.hasPyramid) {
         const baseKey = `${layer.level.id}::0_0_0`;
         if (!this.tilesByKey.has(baseKey)) {
-          const mBase = layer.superGrid?.macroPyramidUrl || layer.pyramidBaseUrl;
           this.ensureTile(layer, {
             key: baseKey,
             levelId: layer.level.id,
             channel: "bg",
             z: 0, x: 0, y: 0,
-            src: `${mBase}/0/0_0.webp`
+            src: `${layer.pyramidBaseUrl}/0/0_0.webp`
           }, true);
         }
       }
@@ -1080,9 +903,7 @@ class MegaWorld1000 {
     this.tickerFn = () => this.stepCrossfades(canvas.app.ticker.deltaMS || 16.6);
     canvas.app.ticker.add(this.tickerFn);
 
-    // Mount POI fast-travel pins, character avatar tracker, high-res chunked Fog of War, native wall/door/layer editors, token virtualization streamer, and spatial ambient audio
-    this.poiManager.mount(scene, this.manifest);
-    this.charPins.mount(scene);
+    // Mount high-res chunked Fog of War, native wall/door/layer editors, token virtualization streamer, and macro selection overlay
     this.fogManager.mount(scene);
     this.wallEditor.mount();
     this.layerEditors.mount();
@@ -1171,13 +992,12 @@ class MegaWorld1000 {
     const prevSceneId = this._mountedSceneId;
     if (wasActive) {
       this._saveCameraNow(true, prevSceneId);
-      this._emit("unmount", {});
-      Hooks.callAll("boundlessUnmount", this);
     }
     this.active = false;
     this._mountedSceneId = null;
     this._mounting = false;
     this._pendingSceneUpdates = [];
+    this._localEditEchoCounts?.clear?.();
     this._mountGen++;
     this._prewarmGen++;
     this._cancelIdleLevelPrewarm();
@@ -1205,7 +1025,6 @@ class MegaWorld1000 {
     this._webglContextRestoredFn = null;
     this._webglContextLostView = null;
     this._restoringCamera = false;
-    this._zoomSyncQueued = false;
     this.isCameraFlying = false;
     this._lastPanMs = 0;
     this._camPrevX = null;
@@ -1219,10 +1038,11 @@ class MegaWorld1000 {
     this._lastShowstopperMs = 0;
     this._vtIdleCleanupNeeded = false;
 
-    this.poiManager.unmount();
-    this.charPins.unmount();
     this.fogManager.unmount();
-    // Unmount in reverse patch order so scene.updateEmbeddedDocuments / deleteEmbeddedDocuments restore cleanly
+    if (wasActive) {
+      this._emit("unmount", {});
+      Hooks.callAll("boundlessUnmount", this);
+    }
     this.layerEditors.unmount();
     this.wallEditor.unmount();
     this.selectionOverlay.unmount();
@@ -1326,7 +1146,6 @@ class MegaWorld1000 {
     this._roofMaskBaking = false;
     this._roofMaskGen++;
     this._depthDirty = false;
-    this._depthDeferred = false;
     this._depthElevSyncNeeded = false;
 
     for (const [, data] of this.simSectors) {
@@ -1360,8 +1179,7 @@ class MegaWorld1000 {
     const destroyMeshSafe = (m) => {
       if (!m) return;
       m.debounceSetOcclusion?.cancel?.();
-      try { m._ssDofBlurFilter?.destroy?.(); } catch {}
-      m._ssDofBlurFilter = null;
+      cleanupMeshShowstopperDof(m, { destroy: true });
       m.parent?.removeChild(m);
       if (!m.destroyed) m.destroy();
     };
@@ -1374,16 +1192,10 @@ class MegaWorld1000 {
     for (const tok of this._roofHiddenTokens) {
       if (tok && !tok.destroyed) {
         tok.renderable = true;
-        if (tok.mesh && !tok.mesh.destroyed) {
-          tok.mesh.renderable = true;
-          const hiddenByShowstopper = typeof tok._ssOcclusionAlpha === "number" && Number.isFinite(tok._ssOcclusionAlpha) && tok._ssOcclusionAlpha <= 0.01;
-          if (tok.visible !== false && !hiddenByShowstopper && tok.mesh.visible === false) tok.mesh.visible = true;
-        }
-        if (tok._ssJumpShadow && !tok._ssJumpShadow.destroyed) tok._ssJumpShadow.renderable = true;
+        restoreTokenMeshVisibility(tok);
       }
     }
     this._roofHiddenTokens.clear();
-    this._lastRoofOccSig = "";
     this._revealTileKeys.clear();
 
     for (const [, ov] of this.activeOverlays) {
@@ -1417,7 +1229,6 @@ class MegaWorld1000 {
     this.lastDynLightKey = "";
     this.lastTargetZ = -1;
     this._tilesDirty = false;
-    this._lastOverlayAlpha = -1;
     this._occlusionDirty = false;
     this._defineSurfaceCacheRef = null;
     this._defineSurfaceCacheRev = -1;
@@ -1457,11 +1268,12 @@ controller.perf = {
   resetStats: resetPerfStats,
   status: getPerfStatus,
   invalidateGeometry: invalidateCpuGeometry,
-  benchmark: runPerfBenchmark
+  benchmark: async (...args) => {
+    const { runPerfBenchmark } = await import("./perf-benchmark.mjs");
+    return runPerfBenchmark(...args);
+  }
 };
 registerConfigUI(controller);
-registerPoiControls(controller);
-registerFogControls(controller);
 registerWallEditorControls(controller);
 registerLayerEditorControls(controller);
 registerBoundlessHooks(controller);

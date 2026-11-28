@@ -7,13 +7,14 @@ import {
   makeVirtualWallId,
   attachVirtualCollectionProxy
 } from "./utils.mjs";
+import { registerSceneEmbeddedHandler } from "./scene-embedded-dispatcher.mjs";
+import { extractThirdPartyFlags } from "./spatial-codec.mjs";
 
 const NATIVE_WALLS_MIN_SCALE = 0.22; // Stream all native Wall placeables when WallsLayer is active
 const NATIVE_DOORS_ENTER_SCALE = 0.055; // Hysteresis enter threshold for native door Walls
 const NATIVE_DOORS_EXIT_SCALE = 0.042;  // Hysteresis exit threshold prevents thrashing during zoom
 const DOOR_CONTROL_MIN_SCALE = 0.12; // Hide tiny DoorControl icons only at far orbital zoom while DoorMesh stays visible
 const MAX_NATIVE_WALLS_IN_VIEW = 420;
-const MAX_NATIVE_DOORS_IN_VIEW = 220;
 const WALL_MOUNT_BUDGET_MS = 1.6;    // Keep wall/door mounting strictly inside 120 FPS frame budget
 
 function getMacroWallColor(seg) {
@@ -82,11 +83,7 @@ export class VirtualWallEditor {
     const scene = canvas.scene;
     const wallsLayer = canvas.walls;
 
-    const origUpdateEmbedded = scene.updateEmbeddedDocuments;
-    const origDeleteEmbedded = scene.deleteEmbeddedDocuments;
     const origWallsGet = wallsLayer.get;
-    const hadOwnUpdate = Object.prototype.hasOwnProperty.call(scene, "updateEmbeddedDocuments");
-    const hadOwnDelete = Object.prototype.hasOwnProperty.call(scene, "deleteEmbeddedDocuments");
     const hadOwnWallsGet = Object.prototype.hasOwnProperty.call(wallsLayer, "get");
     const state = { active: true };
 
@@ -98,93 +95,56 @@ export class VirtualWallEditor {
       return origWallsGet.call(wallsLayer, objectId);
     };
 
-    const wrappedUpdateEmbedded = async (embeddedName, updates = [], operation = {}) => {
-      if (!state.active || embeddedName !== "Wall" || !this.mountedById.size || !Array.isArray(updates) || !updates.length) {
-        return origUpdateEmbedded.call(scene, embeddedName, updates, operation);
+    const unregisterScene = registerSceneEmbeddedHandler(scene, "Wall", {
+      onUpdate: async (updates, operation) => {
+        if (!state.active || !this.mountedById.size) return null;
+        const remaining = [];
+        const virtUpdates = [];
+        for (const u of updates) {
+          const id = u?._id ?? u?.id;
+          if (id && this.mountedById.has(id)) virtUpdates.push(u);
+          else remaining.push(u);
+        }
+        if (!virtUpdates.length) return null;
+        const handled = await this._commitVirtualUpdates(virtUpdates, operation);
+        return { handled, remaining };
+      },
+      onDelete: async (ids) => {
+        if (!state.active || !this.mountedById.size) return null;
+        const remaining = [];
+        const virtIds = [];
+        for (const id of ids) {
+          if (this.mountedById.has(id)) virtIds.push(id);
+          else remaining.push(id);
+        }
+        if (!virtIds.length) return null;
+        const handled = await this._commitVirtualDeletes(virtIds);
+        return { handled, remaining };
       }
-
-      const realUpdates = [];
-      const virtUpdates = [];
-      for (const u of updates) {
-        const id = u?._id ?? u?.id;
-        if (id && this.mountedById.has(id)) virtUpdates.push(u);
-        else realUpdates.push(u);
-      }
-
-      const results = [];
-      if (realUpdates.length) {
-        const r = await origUpdateEmbedded.call(scene, embeddedName, realUpdates, operation);
-        if (Array.isArray(r)) results.push(...r);
-      }
-      if (virtUpdates.length) {
-        const v = await this._commitVirtualUpdates(virtUpdates, operation);
-        results.push(...v);
-      }
-      return results;
-    };
-
-    const wrappedDeleteEmbedded = async (embeddedName, ids = [], operation = {}) => {
-      if (!state.active || embeddedName !== "Wall" || !this.mountedById.size || !Array.isArray(ids) || !ids.length) {
-        return origDeleteEmbedded.call(scene, embeddedName, ids, operation);
-      }
-
-      const realIds = [];
-      const virtIds = [];
-      for (const id of ids) {
-        if (this.mountedById.has(id)) virtIds.push(id);
-        else realIds.push(id);
-      }
-
-      const results = [];
-      if (realIds.length) {
-        const r = await origDeleteEmbedded.call(scene, embeddedName, realIds, operation);
-        if (Array.isArray(r)) results.push(...r);
-      }
-      if (virtIds.length) {
-        const v = await this._commitVirtualDeletes(virtIds);
-        results.push(...v);
-      }
-      return results;
-    };
+    });
 
     wallsLayer.get = wrappedWallsGet;
-    scene.updateEmbeddedDocuments = wrappedUpdateEmbedded;
-    scene.deleteEmbeddedDocuments = wrappedDeleteEmbedded;
 
     this._patches = {
       state,
-      scene,
       wallsLayer,
-      origUpdateEmbedded,
-      origDeleteEmbedded,
       origWallsGet,
-      hadOwnUpdate,
-      hadOwnDelete,
       hadOwnWallsGet,
-      wrappedUpdateEmbedded,
-      wrappedDeleteEmbedded,
-      wrappedWallsGet
+      wrappedWallsGet,
+      unregisterScene
     };
   }
 
   _removePatches() {
     if (!this._patches) return;
     const {
-      state, scene, wallsLayer,
-      origUpdateEmbedded, origDeleteEmbedded, origWallsGet,
-      hadOwnUpdate, hadOwnDelete, hadOwnWallsGet,
-      wrappedUpdateEmbedded, wrappedDeleteEmbedded, wrappedWallsGet
+      state, wallsLayer,
+      origWallsGet, hadOwnWallsGet, wrappedWallsGet,
+      unregisterScene
     } = this._patches;
     state.active = false;
     try {
-      if (scene.updateEmbeddedDocuments === wrappedUpdateEmbedded) {
-        if (hadOwnUpdate) scene.updateEmbeddedDocuments = origUpdateEmbedded;
-        else delete scene.updateEmbeddedDocuments;
-      }
-      if (scene.deleteEmbeddedDocuments === wrappedDeleteEmbedded) {
-        if (hadOwnDelete) scene.deleteEmbeddedDocuments = origDeleteEmbedded;
-        else delete scene.deleteEmbeddedDocuments;
-      }
+      unregisterScene?.();
       if (wallsLayer.get === wrappedWallsGet) {
         if (hadOwnWallsGet) wallsLayer.get = origWallsGet;
         else delete wallsLayer.get;
@@ -994,6 +954,7 @@ export class VirtualWallEditor {
     const flagUpdate = {};
     const updatedDocs = [];
     const doorOnlyUpdates = [];
+    const editedWallSnapshots = [];
     let hasGeometryOrConfigEdit = false;
 
     for (const u of virtUpdates) {
@@ -1021,6 +982,17 @@ export class VirtualWallEditor {
       if (!game.user?.isGM) continue;
       hasGeometryOrConfigEdit = true;
 
+      const prevSource = foundry.utils.deepClone(entry.doc._source ?? entry.doc.toObject?.() ?? {});
+      const prevMeta = {
+        defaultDs: entry.defaultDs,
+        liveDs: entry.liveDs,
+        sig: entry.sig,
+        isDoor: entry.isDoor,
+        dKey: entry.dKey,
+        editsRev: entry.editsRev
+      };
+      editedWallSnapshots.push({ entry, prevSource, prevMeta });
+
       const diff = entry.doc.updateSource(patch);
       const anim = entry.doc.animation;
       const animOut = (anim?.type && anim?.texture) ? {
@@ -1044,6 +1016,7 @@ export class VirtualWallEditor {
         : 0;
       const nextLiveDs = entry.doc.door ? (entry.doc.ds || 0) : 0;
 
+      const thirdPartyFlags = extractThirdPartyFlags(entry.doc);
       const nextState = {
         c: entry.doc.c.map(v => Math.round(v)),
         move: entry.doc.move,
@@ -1055,7 +1028,9 @@ export class VirtualWallEditor {
         ds: nextDefaultDs,
         doorSound: entry.doc.doorSound || "",
         threshold: threshOut,
-        animation: animOut
+        animation: animOut,
+        ...(entry.doc._mmVirtualWall?.gid ? { gid: entry.doc._mmVirtualWall.gid } : {}),
+        ...(thirdPartyFlags ? { flags: thirdPartyFlags } : {})
       };
 
       entry.defaultDs = nextDefaultDs;
@@ -1198,8 +1173,33 @@ export class VirtualWallEditor {
     }
 
     if (hasGeometryOrConfigEdit && Object.keys(flagUpdate).length) {
+      const releaseEcho = this.controller._markLocalEditEcho?.("wallEdits");
+      try {
+        await scene.update(flagUpdate);
+      } catch (err) {
+        for (const { entry, prevSource, prevMeta } of editedWallSnapshots) {
+          try { entry.doc.updateSource(prevSource); } catch {}
+          if (entry.dKey && this.mountedByDoorKey.get(entry.dKey) === entry) {
+            this.mountedByDoorKey.delete(entry.dKey);
+          }
+          entry.defaultDs = prevMeta.defaultDs;
+          entry.liveDs = prevMeta.liveDs;
+          entry.sig = prevMeta.sig;
+          entry.isDoor = prevMeta.isDoor;
+          entry.dKey = prevMeta.dKey;
+          entry.editsRev = prevMeta.editsRev;
+          if (prevMeta.dKey) this.mountedByDoorKey.set(prevMeta.dKey, entry);
+        }
+        this.controller._loadWallEdits(scene);
+        this.controller.doorStates?.clear?.();
+        this.controller.openDoors?.clear?.();
+        this.controller._restoreDoorStates?.(scene);
+        this.controller.applyVirtualWallChangesLocal();
+        throw err;
+      } finally {
+        releaseEcho?.();
+      }
       this.controller.applyVirtualWallChangesLocal();
-      await scene.update(flagUpdate);
     }
     return updatedDocs;
   }
@@ -1209,6 +1209,7 @@ export class VirtualWallEditor {
     if (!scene || !virtIds.length || !game.user?.isGM) return [];
 
     const flagUpdate = {};
+    const deletedEntries = [];
     const deletedDocs = [];
 
     for (const id of virtIds) {
@@ -1216,25 +1217,34 @@ export class VirtualWallEditor {
       if (!entry) continue;
       flagUpdate[`flags.${MODULE_ID}.wallEdits.${entry.levelId}.${entry.wKey}`] = null;
       if (entry.dKey) {
-        this.controller.openDoors.delete(entry.dKey);
-        this.controller.doorStates.delete(entry.dKey);
         flagUpdate[`flags.${MODULE_ID}.doorStates.-=${entry.dKey}`] = null;
       }
-      this.controller.setVirtualWallEditLocal(entry.levelId, entry.wKey, null);
+      deletedEntries.push(entry);
       deletedDocs.push(entry.doc);
-      this._removeMountedEntry(entry, { closeSheet: true });
-    }
-
-    if (deletedDocs.length && canvas.walls?.clipboard?.cut && canvas.walls.clipboard.objects?.length) {
-      const deletedIdSet = new Set(virtIds);
-      canvas.walls.clipboard.objects = canvas.walls.clipboard.objects.filter(
-        o => !deletedIdSet.has(o.document?.id)
-      );
     }
 
     if (Object.keys(flagUpdate).length) {
+      const releaseEcho = this.controller._markLocalEditEcho?.("wallEdits");
+      try {
+        await scene.update(flagUpdate);
+      } finally {
+        releaseEcho?.();
+      }
+      for (const entry of deletedEntries) {
+        if (entry.dKey) {
+          this.controller.openDoors.delete(entry.dKey);
+          this.controller.doorStates.delete(entry.dKey);
+        }
+        this.controller.setVirtualWallEditLocal(entry.levelId, entry.wKey, null);
+        this._removeMountedEntry(entry, { closeSheet: true });
+      }
+      if (deletedDocs.length && canvas.walls?.clipboard?.cut && canvas.walls.clipboard.objects?.length) {
+        const deletedIdSet = new Set(virtIds);
+        canvas.walls.clipboard.objects = canvas.walls.clipboard.objects.filter(
+          o => !deletedIdSet.has(o.document?.id)
+        );
+      }
       this.controller.applyVirtualWallChangesLocal();
-      await scene.update(flagUpdate);
     }
     return deletedDocs;
   }

@@ -1,5 +1,9 @@
-import { LRUTextureManager } from "./texture-manager.mjs";
 import { NOOP_TRANSFORM } from "./boundless-pyramid.mjs";
+import {
+  getTokenEffectiveElevation,
+  setTokenJumpShadowRenderable,
+  restoreTokenMeshVisibility
+} from "./module-compat.mjs";
 import {
   MODULE_ID,
   isTextureUsable,
@@ -301,16 +305,15 @@ export const overlayMethods = {
     for (const l of ordered) {
       const topElev = getLevelRoofElevation(l.level);
       if (!l.level?.isView && viewedBottom >= topElev) continue;
+      const rawOvs = l.spec?.overlays;
       if (l.spec?.roofMaskUrl) {
         targetLayer = l;
-        const rawOvs = l.spec?._superGridBase?.overlays || l.spec?.overlays;
         ovList = rawOvs ? (Array.isArray(rawOvs) ? rawOvs : Object.values(rawOvs)) : [];
         break;
       }
-      const rawOvs = l.spec?._superGridBase?.overlays || l.spec?.overlays;
       if (!rawOvs) continue;
       const list = Array.isArray(rawOvs) ? rawOvs : Object.values(rawOvs);
-      if (list.some(o => o?.roof && !o.walls?.includes("anchor_"))) {
+      if (list.some(o => o?.roof)) {
         targetLayer = l;
         ovList = list;
         break;
@@ -318,18 +321,10 @@ export const overlayMethods = {
     }
     if (!targetLayer) return;
 
-    const isSuperGrid = Boolean(targetLayer.spec?.superGrid);
-    const regionW = isSuperGrid ? (targetLayer.spec.superGrid.regionPx || 100000) : (targetLayer.bounds?.w || 100000);
-    const regionH = isSuperGrid ? (targetLayer.spec.superGrid.regionPx || 100000) : (targetLayer.bounds?.h || 100000);
-    let originX = isSuperGrid ? 0 : (targetLayer.bounds?.x || 0);
-    let originY = isSuperGrid ? 0 : (targetLayer.bounds?.y || 0);
-    if (isSuperGrid && !targetLayer.spec._superGridBase && !targetLayer.spec.roofMaskUrl) {
-      const firstRoof = ovList.find(o => o?.roof && !o.walls?.includes("anchor_") && Number.isFinite(o.cx) && Number.isFinite(o.cy));
-      if (firstRoof) {
-        originX = Math.floor(firstRoof.cx / regionW) * regionW;
-        originY = Math.floor(firstRoof.cy / regionH) * regionH;
-      }
-    }
+    const regionW = targetLayer.bounds?.w || 100000;
+    const regionH = targetLayer.bounds?.h || 100000;
+    const originX = targetLayer.bounds?.x || 0;
+    const originY = targetLayer.bounds?.y || 0;
     const roofElevation = getLevelRoofElevation(targetLayer.level);
 
     return this._bakeRoofMaskFromList(ovList, {
@@ -337,7 +332,7 @@ export const overlayMethods = {
       originY,
       regionW,
       regionH,
-      repeat: isSuperGrid,
+      repeat: false,
       roofElevation,
       roofLevelId: targetLayer.level?.id || null,
       roofMaskUrl: targetLayer.spec?.roofMaskUrl || null,
@@ -353,7 +348,7 @@ export const overlayMethods = {
     const MAX_SPRITE_MASK_URLS = 24;
     const roofUrls = new Set();
     for (const ov of ovList || []) {
-      if (ov?.roof && !ov.walls?.includes("anchor_")) roofUrls.add(ov.roof);
+      if (ov?.roof) roofUrls.add(ov.roof);
     }
     if (!roofUrls.size && !roofMaskUrl) return;
 
@@ -443,7 +438,7 @@ export const overlayMethods = {
         spriteLayer.scale.set(sx, sy);
         let fallbackGfx = null;
         for (const ov of ovList) {
-          if (!ov?.roof || ov.walls?.includes("anchor_")) continue;
+          if (!ov?.roof) continue;
           const tex = texByUrl.get(ov.roof);
           if (isTextureUsable(tex)) {
             const sp = new PIXI.Sprite(tex);
@@ -476,7 +471,7 @@ export const overlayMethods = {
         const gfx = new PIXI.Graphics();
         gfx.beginFill(0xffffff, 1.0);
         for (const ov of ovList) {
-          if (!ov?.roof || ov.walls?.includes("anchor_")) continue;
+          if (!ov?.roof) continue;
           drawOvFootprint(gfx, ov, sx, sy);
         }
         gfx.endFill();
@@ -1350,7 +1345,7 @@ export const overlayMethods = {
             if (!oList?.length) continue;
             for (const oid of oList) {
               const ovSpec = spec.overlays[oid];
-              if (!ovSpec?.roof || ovSpec.walls?.includes("anchor_")) continue;
+              if (!ovSpec?.roof) continue;
               const halfMax = Math.max(ovSpec.w || 0, ovSpec.h || 0) * 0.72 + radius;
               if (Math.abs(x - ovSpec.cx) > halfMax || Math.abs(y - ovSpec.cy) > halfMax) continue;
 
@@ -1430,12 +1425,7 @@ export const overlayMethods = {
     if (!this.active || !tok || tok.destroyed || tok.isPreview || tok.controlled || !tok.center) return false;
     const doc = tok.document;
     const lid = doc?.level || canvas.level?.id;
-    const rawElev = Number(doc?.elevation ?? 0);
-    const isValidNum = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
-    const rawJump = tok._ssJumpState?.elevation;
-    const rawVis = tok._ssVisualElevation;
-    const visElev = isValidNum(rawJump) ? Number(rawJump) : (isValidNum(rawVis) ? Number(rawVis) : rawElev);
-    const tokElev = Math.max(rawElev, visElev);
+    const tokElev = getTokenEffectiveElevation(tok);
     return this.isPointUnderBakedRoof(lid, tok.center.x, tok.center.y, tokElev);
   },
 
@@ -1468,9 +1458,7 @@ export const overlayMethods = {
         nextHidden.add(tok);
         if (tok.renderable) tok.renderable = false;
         if (tok.mesh && !tok.mesh.destroyed && tok.mesh.renderable) tok.mesh.renderable = false;
-        if (tok._ssJumpShadow && !tok._ssJumpShadow.destroyed && tok._ssJumpShadow.renderable) {
-          tok._ssJumpShadow.renderable = false;
-        }
+        setTokenJumpShadowRenderable(tok, false);
       }
     }
 
@@ -1480,12 +1468,8 @@ export const overlayMethods = {
       if (nextHidden.has(tok)) continue;
       if (tok && !tok.destroyed) {
         tok.renderable = true;
-        if (tok.mesh && !tok.mesh.destroyed) {
-          tok.mesh.renderable = true;
-          const hiddenByShowstopper = Boolean(tok._ssHideMesh || (typeof tok._ssOcclusionAlpha === "number" && tok._ssOcclusionAlpha <= 0.01));
-          if (tok.visible !== false && !hiddenByShowstopper && tok.mesh.visible === false) tok.mesh.visible = true;
-        }
-        if (tok._ssJumpShadow && !tok._ssJumpShadow.destroyed) tok._ssJumpShadow.renderable = true;
+        restoreTokenMeshVisibility(tok);
+        setTokenJumpShadowRenderable(tok, true);
         restoredAny = true;
       }
     }

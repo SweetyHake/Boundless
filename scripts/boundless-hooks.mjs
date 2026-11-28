@@ -1,9 +1,8 @@
-import { installCharacterSwitchPatch } from "./character-pins.mjs";
 import { installLazyTokenLayerPatch } from "./token-streamer.mjs";
 import { installGlobalSelectionPatches } from "./boundless-selection.mjs";
 import { PERF_CONFIG } from "./perf-patcher.mjs";
 import { installGpuPerfEngine, refreshGpuPerfSettings } from "./perf-gpu.mjs";
-import { installCpuPerfEngine, resetCpuCaches, syncIdleFpsLimiter } from "./perf-cpu.mjs";
+import { installCpuPerfEngine, resetCpuCaches } from "./perf-cpu.mjs";
 import { installAutoPerfEngine, updateStandardSceneCulling, restoreAllStandardCulling, cancelAutoPerfTimers } from "./perf-auto.mjs";
 import { MAX_LOS_RADIUS_PX } from "./boundless-lighting.mjs";
 import { MODULE_ID } from "./utils.mjs";
@@ -141,17 +140,14 @@ export function syncPerfConfigFromSettings() {
 
   PERF_CONFIG.perfEnabled = master;
   PERF_CONFIG.perfTokenUiBatching = tokUi;
-  PERF_CONFIG.perfTokenUiCache = tokUi;
   PERF_CONFIG.perfWallSprites = wallsIcons;
   PERF_CONFIG.perfControlIconCache = wallsIcons;
-  PERF_CONFIG.perfLightShaders = Boolean(read("perfLightShaders", true));
   PERF_CONFIG.perfLightingScale = String(read("perfLightingScale", "auto") || "auto");
   PERF_CONFIG.perfDisableUiBlur = Boolean(read("perfDisableUiBlur", false));
   PERF_CONFIG.perfCpuPerception = cpu;
   PERF_CONFIG.perfDragCoalesce = cpu;
   PERF_CONFIG.perfFogOcclusionThrottle = cpu;
   PERF_CONFIG.perfEnrichCache = cpu;
-  PERF_CONFIG.perfIdleFpsLimit = Boolean(read("perfIdleFpsLimit", false));
   PERF_CONFIG.perfAutoCulling = auto;
   PERF_CONFIG.perfVramCleanup = auto;
   PERF_CONFIG.perfIdleLevelPrewarm = auto;
@@ -164,7 +160,6 @@ export function registerBoundlessHooks(controller) {
         syncPerfConfigFromSettings();
         resetCpuCaches({ flushPending: true });
         refreshGpuPerfSettings();
-        syncIdleFpsLimiter();
         if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfIdleLevelPrewarm) {
           controller._cancelIdleLevelPrewarm?.();
         }
@@ -201,16 +196,6 @@ export function registerBoundlessHooks(controller) {
         config: true,
         type: Boolean,
         default: true,
-        onChange: onPerfChange
-      });
-      game.settings.register(MODULE_ID, "perfLightShaders", {
-        name: "BOUNDLESS.Perf.LightShaders",
-        hint: "BOUNDLESS.Perf.LightShadersHint",
-        scope: "client",
-        config: true,
-        type: Boolean,
-        default: true,
-        requiresReload: true,
         onChange: onPerfChange
       });
       game.settings.register(MODULE_ID, "perfLightingScale", {
@@ -255,15 +240,6 @@ export function registerBoundlessHooks(controller) {
         default: false,
         onChange: onPerfChange
       });
-      game.settings.register(MODULE_ID, "perfIdleFpsLimit", {
-        name: "BOUNDLESS.Perf.IdleFpsLimit",
-        hint: "BOUNDLESS.Perf.IdleFpsLimitHint",
-        scope: "client",
-        config: true,
-        type: Boolean,
-        default: false,
-        onChange: onPerfChange
-      });
       game.settings.register(MODULE_ID, "vramProfile", {
         name: "BOUNDLESS.Settings.VramProfile",
         hint: "BOUNDLESS.Settings.VramProfileHint",
@@ -288,7 +264,6 @@ export function registerBoundlessHooks(controller) {
       installLazyTokenLayerPatch();
       installBulkSelectionPatch(controller);
       installHoverFadeHitTestPatch(controller);
-      installCharacterSwitchPatch(controller);
     }
   });
 
@@ -299,11 +274,10 @@ export function registerBoundlessHooks(controller) {
     installAutoPerfEngine(controller);
   });
 
-  Hooks.once("ready", async () => {
+  Hooks.once("ready", () => {
     const mod = game.modules?.get?.(MODULE_ID);
     if (mod) mod.api = controller;
     controller._ensureSocket();
-    await controller.migrateLegacyScenes();
   });
 
   Hooks.on("canvasReady", (c) => {
@@ -452,7 +426,6 @@ export function registerBoundlessHooks(controller) {
   Hooks.on("updateToken", (doc, changes) => {
     if (!isRuntimeReady() || doc?.parent?.id !== canvas.scene?.id) return;
     controller.tokenStreamer.onTokenUpdated(doc, changes);
-    controller.charPins.onTokenUpdated(doc, changes);
     const posChanged = "x" in changes || "y" in changes || "level" in changes;
     const sizeChanged = "width" in changes || "height" in changes;
     const elevChanged = "elevation" in changes;
@@ -490,7 +463,6 @@ export function registerBoundlessHooks(controller) {
   Hooks.on("createToken", (doc) => {
     if (!isRuntimeReady() || doc?.parent?.id !== canvas.scene?.id) return;
     controller.tokenStreamer.onTokenCreated(doc);
-    controller.charPins.onTokenCreatedOrDeleted();
     controller._depthDirty = true;
     controller._roofTokenOccDirty = true;
     queueTokenBatchFlush({ bubbles: true, voidFilter: true, voidFilterForce: true });
@@ -500,32 +472,17 @@ export function registerBoundlessHooks(controller) {
     if (!isRuntimeReady() || doc?.parent?.id !== canvas.scene?.id) return;
     if (doc._object) controller._roofHiddenTokens?.delete?.(doc._object);
     controller.tokenStreamer.onTokenDeleted(doc);
-    controller.charPins.onTokenCreatedOrDeleted();
     controller._depthDirty = true;
     controller._roofTokenOccDirty = true;
     const needOcc = !_tokBatchOcclusion && controller.needsOcclusionRefreshNear(doc);
     queueTokenBatchFlush({ bubbles: true, selection: true, voidFilter: true, occlusion: needOcc });
   });
 
-  Hooks.on("updateUser", (_user, changes) => {
-    if (!isRuntimeReady()) return;
-    if ("character" in changes || "color" in changes) {
-      controller.charPins.onUserOrActorUpdated();
-    }
-  });
-
   Hooks.on("updateActor", (actor, changes) => {
     if (!isRuntimeReady()) return;
-    if ("img" in changes || "name" in changes || "ownership" in changes) {
-      controller.charPins.onUserOrActorUpdated();
-    }
     if ("ownership" in changes) {
       controller.tokenStreamer?.onActorUpdated?.(actor, changes);
     }
-  });
-  Hooks.on("deleteActor", () => {
-    if (!isRuntimeReady()) return;
-    controller.charPins.onUserOrActorUpdated();
   });
 
   // Sync TokenImpostorLayer visibility immediately when INVISIBLE / BURROW effects toggle on unmounted NPCs
@@ -543,26 +500,9 @@ export function registerBoundlessHooks(controller) {
   Hooks.on("updateActiveEffect", (e, ch) => onEffectVisibilityChange(e, ch));
   Hooks.on("deleteActiveEffect", (e) => onEffectVisibilityChange(e));
 
-  let sidebarSyncTimer = null;
-  Hooks.on("collapseSidebar", () => {
-    if (!isRuntimeReady()) return;
-    controller.charPins._lastSidebarCheckMs = 0;
-    if (sidebarSyncTimer !== null) clearTimeout(sidebarSyncTimer);
-    sidebarSyncTimer = setTimeout(() => {
-      sidebarSyncTimer = null;
-      if (!isRuntimeReady()) return;
-      controller.charPins._lastSidebarCheckMs = 0;
-      controller.charPins.updateViewport();
-    }, 320);
-  });
-
   const onResizeSync = (syncPyramid = false) => {
     if (!isRuntimeReady()) return;
     controller._recomputeWorldMinScale?.();
-    controller.poiManager._layoutDirty = true;
-    controller.poiManager.updateViewport();
-    controller.charPins._lastSidebarCheckMs = 0;
-    controller.charPins.updateViewport();
     if (syncPyramid) {
       controller.updatePyramid();
       controller.selectionOverlay?.refresh?.(true);
@@ -589,23 +529,22 @@ export function registerBoundlessHooks(controller) {
       controller.clearSceneCache();
     }
     // Evict manifestCache URLs only referenced by the deleted scene
-    const normUrl = (u) => String(u).replaceAll("modules/sh-megamap/", `modules/${MODULE_ID}/`);
     const deletedUrls = new Set();
     const sUrl = scene.flags?.[MODULE_ID]?.manifestUrl;
-    if (sUrl) deletedUrls.add(normUrl(sUrl));
+    if (sUrl) deletedUrls.add(String(sUrl));
     for (const lvl of scene.levels || []) {
       const lUrl = lvl.flags?.[MODULE_ID]?.manifestUrl;
-      if (lUrl) deletedUrls.add(normUrl(lUrl));
+      if (lUrl) deletedUrls.add(String(lUrl));
     }
     if (deletedUrls.size && controller.manifestCache?.size) {
       const stillUsed = new Set();
       for (const sc of game.scenes || []) {
         if (!sc || sc.id === sid) continue;
         const u = sc.flags?.[MODULE_ID]?.manifestUrl;
-        if (u) stillUsed.add(normUrl(u));
+        if (u) stillUsed.add(String(u));
         for (const lvl of sc.levels || []) {
           const lu = lvl.flags?.[MODULE_ID]?.manifestUrl;
-          if (lu) stillUsed.add(normUrl(lu));
+          if (lu) stillUsed.add(String(lu));
         }
       }
       for (const u of deletedUrls) {

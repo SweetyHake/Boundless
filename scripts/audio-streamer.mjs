@@ -25,7 +25,8 @@ export class MegaAudioStreamer {
       const l = visibleLevelLayers[i];
       const sectors = l?.spec?.sectors;
       if (!sectors) continue;
-      if (l._hasVirtualSoundsRev !== editRev || l._hasVirtualSoundsRef !== sectors) {
+      const sectorsRev = l._sectorsRev || 0;
+      if (l._hasVirtualSoundsRev !== editRev || l._hasVirtualSoundsRef !== sectors || l._hasVirtualSoundsSectorsRev !== sectorsRev) {
         let found = false;
         let maxR = 0;
         for (const k in sectors) {
@@ -51,6 +52,7 @@ export class MegaAudioStreamer {
         l._maxSoundRadiusUnits = maxR;
         l._hasVirtualSoundsRev = editRev;
         l._hasVirtualSoundsRef = sectors;
+        l._hasVirtualSoundsSectorsRev = sectorsRev;
       }
       if (l._hasVirtualSounds) {
         hasAnySounds = true;

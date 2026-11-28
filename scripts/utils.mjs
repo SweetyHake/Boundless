@@ -1,18 +1,5 @@
 export const MODULE_ID = "boundless";
-export const SHOWSTOPPER_ID = "showstopper";
-
-export function getShowstopperMovementApi() {
-  try {
-    const mod = globalThis.game?.modules?.get?.(SHOWSTOPPER_ID);
-    if (mod && !mod.active) return null;
-    return mod?.api?.tokenMovement
-      || globalThis.showstopper?.tokenMovement
-      || globalThis.showstopper?.api?.tokenMovement
-      || null;
-  } catch {
-    return null;
-  }
-}
+export { SHOWSTOPPER_ID, getShowstopperMovementApi } from "./module-compat.mjs";
 
 export function isTextureUsable(tex) {
   return Boolean(tex && !tex.destroyed && tex.baseTexture && !tex.baseTexture.destroyed);
@@ -250,7 +237,7 @@ export function hasSpecOverlays(overlays) {
 }
 
 export function isPointUnderRoofSpec(px, py, ov) {
-  if (!ov?.roof || ov.walls?.includes("anchor_")) return false;
+  if (!ov?.roof) return false;
   const dx = px - ov.cx;
   const dy = py - ov.cy;
   const rot = ((ov.rot || 0) % 360 + 360) % 360;

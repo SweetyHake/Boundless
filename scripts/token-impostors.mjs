@@ -8,6 +8,7 @@ import {
   getLevelRoofElevation as getFiniteLevelRoofElevation
 } from "./utils.mjs";
 import { isWorkerDecodableUrl } from "./tile-worker-pool.mjs";
+import { isTokenHiddenByShowstopper } from "./module-compat.mjs";
 
 const CELL_PX = 128;
 const PAD_PX = 4;
@@ -1096,6 +1097,7 @@ export class TokenImpostorLayer {
       this._applySlotToDocs(slotKey, slot);
     } catch {
       slot.failed = true;
+      slot.retryAfterMs = performance.now() + 15000;
     } finally {
       if (shouldClose) try { drawable.close(); } catch {}
     }
@@ -1391,12 +1393,7 @@ export class TokenImpostorLayer {
     const obj = doc._object;
     const hasFadeOverride = this.fadeOverrides.has(doc.id);
     const isMountedOnLayer = Boolean(obj && !obj.destroyed && obj.parent === canvas.tokens?.objects);
-    const hiddenByShowstopper = Boolean(
-      obj && !obj.destroyed &&
-      typeof obj._ssOcclusionAlpha === "number" &&
-      Number.isFinite(obj._ssOcclusionAlpha) &&
-      obj._ssOcclusionAlpha <= 0.05
-    );
+    const hiddenByShowstopper = Boolean(obj && !obj.destroyed && isTokenHiddenByShowstopper(obj));
     if (isMountedOnLayer && !this.streamer?.isTokenDrawing?.(obj)) {
       if (obj.visible === false || hiddenByShowstopper) return res;
       // At tactical zoom (_nativeTokensActive), mounted native tokens with renderable=false are simply frustum-culled

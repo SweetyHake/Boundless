@@ -75,10 +75,6 @@ export class ChunkStreamer {
     this.states.clear();
   }
 
-  isChunkedLevel(levelId) {
-    return this.states.has(levelId);
-  }
-
   getStats() {
     let loaded = 0, pending = 0, populated = 0;
     for (const st of this.states.values()) {
@@ -400,6 +396,9 @@ export class ChunkStreamer {
         sectorKeys.push(sk);
         st.sectorRefs.set(sk, (st.sectorRefs.get(sk) || 0) + 1);
       }
+      if (sectorKeys.length > 0) {
+        layer._sectorsRev = (layer._sectorsRev || 0) + 1;
+      }
     }
 
     st.loaded.set(ck, {
@@ -450,6 +449,9 @@ export class ChunkStreamer {
       } else {
         st.sectorRefs.set(sk, nextRef);
       }
+    }
+    if (rec.sectorKeys.length > 0) {
+      layer._sectorsRev = (layer._sectorsRev || 0) + 1;
     }
     for (let i = 0; i < rec.overlayIds.length; i++) {
       const oid = rec.overlayIds[i];

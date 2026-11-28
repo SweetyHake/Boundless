@@ -1,0 +1,804 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+function installBaseGlobals() {
+  globalThis.CONST = {
+    WALL_RESTRICTION_TYPES: ["light", "move", "sight", "sound"],
+    WALL_SENSE_TYPES: { NONE: 0, LIMITED: 10, NORMAL: 20, PROXIMITY: 30, DISTANCE: 40 },
+    WALL_MOVEMENT_TYPES: { NONE: 0, NORMAL: 20 },
+    WALL_DIRECTIONS: { BOTH: 0, LEFT: 1, RIGHT: 2 },
+    WALL_DOOR_TYPES: { NONE: 0, DOOR: 1, SECRET: 2 },
+    WALL_DOOR_STATES: { CLOSED: 0, OPEN: 1, LOCKED: 2 },
+    OCCLUSION_MODES: { NONE: 0, FADE: 1, RADIAL: 2, VISION: 3, SURFACE: 8 },
+    FOG_EXPLORATION_MODES: { DISABLED: 0, INDIVIDUAL: 1, SHARED: 2 },
+    DOCUMENT_OWNERSHIP_LEVELS: { INHERIT: -1, NONE: 0, LIMITED: 1, OBSERVER: 2, OWNER: 3 }
+  };
+  globalThis.game = {
+    world: { id: "test-world" },
+    user: { id: "gm1", isGM: true, active: true, can: () => true },
+    users: { activeGM: { id: "gm1", isGM: true, active: true }, get: () => null },
+    scenes: new Map(),
+    modules: new Map(),
+    settings: { get: () => null },
+    socket: { emit() {}, on() {} },
+    i18n: { localize: (k) => k, format: (k) => k }
+  };
+  globalThis.foundry = {
+    utils: {
+      deepClone: (o) => structuredClone(o),
+      isEmpty: (o) => !o || (typeof o === "object" && Object.keys(o).length === 0),
+      Color: {
+        from: (v) => ({
+          valid: v != null && v !== "",
+          css: typeof v === "string" ? v : `#${(Number(v) & 0xffffff).toString(16).padStart(6, "0")}`,
+          valueOf: () => (typeof v === "number" ? v : parseInt(String(v).replace("#", ""), 16) || 0)
+        })
+      }
+    }
+  };
+  globalThis.Hooks = { on() {}, once() {}, off() {}, callAll() {} };
+  globalThis.ui = { notifications: { info() {}, warn() {}, error() {} } };
+}
+
+test("spatial-codec roundtrip preserves Tile offsetX/Y, Light shadows/contrast/saturation/reverse, Sound effects/repeat, and third-party flags", async () => {
+  installBaseGlobals();
+  const codec = await import("../scripts/spatial-codec.mjs");
+
+  // 1. Tile roundtrip with texture offsets, null anchor, flags, and occlusion modes
+  const tileDoc = {
+    id: "t1",
+    x: 120, y: 240, width: 300, height: 150,
+    elevation: 10, rotation: 30, sort: 5, alpha: 0.85, hidden: false, locked: true,
+    texture: { src: "tiles/carpet.webp", scaleX: -1.5, scaleY: 2, offsetX: 14, offsetY: -22, tint: "#ffcc88" },
+    occlusion: { modes: new Set([1, 8]), alpha: 0.4 },
+    restrictions: { light: true, weather: false },
+    flags: { boundless: { ignored: true }, "monks-active-tiles": { active: true, actions: [1, 2] } }
+  };
+  const serTile = codec.serializeTileDoc(tileDoc, { isMultiLevel: true, defaultElev: 0 });
+  assert.equal(serTile.offsetX, 14);
+  assert.equal(serTile.offsetY, -22);
+  assert.deepEqual(serTile.flags, { "monks-active-tiles": { active: true, actions: [1, 2] } });
+  const resTile = codec.resolveTileItem("t1", serTile, null, 0);
+  const backTile = codec.virtualTileToDocData(resTile, "lvl1");
+  assert.equal(backTile.texture.offsetX, 14);
+  assert.equal(backTile.texture.offsetY, -22);
+  assert.equal(backTile.texture.scaleX, -1.5);
+  assert.equal(backTile.texture.scaleY, 2);
+  assert.deepEqual(backTile.flags, { "monks-active-tiles": { active: true, actions: [1, 2] } });
+  // anchorX == null must compute AABB centered at x + w/2, not x
+  const aabb = codec.computeTileRotatedAABB({ x: 100, y: 200, w: 200, h: 100, rot: 0, anchorX: null, anchorY: null });
+  assert.equal(aabb.cx, 200);
+  assert.equal(aabb.cy, 250);
+
+  // 2. AmbientLight roundtrip: doc -> item -> tuple -> resolved -> doc
+  const lightDoc = {
+    id: "l1", x: 500, y: 600, elevation: 5, rotation: 45, hidden: false, walls: true, vision: true,
+    config: {
+      dim: 40, bright: 20, color: "#ff8800", alpha: 0.6, angle: 120,
+      attenuation: 0.7, luminosity: 0.4, coloration: null,
+      shadows: 0.35, contrast: 0.25, saturation: -0.2,
+      darkness: { min: 0.2, max: 0.9 },
+      animation: { type: "torch", speed: 6, intensity: 7, reverse: true }
+    },
+    flags: { "custom-lights": { preset: "campfire" } }
+  };
+  const serLight = codec.serializeLightDoc(lightDoc, { isMultiLevel: true, defaultElev: 0 });
+  const encodedLight = codec.encodeLightTuple(serLight);
+  const resLight = codec.resolveLightItem("0_0", 0, encodedLight, null, 0);
+  const backLight = codec.virtualLightToDocData(resLight, "lvl1");
+  assert.equal(backLight.config.shadows, 0.35);
+  assert.equal(backLight.config.contrast, 0.25);
+  assert.equal(backLight.config.saturation, -0.2);
+  assert.equal(backLight.config.animation.reverse, true);
+  assert.equal(backLight.config.coloration, null);
+  assert.deepEqual(backLight.flags, { "custom-lights": { preset: "campfire" } });
+
+  // 3. AmbientSound roundtrip: doc -> item -> tuple -> resolved -> doc
+  const soundDoc = {
+    id: "s1", x: 300, y: 400, radius: 25, path: "sfx/river.ogg",
+    volume: 0.65, walls: true, easing: false, repeat: false, hidden: false,
+    darkness: { min: 0.1, max: 0.8 }, elevation: 5,
+    effects: { base: { type: "reverb", intensity: 4 }, muffled: { type: "lowpass", intensity: 7 } },
+    flags: { "ambient-fx": { tag: "water" } }
+  };
+  const serSound = codec.serializeSoundDoc(soundDoc, { isMultiLevel: true, defaultElev: 0 });
+  const encSound = codec.encodeSoundTuple(serSound);
+  const resSound = codec.resolveSoundItem("0_0", 0, encSound, null, 0);
+  const backSound = codec.virtualSoundToDocData(resSound, "lvl1");
+  assert.equal(backSound.repeat, false);
+  assert.deepEqual(backSound.effects, soundDoc.effects);
+  assert.deepEqual(backSound.flags, { "ambient-fx": { tag: "water" } });
+
+  // 4. Wall + Door roundtrip with flags & threshold
+  const wallDoc = {
+    id: "w1", c: [0, 0, 100, 0], move: 20, sight: 20, light: 20, sound: 10,
+    dir: 1, door: 1, ds: 2, doorSound: "woodHeavy",
+    threshold: { light: 5, sight: 10, sound: 0, attenuation: true },
+    flags: { "wall-height": { top: 20, bottom: 0 } }
+  };
+  const serWall = codec.serializeWallDoc(wallDoc, { isMultiLevel: true });
+  const encWall = codec.encodeWallToSector(serWall);
+  const resWall = codec.resolveWallItem("0_0", encWall.kind, 0, encWall.tuple, null, null, "lvl1");
+  const backWall = codec.virtualWallToDocData(resWall, "lvl1");
+  assert.equal(backWall.doorSound, "woodHeavy");
+  assert.equal(backWall.threshold.sight, 10);
+  assert.equal(backWall.threshold.attenuation, true);
+  assert.deepEqual(backWall.flags, { "wall-height": { top: 20, bottom: 0 } });
+});
+
+test("scene-embedded-dispatcher restores scene methods cleanly regardless of unmount order and splits mixed batches", async () => {
+  const { registerSceneEmbeddedHandler } = await import("../scripts/scene-embedded-dispatcher.mjs");
+
+  const nativeUpdates = [];
+  const nativeDeletes = [];
+  class FakeScene {
+    async updateEmbeddedDocuments(name, updates) {
+      nativeUpdates.push({ name, updates });
+      return updates.map(u => ({ _id: u._id, native: true }));
+    }
+    async deleteEmbeddedDocuments(name, ids) {
+      nativeDeletes.push({ name, ids });
+      return ids.map(id => ({ _id: id, native: true }));
+    }
+  }
+
+  const scene = new FakeScene();
+  const protoUpdate = FakeScene.prototype.updateEmbeddedDocuments;
+  const protoDelete = FakeScene.prototype.deleteEmbeddedDocuments;
+
+  const unregWall = registerSceneEmbeddedHandler(scene, "Wall", {
+    onUpdate: async (updates) => ({
+      handled: updates.filter(u => u._id.startsWith("vw")).map(u => ({ _id: u._id, virtual: "wall" })),
+      remaining: updates.filter(u => !u._id.startsWith("vw"))
+    }),
+    onDelete: async (ids) => ({
+      handled: ids.filter(id => id.startsWith("vw")).map(id => ({ _id: id, virtual: "wall" })),
+      remaining: ids.filter(id => !id.startsWith("vw"))
+    })
+  });
+  const unregLight = registerSceneEmbeddedHandler(scene, "AmbientLight", {
+    onUpdate: async (updates) => ({
+      handled: updates.filter(u => u._id.startsWith("vl")).map(u => ({ _id: u._id, virtual: "light" })),
+      remaining: updates.filter(u => !u._id.startsWith("vl"))
+    })
+  });
+
+  // Mixed Wall batch splits virtual + native cleanly
+  const res = await scene.updateEmbeddedDocuments("Wall", [{ _id: "vw1" }, { _id: "nat1" }]);
+  assert.equal(res.length, 2);
+  assert.equal(nativeUpdates.length, 1);
+  assert.deepEqual(nativeUpdates[0].updates, [{ _id: "nat1" }]);
+
+  // Unmount in FIFO order (first registered unmounted first!) -> Light handler MUST remain intact
+  unregWall();
+  unregWall(); // idempotent
+  const lightRes = await scene.updateEmbeddedDocuments("AmbientLight", [{ _id: "vl1" }]);
+  assert.deepEqual(lightRes, [{ _id: "vl1", virtual: "light" }]);
+  assert.equal(nativeUpdates.length, 1);
+
+  // Unmount last handler -> scene reverts completely to prototype methods
+  unregLight();
+  assert.equal(Object.prototype.hasOwnProperty.call(scene, "updateEmbeddedDocuments"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(scene, "deleteEmbeddedDocuments"), false);
+  assert.equal(scene.updateEmbeddedDocuments, protoUpdate);
+  assert.equal(scene.deleteEmbeddedDocuments, protoDelete);
+});
+
+test("module-compat unifies Showstopper occlusion/hide detection and effective elevation math", async () => {
+  const compat = await import("../scripts/module-compat.mjs");
+
+  assert.equal(compat.isTokenHiddenByShowstopper(null), false);
+  assert.equal(compat.isTokenHiddenByShowstopper({ _ssHideMesh: true }), true);
+  assert.equal(compat.isTokenHiddenByShowstopper({ _ssOcclusionAlpha: 0 }), true);
+  assert.equal(compat.isTokenHiddenByShowstopper({ _ssOcclusionAlpha: 0.01 }), true);
+  assert.equal(compat.isTokenHiddenByShowstopper({ _ssOcclusionAlpha: 0.05 }), false);
+  assert.equal(compat.isTokenHiddenByShowstopper({ _ssOcclusionAlpha: NaN }), false);
+
+  // Negative elevation preserved when _ssVisualElevation is null/undefined; elevated jump overrides
+  assert.equal(compat.getTokenEffectiveElevation({ document: { elevation: -15 }, _ssVisualElevation: null }), -15);
+  assert.equal(compat.getTokenEffectiveElevation({ document: { elevation: 0 }, _ssVisualElevation: 12 }), 12);
+  assert.equal(compat.getTokenEffectiveElevation({ document: { elevation: 20 }, _ssVisualElevation: 5 }), 20);
+  assert.equal(compat.getTokenEffectiveElevation({ document: { elevation: 0 }, _ssJumpState: { elevation: 30 }, _ssVisualElevation: 10 }), 30);
+});
+
+test("lightingMethods._isAuthorizedDoorRequester works without ReferenceError on hasTokenPermissionLazy", async () => {
+  installBaseGlobals();
+  const { lightingMethods } = await import("../scripts/boundless-lighting.mjs");
+
+  const player = { id: "p1", isGM: false, active: true, can: () => true };
+  const stranger = { id: "p2", isGM: false, active: true, can: () => true };
+  globalThis.game.users = new Map([["p1", player], ["p2", stranger]]);
+  globalThis.game.paused = false;
+
+  const ownedToken = {
+    id: "tok1",
+    level: "lvl1",
+    x: 0, y: 0, width: 1, height: 1,
+    actorLink: false,
+    isLazyDelta: true,
+    baseActor: { ownership: { p1: 3, default: 0 } },
+    _source: { delta: { ownership: {} } }
+  };
+  const scene = {
+    id: "s1",
+    active: false,
+    navigation: false,
+    tokens: [ownedToken]
+  };
+  const ctrl = { ...lightingMethods };
+  assert.equal(ctrl._isAuthorizedDoorRequester({ senderId: "p1" }, scene), true);
+  assert.equal(ctrl._isAuthorizedDoorRequester({ senderId: "p2" }, scene), false);
+});
+
+test("ChunkStreamer._sectorsRev triggers MegaAudioStreamer refresh when a new chunk arrives without camera movement", async () => {
+  installBaseGlobals();
+  let soundCreated = 0;
+  class FakePointSoundSource {
+    constructor() { soundCreated++; this.active = true; this.shape = { points: [0, 0, 10, 0, 10, 10] }; this.attached = false; }
+    initialize() { return this; }
+    add() { this.attached = true; }
+    destroy() { this.attached = false; }
+  }
+  globalThis.foundry.canvas = { sources: { PointSoundSource: FakePointSoundSource } };
+  globalThis.canvas = {
+    ready: true,
+    dimensions: { size: 100, distance: 5 },
+    environment: { darknessLevel: 0 },
+    tokens: { placeables: [] },
+    sounds: { livePreview: null }
+  };
+  globalThis.game.audio = { locked: false };
+
+  const { ChunkStreamer } = await import("../scripts/chunk-streamer.mjs");
+  const { MegaAudioStreamer } = await import("../scripts/audio-streamer.mjs");
+
+  const cs = new ChunkStreamer();
+  const layer = {
+    level: { id: "lvl1", elevation: { base: 0 } },
+    simGrid: 2,
+    simSectorPx: 1000,
+    spec: {
+      chunked: true,
+      chunkPx: 2000,
+      worldPx: 2000,
+      sectors: {},
+      overlays: {},
+      chunks: { "0_0": "c_0_0.json" }
+    }
+  };
+  const st = {
+    layer,
+    loaded: new Map(),
+    sectorRefs: new Map(),
+    overlayRefs: new Map(),
+    lastNeeded: new Set(["0_0"])
+  };
+
+  const audio = new MegaAudioStreamer();
+  const vp = { x0: 0, y0: 0, x1: 800, y1: 800, scale: 1 };
+
+  // First update: no chunks mounted yet -> 0 sounds, caches _hasVirtualSounds=false with sectorsRev=0
+  audio.update([layer], vp);
+  assert.equal(audio.activeSources.size, 0);
+
+  // Mount chunk containing an ambient sound -> layer._sectorsRev increments
+  const revBefore = layer._sectorsRev || 0;
+  cs._mountChunkData(st, "0_0", {
+    sectors: { "0_0": { s: [[200, 200, 30, "sfx/rain.ogg", 0.5, true, true, 0, 1, 0]] } }
+  });
+  assert.ok(layer._sectorsRev > revBefore, "_mountChunkData must increment layer._sectorsRev");
+
+  // Second update at EXACT SAME viewport coordinates -> must detect _sectorsRev change and pick up the sound
+  audio.update([layer], vp);
+  assert.equal(audio.activeSources.size, 1, "MegaAudioStreamer must rescan when chunked sectors mount");
+  assert.ok(soundCreated >= 1);
+  audio.unmount();
+});
+
+test("poly-cache-db clearing Scene B does not abort in-flight save for Scene A", async () => {
+  const { saveLevelPolysToDB, clearPolyCacheDB, loadLevelPolysFromDB, resetPolyCacheDBConnection } = await import("../scripts/poly-cache-db.mjs");
+
+  const storeData = new Map();
+  const makeReq = (fn) => {
+    const req = {};
+    queueMicrotask(() => {
+      try {
+        req.result = fn();
+        req.onsuccess?.({ target: req });
+      } catch (e) {
+        req.error = e;
+        req.onerror?.({ target: req });
+      }
+    });
+    return req;
+  };
+  const fakeDb = {
+    objectStoreNames: { contains: () => true },
+    close() {},
+    transaction(_store, _mode) {
+      const tx = { oncomplete: null, onerror: null, onabort: null };
+      const finishTx = () => setTimeout(() => tx.oncomplete?.(), 0);
+      tx.objectStore = () => ({
+        get: (k) => { const r = makeReq(() => storeData.get(k)); finishTx(); return r; },
+        put: (rec) => { storeData.set(rec.key, rec); const r = makeReq(() => rec.key); finishTx(); return r; },
+        delete: (k) => { storeData.delete(k); return makeReq(() => undefined); },
+        count: () => { const r = makeReq(() => storeData.size); finishTx(); return r; },
+        clear: () => { storeData.clear(); finishTx(); return makeReq(() => undefined); },
+        openKeyCursor: () => {
+          const keys = Array.from(storeData.keys());
+          let i = 0;
+          const req = {};
+          const step = () => queueMicrotask(() => {
+            if (i < keys.length) {
+              req.result = { primaryKey: keys[i++], continue: step };
+            } else {
+              req.result = null;
+              finishTx();
+            }
+            req.onsuccess?.({ target: req });
+          });
+          step();
+          return req;
+        },
+        index: () => ({
+          openKeyCursor: () => { const r = makeReq(() => null); finishTx(); return r; }
+        })
+      });
+      return tx;
+    }
+  };
+  const prevIdb = globalThis.indexedDB;
+  globalThis.indexedDB = { open: () => makeReq(() => fakeDb) };
+  resetPolyCacheDBConnection();
+
+  try {
+    const entriesByLevel = new Map([
+      ["lvl1", [["lvl1::0_0_0", "s1", new Float32Array([0, 0, 10, 0, 10, 10]), true]]]
+    ]);
+    // Concurrently save Scene A while clearing Scene B
+    const pSaveA = saveLevelPolysToDB("w1", "sceneA", entriesByLevel);
+    const pClearB = clearPolyCacheDB("sceneB", "w1");
+    await Promise.all([pSaveA, pClearB]);
+
+    const loadedA = await loadLevelPolysFromDB("w1", "sceneA", ["lvl1"]);
+    assert.equal(loadedA.size, 1, "clearing Scene B must NOT drop Scene A's concurrent poly save");
+  } finally {
+    resetPolyCacheDBConnection();
+    globalThis.indexedDB = prevIdb;
+  }
+});
+
+test("TokenStreamer does not permanently cache failed texture src in _decodedTexSrcs", async () => {
+  installBaseGlobals();
+  let attempts = 0;
+  globalThis.foundry.canvas = {
+    loadTexture: async () => {
+      attempts++;
+      if (attempts === 1) throw new Error("transient_404");
+      return { destroyed: false, baseTexture: { valid: true } };
+    }
+  };
+  globalThis.canvas = { scene: { tokens: new Map([["t1", {}]]) } };
+  const { TokenStreamer } = await import("../scripts/token-streamer.mjs");
+  const ts = new TokenStreamer({});
+  ts.enabled = false;
+  ts._drawQueue.push({ doc: { id: "t1", _source: { texture: { src: "tokens/flaky.webp" } } } });
+
+  // Attempt 1 fails -> must NOT enter _decodedTexSrcs
+  ts._primeQueueTextures();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ts._decodedTexSrcs.has("tokens/flaky.webp"), false, "failed texture load must not be cached as decoded");
+
+  // Attempt 2 succeeds -> now enters _decodedTexSrcs
+  ts._primeQueueTextures();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ts._decodedTexSrcs.has("tokens/flaky.webp"), true, "subsequent successful retry must cache src");
+});
+
+test("TokenImpostorLayer sets finite retryAfterMs on transient atlas decode failure", async () => {
+  installBaseGlobals();
+  const { TokenImpostorLayer } = await import("../scripts/token-impostors.mjs");
+  const imp = new TokenImpostorLayer({}, {});
+  imp.mounted = true;
+  imp._gen = 1;
+  imp.atlasCtx = { clearRect() {}, drawImage() {} };
+  imp._loadDrawable = async () => ({ drawable: null, shouldClose: false, aborted: false, notFound: false });
+
+  const slot = { col: 0, row: 0, ready: false, decoding: true, failed: false, retryAfterMs: 0, spec: { artSrc: "tokens/flaky.webp" } };
+  imp.slotsByKey.set("k1", slot);
+
+  const before = performance.now();
+  await imp._decodeAndPack("k1", slot, 1);
+  assert.equal(slot.failed, true);
+  assert.ok(Number.isFinite(slot.retryAfterMs) && slot.retryAfterMs > before, "transient atlas decode failure must record a finite future retryAfterMs");
+});
+
+test("ChunkedFogManager merges concurrent sharedFog chunks from two GMs without clobbering", async () => {
+  installBaseGlobals();
+  const { ChunkedFogManager } = await import("../scripts/chunked-fog.mjs");
+
+  const savedPatches = [];
+  const fakeScene = {
+    id: "scFog",
+    flags: { boundless: { sharedFog: { lvl1: { "1_0": "data:image/png;base64,GM_B_CHUNK" } } } },
+    async update(patch) { savedPatches.push(patch); }
+  };
+  globalThis.canvas = { ready: true, scene: fakeScene, level: { id: "lvl1" } };
+
+  const fog = new ChunkedFogManager({});
+  fog.enabled = true;
+  fog.mode = 2; // SHARED
+  fog.sceneId = "scFog";
+  fog.levelId = "lvl1";
+  fog._dirtyShared.add("0_0");
+  fog.chunks.set("0_0", {
+    cx: 0, cy: 0,
+    encodedUrl: "data:image/png;base64,GM_A_CHUNK",
+    canvas: { toDataURL: () => "data:image/png;base64,GM_A_CHUNK" },
+    ctx: { getImageData: () => ({ data: new Uint8ClampedArray([0, 0, 0, 255]) }) }
+  });
+
+  await fog.saveNow();
+  assert.equal(savedPatches.length, 1);
+  // Must write per-chunk dot-key path, NOT overwrite the whole lvl1 object (which would wipe GM_B's chunk 1_0)
+  assert.equal(savedPatches[0]["flags.boundless.sharedFog.lvl1.0_0"], "data:image/png;base64,GM_A_CHUNK");
+  assert.equal("flags.boundless.sharedFog.lvl1" in savedPatches[0], false, "must NOT clobber sibling GM chunk 1_0");
+});
+
+test("VirtualLayerEditors rolls back echo guard on scene.update failure and suppresses local echo on success", async () => {
+  installBaseGlobals();
+  const { VirtualLayerEditors } = await import("../scripts/layer-editors.mjs");
+  const { editsMethods } = await import("../scripts/boundless-edits.mjs");
+
+  let failNext = true;
+  let echoConsumedDuringUpdate = null;
+  const scene = {
+    id: "scEdit",
+    async update() {
+      if (failNext) throw new Error("db_rejected");
+      // Foundry fires updateScene synchronously before scene.update() resolves
+      echoConsumedDuringUpdate = ctrl._consumeLocalEditEcho("lightEdits", "gm1");
+    }
+  };
+  globalThis.canvas = { ready: true, scene, level: { id: "lvl1" } };
+
+  let localWrites = 0;
+  let applyCalls = 0;
+  const ctrl = {
+    ...editsMethods,
+    active: true,
+    _localEditEchoCounts: new Map(),
+    setVirtualLightEditLocal() { localWrites++; },
+    applyVirtualLightChangesLocal() { applyCalls++; }
+  };
+
+  const ed = new VirtualLayerEditors(ctrl);
+  const entry = {
+    id: "ml1", key: "0_0:l:0", levelId: "lvl1", sk: "0_0", idx: 0,
+    doc: {
+      id: "ml1", x: 100, y: 100, elevation: 0, rotation: 0, hidden: false, walls: true, vision: true,
+      config: { dim: 30, bright: 15, color: "#ffffff", alpha: 0.5, angle: 360, attenuation: 0.5, luminosity: 0.5, darkness: { min: 0, max: 1 }, animation: { type: null, speed: 3, intensity: 3 } },
+      toObject() { return structuredClone(this); },
+      updateSource() {}
+    },
+    placeable: { destroyed: false, renderFlags: { set() {} }, applyRenderFlags() {} }
+  };
+  ed.lightsById.set("ml1", entry);
+  ed.lightsByKey.set(entry.key, entry);
+
+  // 1. Failing scene.update must throw, NOT apply local mutations, and release echo counter
+  await assert.rejects(ed._light.commitDeletes(["ml1"]), /db_rejected/);
+  assert.equal(localWrites, 0, "failed scene.update must not mutate local light edits");
+  assert.equal(applyCalls, 0);
+  assert.equal(ed.lightsById.has("ml1"), true, "failed delete must keep entry intact");
+  assert.equal(ctrl._consumeLocalEditEcho("lightEdits", "gm1"), false, "echo counter must be cleaned up on error");
+
+  // 2. Successful scene.update suppresses its own updateScene echo without double-rebuilding
+  failNext = false;
+  await ed._light.commitDeletes(["ml1"]);
+  assert.equal(localWrites, 1);
+  assert.equal(applyCalls, 1);
+  assert.equal(ed.lightsById.has("ml1"), false);
+  assert.equal(echoConsumedDuringUpdate, true, "own updateScene echo must be consumed during scene.update");
+  assert.equal(ctrl._consumeLocalEditEcho("lightEdits", "gm1"), false, "second consume must return false");
+});
+
+test("perf-patcher wrapTargetMethod label does not collide with another wrap on the same prototype", async () => {
+  installBaseGlobals();
+  const { wrapTargetMethod } = await import("../scripts/perf-patcher.mjs");
+
+  class FakeWidget {
+    compute(x) { return x + 1; }
+  }
+
+  // First wrap with explicit custom label
+  const r1 = wrapTargetMethod(FakeWidget.prototype, "compute", "custom.label.compute", function (wrapped, x) {
+    return wrapped(x) * 2;
+  });
+  assert.ok(r1 && r1.fullPath === "custom.label.compute");
+
+  // Second wrap with a different label on the same method MUST still register (previously bare `method` collided)
+  const r2 = wrapTargetMethod(FakeWidget.prototype, "compute", "second.label.compute", function (wrapped, x) {
+    return wrapped(x) + 10;
+  });
+  assert.ok(r2 && r2.fullPath === "second.label.compute");
+
+  const w = new FakeWidget();
+  assert.equal(w.compute(5), ((5 + 1) * 2) + 10);
+});
+
+test("bakeSceneEditsToManifest rolls back disk manifest if scene.update fails", async () => {
+  installBaseGlobals();
+  const { bakeSceneEditsToManifest } = await import("../scripts/scene-baker.mjs");
+
+  const uploadedSnapshots = [];
+  globalThis.foundry.applications = {
+    apps: {
+      FilePicker: {
+        implementation: {
+          async browse() { return { dirs: ["worlds", "worlds/w"], files: [] }; },
+          async createDirectory() {},
+          async upload(_src, _dir, file) {
+            const text = await file.text();
+            uploadedSnapshots.push(JSON.parse(text));
+            return { path: "worlds/w/lvl1.json" };
+          }
+        }
+      }
+    }
+  };
+  globalThis.File = class FakeFile {
+    constructor(parts, name) { this._text = parts.join(""); this.name = name; }
+    async text() { return this._text; }
+  };
+
+  const originalManifest = {
+    format: "boundless-pyramid-v1",
+    worldPx: 4000,
+    simGrid: 4,
+    simSectorPx: 1000,
+    sectors: { "0_0": { w: [[0, 0, 100, 0, 20, 20, 20, 20, 0]] } },
+    tiles: []
+  };
+
+  const scene = {
+    id: "scBakeRollback",
+    name: "RollbackTest",
+    width: 4000,
+    height: 4000,
+    flags: {
+      boundless: {
+        enabled: true,
+        wallEdits: { lvl1: { "0_0:w:0": [0, 0, 200, 0, 20, 20, 20, 20, 0] } }
+      }
+    },
+    levels: [{
+      id: "lvl1",
+      elevation: { base: 0 },
+      flags: { boundless: { manifestUrl: "worlds/w/lvl1.json" } }
+    }],
+    walls: [], lights: [], sounds: [], tiles: [],
+    async update() { throw new Error("scene_update_failed"); }
+  };
+
+  const ctrl = {
+    manifestCache: new Map(),
+    async _fetchManifest() { return structuredClone(originalManifest); },
+    collectLevelSpatialData() { return { sectors: {}, tiles: [], wallIdsToDelete: [], lightIdsToDelete: [], soundIdsToDelete: [], tileIdsToDelete: [] }; },
+    _suppressAutoMountCounts: new Map(),
+    _beginSuppressAutoMount() {},
+    _endSuppressAutoMount() {}
+  };
+
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() { return structuredClone(originalManifest); }
+  });
+
+  try {
+    await assert.rejects(bakeSceneEditsToManifest(ctrl, scene), /scene_update_failed/);
+    assert.equal(uploadedSnapshots.length, 2, "must upload new manifest and then upload original snapshot on rollback");
+    assert.deepEqual(uploadedSnapshots[1].sectors, originalManifest.sectors, "rollback upload must restore original manifest sectors");
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("spatial-codec distinguishes coloration=1 from coloration=null and emits explicit zero/false reset fields", async () => {
+  installBaseGlobals();
+  const {
+    serializeLightDoc,
+    encodeLightTuple,
+    resolveLightItem,
+    virtualLightToDocData,
+    virtualSoundToDocData,
+    virtualTileToDocData
+  } = await import("../scripts/spatial-codec.mjs");
+
+  const lightOne = { x: 10, y: 20, elevation: 0, config: { dim: 30, bright: 15, coloration: 1, shadows: 0, contrast: 0, saturation: 0, animation: { type: "torch", reverse: false } } };
+  const lightNull = { x: 10, y: 20, elevation: 0, config: { dim: 30, bright: 15, coloration: null, shadows: 0, contrast: 0, saturation: 0 } };
+
+  const rtOne = virtualLightToDocData(resolveLightItem("0_0", 0, encodeLightTuple(serializeLightDoc(lightOne)), null, 0), "lvl1", { includeDefaults: true });
+  const rtNull = virtualLightToDocData(resolveLightItem("0_0", 0, encodeLightTuple(serializeLightDoc(lightNull)), null, 0), "lvl1", { includeDefaults: true });
+
+  assert.equal(rtOne.config.coloration, 1, "coloration=1 must survive encode/resolve roundtrip without collapsing to null");
+  assert.equal(rtNull.config.coloration, null, "coloration=null must stay null");
+  assert.equal(rtOne.config.shadows, 0);
+  assert.equal(rtOne.config.contrast, 0);
+  assert.equal(rtOne.config.saturation, 0);
+  assert.equal(rtOne.config.animation.reverse, false);
+
+  const sndDoc = virtualSoundToDocData({ x: 1, y: 2, elevation: 0, repeat: true }, "lvl1", { includeDefaults: true });
+  assert.equal(sndDoc.repeat, true, "virtualSoundToDocData must explicitly emit repeat=true when includeDefaults is set");
+
+  const tileDoc = virtualTileToDocData({ src: "a.webp", x: 0, y: 0, w: 100, h: 100, elevation: 0, offsetX: 0, offsetY: 0 }, "lvl1", { includeDefaults: true });
+  assert.equal(tileDoc.texture.offsetX, 0);
+  assert.equal(tileDoc.texture.offsetY, 0);
+});
+
+test("VirtualLayerEditors no-op scene.update does not leak echo guard to future updates", async () => {
+  installBaseGlobals();
+  const { VirtualLayerEditors } = await import("../scripts/layer-editors.mjs");
+  const { editsMethods } = await import("../scripts/boundless-edits.mjs");
+
+  // No-op scene.update: resolves without firing updateScene hook
+  const scene = {
+    id: "scNoop",
+    flags: { boundless: { lightEdits: {} } },
+    async update() { return undefined; }
+  };
+  globalThis.canvas = { ready: true, scene, level: { id: "lvl1" } };
+
+  const ctrl = {
+    ...editsMethods,
+    active: true,
+    lightEdits: new Map(),
+    lightEditsRev: 0,
+    setVirtualLightEditLocal() { this.lightEditsRev++; },
+    applyVirtualLightChangesLocal() {}
+  };
+  const editors = new VirtualLayerEditors(ctrl);
+  const doc = {
+    id: "ml_noop",
+    x: 100,
+    y: 100,
+    elevation: 0,
+    config: { dim: 20, bright: 10, color: "#ffffff", alpha: 0.5, animation: { type: "", speed: 3, intensity: 3 } },
+    _source: { x: 100, y: 100, elevation: 0 },
+    updateSource(p) { Object.assign(this, p); return {}; }
+  };
+  const entry = { id: "ml_noop", key: "0_0:l:0", levelId: "lvl1", editsRev: 0, sig: "", doc, placeable: null };
+  editors._light.byId.set("ml_noop", entry);
+  editors._light.byKey.set("0_0:l:0", entry);
+
+  await editors._light.commitUpdates([{ _id: "ml_noop", x: 100 }]);
+  // Subsequent update from same user MUST NOT be swallowed by a leaked echo token
+  assert.equal(ctrl._consumeLocalEditEcho("lightEdits", "gm1"), false, "no-op scene.update must release echo token in finally");
+});
+
+test("VirtualWallEditor preserves third-party flags and rolls back doc/doorStates on scene.update failure", async () => {
+  installBaseGlobals();
+  const { VirtualWallEditor } = await import("../scripts/wall-editor.mjs");
+  const { editsMethods } = await import("../scripts/boundless-edits.mjs");
+
+  let failUpdate = false;
+  let lastSavedFlag = null;
+  const scene = {
+    id: "scWallRb",
+    flags: { boundless: { wallEdits: {}, doorStates: { "lvl1::0_0_0": 0 } } },
+    async update(patch) {
+      if (failUpdate) throw new Error("wall_db_err");
+      lastSavedFlag = patch;
+    }
+  };
+  globalThis.canvas = { ready: true, scene, level: { id: "lvl1" } };
+
+  let wallRebuilds = 0;
+  let doorRestores = 0;
+  const ctrl = {
+    ...editsMethods,
+    active: true,
+    wallEdits: new Map(),
+    wallEditsRev: 0,
+    doorStates: new Map([["lvl1::0_0_0", 0]]),
+    openDoors: new Map(),
+    _loadWallEdits() {},
+    _restoreDoorStates() { doorRestores++; this.doorStates.set("lvl1::0_0_0", 0); },
+    setVirtualWallEditLocal() { this.wallEditsRev++; },
+    applyVirtualWallChangesLocal() { wallRebuilds++; }
+  };
+  const editor = new VirtualWallEditor(ctrl);
+  const doc = {
+    id: "mw_1",
+    c: [0, 0, 100, 0],
+    move: 20, sight: 20, light: 20, sound: 20, dir: 0, door: 1, ds: 0, doorSound: "",
+    flags: { "wall-height": { top: 20, bottom: 0 } },
+    _mmVirtualWall: { gid: "gid_w1" },
+    _source: { c: [0, 0, 100, 0], door: 1, ds: 0, flags: { "wall-height": { top: 20, bottom: 0 } } },
+    updateSource(p) {
+      Object.assign(this, p);
+      return p;
+    }
+  };
+  const entry = {
+    id: "mw_1", wKey: "0_0:d:0", dKey: "lvl1::0_0_0", levelId: "lvl1", kind: "d", sk: "0_0", idx: 0,
+    isDoor: true, defaultDs: 0, liveDs: 0, sig: "orig", editsRev: 0, doc, wall: null
+  };
+  editor.mountedById.set("mw_1", entry);
+  editor.mountedByKey.set("0_0:d:0", entry);
+  editor.mountedByDoorKey.set("lvl1::0_0_0", entry);
+
+  // 1. Success path preserves third-party flags and gid
+  await editor._commitVirtualUpdates([{ _id: "mw_1", c: [0, 0, 150, 0] }]);
+  const saved = lastSavedFlag["flags.boundless.wallEdits.lvl1.0_0:d:0"];
+  assert.deepEqual(saved.flags, { "wall-height": { top: 20, bottom: 0 } });
+  assert.equal(saved.gid, "gid_w1");
+  assert.equal(ctrl._consumeLocalEditEcho("wallEdits", "gm1"), false, "echo token released after commit");
+
+  // 2. Failure path rolls back doc coordinates, door metadata, and doorStates
+  failUpdate = true;
+  doc._source = { c: [0, 0, 150, 0], door: 1, ds: 0, flags: { "wall-height": { top: 20, bottom: 0 } } };
+  await assert.rejects(editor._commitVirtualUpdates([{ _id: "mw_1", c: [0, 0, 999, 0], door: 0 }]), /wall_db_err/);
+  assert.deepEqual(doc.c, [0, 0, 150, 0], "doc.c must roll back on scene.update failure");
+  assert.equal(entry.isDoor, true);
+  assert.equal(entry.dKey, "lvl1::0_0_0");
+  assert.equal(editor.mountedByDoorKey.get("lvl1::0_0_0"), entry);
+  assert.ok(doorRestores >= 1, "_restoreDoorStates must be invoked on rollback");
+  assert.equal(ctrl._consumeLocalEditEcho("wallEdits", "gm1"), false);
+  assert.ok(wallRebuilds >= 2);
+});
+
+test("TokenImpostorLayer uses unified Showstopper visibility threshold (0.01 + _ssHideMesh)", async () => {
+  installBaseGlobals();
+  const { TokenImpostorLayer } = await import("../scripts/token-impostors.mjs");
+  const layer = new TokenImpostorLayer({}, { _nativeTokensActive: false });
+  globalThis.canvas = {
+    grid: { size: 100 },
+    level: { id: "lvl1" },
+    tokens: { objects: {} }
+  };
+  const baseVis = { tokenVision: false, isGM: true, hasActiveVision: false, visionSourceDocIds: new Set() };
+  const makeDoc = (obj) => ({
+    id: "t1", actorId: "a1", width: 1, height: 1, x: 0, y: 0, elevation: 0, level: "lvl1",
+    viewed: true, hidden: false, alpha: 1,
+    _source: { elevation: 0, level: "lvl1" },
+    _object: obj
+  });
+
+  const hiddenByFlag = layer._computeTokenAlpha(makeDoc({ destroyed: false, visible: true, renderable: false, _ssHideMesh: true }), baseVis, {});
+  assert.equal(hiddenByFlag.alpha, 0, "_ssHideMesh=true must suppress impostor");
+
+  const semiVisible = layer._computeTokenAlpha(makeDoc({ destroyed: false, visible: true, renderable: false, _ssOcclusionAlpha: 0.03 }), baseVis, {});
+  assert.ok(semiVisible.alpha > 0, "_ssOcclusionAlpha=0.03 (> 0.01) must remain visible like TokenStreamer");
+
+  const hiddenByAlpha = layer._computeTokenAlpha(makeDoc({ destroyed: false, visible: true, renderable: false, _ssOcclusionAlpha: 0.005 }), baseVis, {});
+  assert.equal(hiddenByAlpha.alpha, 0, "_ssOcclusionAlpha<=0.01 must suppress impostor");
+});
+
+test("Boundless.unmount publishes boundlessUnmount AFTER setting active=false and unmounting fogManager", async () => {
+  installBaseGlobals();
+  let observedActive = null;
+  let observedFogEnabled = null;
+  const { Boundless } = await import("../scripts/boundless.mjs");
+  globalThis.Hooks = {
+    on() {},
+    once() {},
+    callAll(name, ctrl) {
+      if (name === "boundlessUnmount") {
+        observedActive = ctrl.active;
+        observedFogEnabled = ctrl.fogManager.enabled;
+      }
+    }
+  };
+  const ctrl = new Boundless.constructor();
+  ctrl.active = true;
+  ctrl.fogManager.enabled = true;
+  ctrl._localEditEchoCounts = new Map([["lightEdits", new Set([{}])]]);
+
+  ctrl.unmount();
+  assert.equal(observedActive, false, "boundlessUnmount listeners must observe active === false");
+  assert.equal(observedFogEnabled, false, "boundlessUnmount listeners must observe fogManager.enabled === false");
+  assert.equal(ctrl._localEditEchoCounts.size, 0, "unmount must clear _localEditEchoCounts");
+});

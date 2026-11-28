@@ -1,14 +1,12 @@
 import { MODULE_ID, hasTokenPermissionLazy, hasPlayerOwnerLazy } from "./utils.mjs";
 
 const SOCKET_NAME = `module.${MODULE_ID}`;
-const CHUNK_WORLD_PX = 5000; // 50x50 cells per chunk (20x20 grid on 1000x1000 world)
+const CHUNK_WORLD_PX = 5000; // 50x50 cells per chunk
 const CHUNK_TEX_PX = 256;    // ~5.12 px per cell -> 12.5x sharper than Foundry's 4096px global fog limit
 const FOG_STORAGE_PREFIX = "boundless.fog";
 const FOG_SAVE_DEBOUNCE_MS = 2200;
-const BRUSH_SOCKET_FLUSH_MS = 75;
-const BRUSH_MIN_RADIUS_PX = 100;
-const BRUSH_MAX_RADIUS_PX = 6000;
-const DEFAULT_BRUSH_RADIUS_PX = 600;
+const BRUSH_FLAG_FLUSH_MS = 400; // Coalesce GM fog brush flag updates (~2.5/s max instead of spamming LevelDB)
+const BRUSH_MAX_RADIUS_PX = 2000;
 
 function getFogModes() {
   return globalThis.CONST?.FOG_EXPLORATION_MODES || { DISABLED: 0, INDIVIDUAL: 1, SHARED: 2 };
@@ -63,7 +61,6 @@ export class ChunkedFogManager {
   _dirtyPrivate = new Set();
   _lastPolySigs = new Map();
   _savingSharedByLevel = new Map();
-  _savingServer = false;
   _fogGen = 0;
   _chunkLoadSeq = new Map();
   _pendingChunkLoads = new Map();
@@ -74,16 +71,9 @@ export class ChunkedFogManager {
   // Saved native hooks/methods for clean unmount restoration
   _patches = null;
 
-  // GM Fog Brush state
-  brushActive = false;
-  brushRadiusPx = DEFAULT_BRUSH_RADIUS_PX;
-  _brushPreview = null;
-  _brushDragging = false;
-  _brushErase = false;
-  _brushLastWorld = null;
+  // Pending GM brush broadcast queue (driven by Showstopper BoundlessFogBrush or public API)
   _brushPendingStrokes = [];
   _brushFlushTimer = null;
-  _brushListeners = null;
 
   _buildStorageKey(sceneId, levelId, scope) {
     const worldId = game.world?.id || "world";
@@ -663,7 +653,7 @@ export class ChunkedFogManager {
     const tPad = Math.max(0, Number(targetScene?.padding) || 0);
     const sceneW = Number(targetScene?.dimensions?.width) || ((Number(targetScene?.width) || 0) * (1 + tPad * 2));
     const sceneH = Number(targetScene?.dimensions?.height) || ((Number(targetScene?.height) || 0) * (1 + tPad * 2));
-    const MAX_SPAN = Math.max(12000, this.worldW || 0, this.worldH || 0, dimW, dimH, sceneW, sceneH);
+    const MAX_SPAN = Math.max(12000, dimW, dimH, sceneW, sceneH);
     const out = [];
     const cap = Math.min(polygons.length, 64);
     for (let i = 0; i < cap; i++) {
@@ -939,6 +929,27 @@ export class ChunkedFogManager {
     }
     const levelPatch = sharedFogChanges[this.levelId];
     if (!levelPatch || typeof levelPatch !== "object") return;
+    const fromOtherGM = Boolean(game.user?.isGM && userId && userId !== game.user.id);
+    if (fromOtherGM && this._dirtyShared.size > 0) {
+      // Preserve locally painted dirty chunks by merging instead of blindly clobbering another GM's concurrent edits
+      const cleanPatch = {};
+      const dirtyPatch = {};
+      for (const [k, v] of Object.entries(levelPatch)) {
+        const ck = k.startsWith("-=") ? k.slice(2) : k;
+        if (this._dirtyShared.has(ck) && !k.startsWith("-=") && v !== null) {
+          dirtyPatch[k] = v;
+        } else {
+          cleanPatch[k] = v;
+        }
+      }
+      if (Object.keys(cleanPatch).length) {
+        this._mergeChunkMap(cleanPatch, { intoShared: true, replace: true, reapplyVision: false });
+      }
+      if (Object.keys(dirtyPatch).length) {
+        this._mergeChunkMap(dirtyPatch, { intoShared: true, replace: false, reapplyVision: false });
+      }
+      return;
+    }
     // Always replace with authoritative GM sharedFog so fogBrush erasures take effect cleanly;
     // for non-GM clients, re-apply current active vision on top after decode so live steps don't snap back.
     this._mergeChunkMap(levelPatch, { intoShared: true, replace: true, reapplyVision: !game.user?.isGM });
@@ -1488,9 +1499,9 @@ export class ChunkedFogManager {
     }
   }
 
-  // ===== GM Fog Brush =====
+  // ===== Public GM Fog Brush API (UI tool lives in Showstopper integration) =====
 
-  brushStamp(x, y, radiusPx = this.brushRadiusPx, { erase = false, broadcast = true } = {}) {
+  brushStamp(x, y, radiusPx = 600, { erase = false, broadcast = true } = {}) {
     if (!this.enabled || !game.user?.isGM) return false;
     const stroke = [Math.round(x), Math.round(y), Math.round(radiusPx), erase ? 1 : 0];
     this._applyBrushStrokes([stroke], { markDirty: true });
@@ -1500,12 +1511,27 @@ export class ChunkedFogManager {
     return true;
   }
 
+  applyBrushStrokes(strokes, { markDirty = true, broadcast = false } = {}) {
+    if (!this.enabled || !Array.isArray(strokes) || !strokes.length) return false;
+    this._applyBrushStrokes(strokes, { markDirty });
+    if (broadcast && game.user?.isGM) {
+      for (let i = 0; i < strokes.length; i++) {
+        this._queueBrushStrokeBroadcast(strokes[i]);
+      }
+    }
+    return true;
+  }
+
+  flushBrushBroadcast() {
+    this._flushBrushBroadcast();
+  }
+
   _queueBrushStrokeBroadcast(stroke) {
     this._brushPendingStrokes.push(stroke);
     if (this._brushFlushTimer !== null) return;
     this._brushFlushTimer = setTimeout(() => {
       this._flushBrushBroadcast();
-    }, BRUSH_SOCKET_FLUSH_MS);
+    }, BRUSH_FLAG_FLUSH_MS);
   }
 
   _flushBrushBroadcast() {
@@ -1533,176 +1559,8 @@ export class ChunkedFogManager {
     });
   }
 
-  _clientToWorld(ev) {
-    const view = canvas?.app?.view;
-    if (!view || !canvas?.stage) return null;
-    const rect = view.getBoundingClientRect();
-    const sx = ev.clientX - rect.left;
-    const sy = ev.clientY - rect.top;
-    return canvas.stage.worldTransform.applyInverse({ x: sx, y: sy });
-  }
-
-  _redrawBrushPreview(worldPos, erase) {
-    if (!this._brushPreview || !worldPos) return;
-    const g = this._brushPreview;
-    const scale = canvas?.stage?.scale?.x || 1;
-    const lineW = Math.max(2, 2.5 / scale);
-    const color = erase ? 0xff5a5a : 0x5ce1ff;
-    g.clear();
-    g.lineStyle(lineW, color, 0.92);
-    g.beginFill(color, 0.14);
-    g.drawCircle(worldPos.x, worldPos.y, this.brushRadiusPx);
-    g.endFill();
-    g.visible = true;
-  }
-
-  setBrushActive(active) {
-    const next = Boolean(active && this.enabled && game.user?.isGM);
-    if (next === this.brushActive) return;
-    this.brushActive = next;
-
-    if (!next) {
-      this._teardownBrush();
-      this._refreshControlsUI();
-      return;
-    }
-
-    const view = canvas?.app?.view;
-    if (!view || !canvas?.controls) {
-      this.brushActive = false;
-      return;
-    }
-
-    this._brushPreview = new PIXI.Graphics();
-    this._brushPreview.name = "BoundlessFogBrushPreview";
-    this._brushPreview.zIndex = 2000;
-    this._brushPreview.eventMode = "none";
-    this._brushPreview.visible = false;
-    canvas.controls.addChild(this._brushPreview);
-
-    const onPointerDown = (ev) => {
-      if (!this.brushActive || !canvas?.lighting?.active || ev.button !== 0) return;
-      ev.preventDefault();
-      ev.stopPropagation();
-      const pos = this._clientToWorld(ev);
-      if (!pos) return;
-      this._brushDragging = true;
-      this._brushErase = Boolean(ev.shiftKey);
-      this._brushLastWorld = pos;
-      this._redrawBrushPreview(pos, this._brushErase);
-      this.brushStamp(pos.x, pos.y, this.brushRadiusPx, { erase: this._brushErase, broadcast: true });
-    };
-
-    const onPointerMove = (ev) => {
-      if (!this.brushActive || !canvas?.lighting?.active) return;
-      const pos = this._clientToWorld(ev);
-      if (!pos) return;
-      const erase = this._brushDragging ? this._brushErase : Boolean(ev.shiftKey);
-      this._redrawBrushPreview(pos, erase);
-      if (!this._brushDragging) return;
-
-      const prev = this._brushLastWorld || pos;
-      const dist = Math.hypot(pos.x - prev.x, pos.y - prev.y);
-      const step = Math.max(30, this.brushRadiusPx * 0.35);
-      if (dist >= step) {
-        const steps = Math.min(24, Math.ceil(dist / step));
-        const strokes = new Array(steps);
-        const r = Math.round(this.brushRadiusPx);
-        const er = this._brushErase ? 1 : 0;
-        for (let i = 1; i <= steps; i++) {
-          const t = i / steps;
-          strokes[i - 1] = [
-            Math.round(prev.x + (pos.x - prev.x) * t),
-            Math.round(prev.y + (pos.y - prev.y) * t),
-            r,
-            er
-          ];
-        }
-        // Apply all interpolated brush stamps in a single batch (1 GPU texture upload per chunk instead of up to 24)
-        this._applyBrushStrokes(strokes, { markDirty: true });
-        for (let i = 0; i < strokes.length; i++) {
-          this._queueBrushStrokeBroadcast(strokes[i]);
-        }
-        this._brushLastWorld = pos;
-      }
-    };
-
-    const onPointerUp = () => {
-      if (!this._brushDragging) return;
-      this._brushDragging = false;
-      this._brushLastWorld = null;
-      this._flushBrushBroadcast();
-    };
-
-    const onWheel = (ev) => {
-      if (!this.brushActive || !canvas?.lighting?.active || !ev.altKey) return;
-      ev.preventDefault();
-      ev.stopPropagation();
-      const factor = ev.deltaY > 0 ? 0.85 : 1.18;
-      this.brushRadiusPx = Math.max(
-        BRUSH_MIN_RADIUS_PX,
-        Math.min(BRUSH_MAX_RADIUS_PX, Math.round(this.brushRadiusPx * factor))
-      );
-      const pos = this._clientToWorld(ev);
-      if (pos) this._redrawBrushPreview(pos, Boolean(ev.shiftKey));
-    };
-
-    const onKeyDown = (ev) => {
-      if (!this.brushActive) return;
-      if (ev.key === "Escape") {
-        const ae = document.activeElement;
-        if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)) return;
-        if (document.querySelector("dialog[open], .dialog.application.open")) return;
-        ev.preventDefault();
-        ev.stopPropagation();
-        this.setBrushActive(false);
-      }
-    };
-
-    view.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("pointermove", onPointerMove, true);
-    window.addEventListener("pointerup", onPointerUp, true);
-    window.addEventListener("pointercancel", onPointerUp, true);
-    window.addEventListener("blur", onPointerUp);
-    view.addEventListener("wheel", onWheel, { capture: true, passive: false });
-    window.addEventListener("keydown", onKeyDown, true);
-
-    this._brushListeners = { view, onPointerDown, onPointerMove, onPointerUp, onWheel, onKeyDown };
-    this._refreshControlsUI();
-    ui.notifications?.info(game.i18n.localize("BOUNDLESS.FogBrushHint"));
-  }
-
-  _teardownBrush() {
-    this._flushBrushBroadcast();
-    this._brushDragging = false;
-    this._brushLastWorld = null;
-    if (this._brushListeners) {
-      const { view, onPointerDown, onPointerMove, onPointerUp, onWheel, onKeyDown } = this._brushListeners;
-      view.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("pointermove", onPointerMove, true);
-      window.removeEventListener("pointerup", onPointerUp, true);
-      window.removeEventListener("pointercancel", onPointerUp, true);
-      window.removeEventListener("blur", onPointerUp);
-      view.removeEventListener("wheel", onWheel, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-      this._brushListeners = null;
-    }
-    if (this._brushPreview) {
-      try { this._brushPreview.parent?.removeChild(this._brushPreview); } catch {}
-      if (!this._brushPreview.destroyed) {
-        try { this._brushPreview.destroy(); } catch {}
-      }
-      this._brushPreview = null;
-    }
-  }
-
   unmount() {
-    if (this.brushActive) {
-      this.brushActive = false;
-      this._teardownBrush();
-    } else {
-      this._teardownBrush();
-    }
+    this._flushBrushBroadcast();
 
     if (this.enabled) {
       // Flush local cache synchronously and fire best-effort server save
@@ -1756,29 +1614,4 @@ export class ChunkedFogManager {
     this.levelId = null;
     this._storageKey = null;
   }
-}
-
-export function registerFogControls(controller) {
-  Hooks.on("deactivateLightingLayer", () => {
-    controller.fogManager?.setBrushActive(false);
-  });
-
-  Hooks.on("getSceneControlButtons", (controls) => {
-    const lighting = controls?.lighting;
-    if (!lighting?.tools) return;
-
-    const fogMgr = controller.fogManager;
-    lighting.tools.boundlessFogBrush = {
-      name: "boundlessFogBrush",
-      order: 5.5,
-      title: "BOUNDLESS.FogBrushTool",
-      icon: "fa-solid fa-paintbrush",
-      toggle: true,
-      active: Boolean(fogMgr?.brushActive),
-      visible: Boolean(game.user?.isGM && controller.active && fogMgr?.enabled),
-      onChange: (_event, active) => {
-        fogMgr?.setBrushActive(Boolean(active));
-      }
-    };
-  });
 }

@@ -1,5 +1,29 @@
 import { MODULE_ID, getLevelBaseElevation, resolveFoundryRoute } from "./utils.mjs";
-import { extractLightStyle, computeLevelBakedPolys } from "./light-batch.mjs";
+import { computeLevelBakedPolys } from "./light-batch.mjs";
+import {
+  toPlainEditRecord,
+  resolveWallItem,
+  encodeWallToSector,
+  resolveLightItem,
+  encodeLightTuple,
+  resolveSoundItem,
+  encodeSoundTuple,
+  resolveTileItem,
+  indexTileIntoSectors,
+  virtualWallToDocData,
+  virtualLightToDocData,
+  virtualSoundToDocData,
+  virtualTileToDocData,
+  pruneOrDeleteLevelDocs,
+  buildLevelEditClearPatch
+} from "./spatial-codec.mjs";
+
+export {
+  virtualWallToDocData,
+  virtualLightToDocData,
+  virtualSoundToDocData,
+  virtualTileToDocData
+};
 
 function attachBakedPolysIfPossible(spec, scene, level) {
   if (!spec || !scene) return;
@@ -492,7 +516,7 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
   const allSelectedAlreadyBaked = selectedOrigIndices.every((idx) => {
     const lvl = origLevels[idx];
     const lFlags = lvl?.flags?.[MODULE_ID];
-    const hasManifest = Boolean(lFlags?.manifestUrl || lFlags?.inlineManifest || (sceneHasBoundless && lFlags?.enabled !== false));
+    const hasManifest = Boolean(lFlags?.manifestUrl || (sceneHasBoundless && lFlags?.enabled !== false));
     const fgSrc = typeof lvl?.foreground === "string" ? lvl.foreground : lvl?.foreground?.src;
     const hasBg = Boolean(lvl?.background?.src && !VIDEO_EXT_RE.test(lvl.background.src));
     const hasFg = Boolean(fgSrc && !VIDEO_EXT_RE.test(fgSrc));
@@ -776,44 +800,97 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
     const manifestUrl = manifestUpRes?.path || `${encodePathSegments(outDir)}/${manifestName}`;
     controller.manifestCache?.delete?.(manifestUrl);
 
-    // 6. Clean up original embedded documents & background on targetScene if requested
+    // 6. Commit manifest flags FIRST so any failure or abort can never leave an in-place scene empty,
+    //    then remove original embedded documents & clear background/foreground.
     report(94, game.i18n.localize("BOUNDLESS.Baker.StepUpdatingScene"));
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+
+    const prevFlags = targetScene.flags?.[MODULE_ID] || {};
+    const bakedLevelIds = chosenLevels.map(l => l.id);
+    const scenePatch = {
+      [`flags.${MODULE_ID}.chunkedFog`]: prevFlags.chunkedFog !== false,
+      [`flags.${MODULE_ID}.virtualizeTokens`]: prevFlags.virtualizeTokens !== false,
+      [`flags.${MODULE_ID}.manifestRev`]: Math.max(Date.now(), (Number(prevFlags.manifestRev) || 0) + 1),
+      ...buildLevelEditClearPatch(prevFlags, bakedLevelIds)
+    };
+
+    const levelFlagSnapshots = [];
+    if (isPartialMultiLevel && singleLevelId) {
+      const targetLvl = chosenLevels[0];
+      const prevLvlFlags = targetLvl.flags?.[MODULE_ID] || {};
+      levelFlagSnapshots.push({ lvl: targetLvl, prev: structuredClone(prevLvlFlags) });
+      const lvlPatch = {
+        [`flags.${MODULE_ID}.enabled`]: true,
+        [`flags.${MODULE_ID}.manifestUrl`]: manifestUrl
+      };
+      if ("pyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=pyramidBaseUrl`] = null;
+      if ("foregroundPyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=foregroundPyramidBaseUrl`] = null;
+      await targetLvl.update(lvlPatch);
+
+      if (prevFlags.manifestUrl) scenePatch[`flags.${MODULE_ID}.enabled`] = true;
+      try {
+        await targetScene.update(scenePatch);
+      } catch (flagErr) {
+        for (const snap of levelFlagSnapshots) {
+          try { await snap.lvl.update({ [`flags.${MODULE_ID}`]: snap.prev }); } catch {}
+        }
+        throw flagErr;
+      }
+    } else {
+      try {
+        for (const lvl of chosenLevels) {
+          const prevLvlFlags = lvl.flags?.[MODULE_ID];
+          if (!prevLvlFlags || typeof prevLvlFlags !== "object") continue;
+          const lvlPatch = {};
+          if ("manifestUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=manifestUrl`] = null;
+          if ("pyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=pyramidBaseUrl`] = null;
+          if ("foregroundPyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=foregroundPyramidBaseUrl`] = null;
+          if (prevLvlFlags.enabled === false) lvlPatch[`flags.${MODULE_ID}.-=enabled`] = null;
+          if (Object.keys(lvlPatch).length) {
+            levelFlagSnapshots.push({ lvl, prev: structuredClone(prevLvlFlags) });
+            await lvl.update(lvlPatch);
+          }
+        }
+
+        if (isPartialMultiLevel) {
+          const coveredIds = new Set(Object.keys(mergedLevelSpecs));
+          for (const lvl of targetLevels) {
+            if (coveredIds.has(lvl.id)) continue;
+            const lFlags = lvl.flags?.[MODULE_ID];
+            if (lFlags?.manifestUrl || lFlags?.enabled === false) continue;
+            levelFlagSnapshots.push({ lvl, prev: lFlags ? structuredClone(lFlags) : null });
+            await lvl.update({ [`flags.${MODULE_ID}.enabled`]: false });
+          }
+        }
+
+        scenePatch[`flags.${MODULE_ID}.enabled`] = true;
+        scenePatch[`flags.${MODULE_ID}.manifestUrl`] = manifestUrl;
+        if (singleLevelId) {
+          scenePatch[`flags.${MODULE_ID}.levelId`] = singleLevelId;
+        } else if ("levelId" in prevFlags) {
+          scenePatch[`flags.${MODULE_ID}.-=levelId`] = null;
+        }
+        await targetScene.update(scenePatch);
+      } catch (flagErr) {
+        for (const snap of levelFlagSnapshots) {
+          try {
+            if (snap.prev) await snap.lvl.update({ [`flags.${MODULE_ID}`]: snap.prev });
+            else await snap.lvl.update({ [`flags.-=${MODULE_ID}`]: null });
+          } catch {}
+        }
+        throw flagErr;
+      }
+    }
+
+    // Scene/level now safely points to the uploaded manifest; clean up originals & source backgrounds.
     if (removeOriginals) {
       const bakedLevelIdSet = new Set(chosenLevels.map(l => l.id));
       const unbakedLevelIds = targetLevels.map(l => l.id).filter(lid => !bakedLevelIdSet.has(lid));
-      const pruneOrDelete = async (docName, rawIds) => {
-        const ids = Array.from(new Set(rawIds));
-        if (!ids.length) return;
-        if (!isPartialMultiLevel) {
-          await targetScene.deleteEmbeddedDocuments(docName, ids);
-          return;
-        }
-        const collection = targetScene.getEmbeddedCollection?.(docName);
-        const toDelete = [];
-        const toUpdate = [];
-        for (const id of ids) {
-          const doc = collection?.get?.(id);
-          if (!doc) continue;
-          const docLevels = doc.levels ? Array.from(doc.levels) : [];
-          if (!docLevels.length) {
-            // In Foundry v14, empty doc.levels means the document appears on ALL levels — restrict to remaining unbaked levels!
-            if (unbakedLevelIds.length === 0) toDelete.push(id);
-            else toUpdate.push({ _id: id, levels: unbakedLevelIds });
-            continue;
-          }
-          const remaining = docLevels.filter(lid => !bakedLevelIdSet.has(lid));
-          if (remaining.length === 0) toDelete.push(id);
-          else if (remaining.length < docLevels.length) toUpdate.push({ _id: id, levels: remaining });
-        }
-        if (toUpdate.length) await targetScene.updateEmbeddedDocuments(docName, toUpdate);
-        if (toDelete.length) await targetScene.deleteEmbeddedDocuments(docName, toDelete);
-      };
-
-      await pruneOrDelete("Tile", allTileIdsToDelete);
-      await pruneOrDelete("Wall", allWallIdsToDelete);
-      await pruneOrDelete("AmbientLight", allLightIdsToDelete);
-      await pruneOrDelete("AmbientSound", allSoundIdsToDelete);
+      const pruneOpts = { isPartial: isPartialMultiLevel, bakedLevelIdSet, unbakedLevelIds };
+      await pruneOrDeleteLevelDocs(targetScene, "Tile", allTileIdsToDelete, pruneOpts);
+      await pruneOrDeleteLevelDocs(targetScene, "Wall", allWallIdsToDelete, pruneOpts);
+      await pruneOrDeleteLevelDocs(targetScene, "AmbientLight", allLightIdsToDelete, pruneOpts);
+      await pruneOrDeleteLevelDocs(targetScene, "AmbientSound", allSoundIdsToDelete, pruneOpts);
     }
 
     if (clearBackground && (levelsToClearBg.length || levelsToClearFg.length)) {
@@ -837,84 +914,6 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
           try { await lvl.update(patchEmpty); } catch {}
         }
       }
-    }
-
-    // Clear stale virtual edits/door states via explicit `-=` deletion operators (Foundry merges updates by default!)
-    const prevFlags = targetScene.flags?.[MODULE_ID] || {};
-    const bakedLevelIds = chosenLevels.map(l => l.id);
-    const scenePatch = {
-      [`flags.${MODULE_ID}.showPois`]: prevFlags.showPois !== false,
-      [`flags.${MODULE_ID}.chunkedFog`]: prevFlags.chunkedFog !== false,
-      [`flags.${MODULE_ID}.virtualizeTokens`]: prevFlags.virtualizeTokens !== false,
-      [`flags.${MODULE_ID}.manifestRev`]: Math.max(Date.now(), (Number(prevFlags.manifestRev) || 0) + 1)
-    };
-    for (const mapKey of ["wallEdits", "lightEdits", "soundEdits", "tileEdits"]) {
-      if (prevFlags[mapKey] && typeof prevFlags[mapKey] === "object") {
-        for (const lid of bakedLevelIds) {
-          if (lid in prevFlags[mapKey]) {
-            scenePatch[`flags.${MODULE_ID}.${mapKey}.-=${lid}`] = null;
-          }
-        }
-      }
-    }
-    if (prevFlags.doorStates && typeof prevFlags.doorStates === "object") {
-      for (const dKey of Object.keys(prevFlags.doorStates)) {
-        const sep = dKey.indexOf(":");
-        if (sep !== -1 && bakedLevelIds.includes(dKey.slice(0, sep))) {
-          scenePatch[`flags.${MODULE_ID}.doorStates.-=${dKey}`] = null;
-        }
-      }
-    }
-
-    if (isPartialMultiLevel && singleLevelId) {
-      const targetLvl = chosenLevels[0];
-      const lvlPatch = {
-        [`flags.${MODULE_ID}.enabled`]: true,
-        [`flags.${MODULE_ID}.manifestUrl`]: manifestUrl
-      };
-      const prevLvlFlags = targetLvl.flags?.[MODULE_ID] || {};
-      if ("inlineManifest" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=inlineManifest`] = null;
-      if ("pyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=pyramidBaseUrl`] = null;
-      if ("foregroundPyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=foregroundPyramidBaseUrl`] = null;
-      await targetLvl.update(lvlPatch);
-
-      // Do NOT force scene.flags.boundless.enabled=true when scene has no manifestUrl (would activate 1000x1000 demo on unbaked levels);
-      // controller.mount() already activates via `anyLevelFlag`!
-      if (prevFlags.manifestUrl) scenePatch[`flags.${MODULE_ID}.enabled`] = true;
-      await targetScene.update(scenePatch);
-    } else {
-      // Clear stale per-level overrides on baked levels so the new scene manifest takes effect cleanly
-      for (const lvl of chosenLevels) {
-        const prevLvlFlags = lvl.flags?.[MODULE_ID];
-        if (!prevLvlFlags || typeof prevLvlFlags !== "object") continue;
-        const lvlPatch = {};
-        if ("inlineManifest" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=inlineManifest`] = null;
-        if ("manifestUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=manifestUrl`] = null;
-        if ("pyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=pyramidBaseUrl`] = null;
-        if ("foregroundPyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=foregroundPyramidBaseUrl`] = null;
-        if (prevLvlFlags.enabled === false) lvlPatch[`flags.${MODULE_ID}.-=enabled`] = null;
-        if (Object.keys(lvlPatch).length) await lvl.update(lvlPatch);
-      }
-
-      // Mark remaining unbaked levels on partial multi-level bakes as disabled so they stay eligible for future baking
-      if (isPartialMultiLevel) {
-        const coveredIds = new Set(Object.keys(mergedLevelSpecs));
-        for (const lvl of targetLevels) {
-          if (coveredIds.has(lvl.id)) continue;
-          const lFlags = lvl.flags?.[MODULE_ID];
-          if (lFlags?.manifestUrl || lFlags?.inlineManifest || lFlags?.enabled === false) continue;
-          await lvl.update({ [`flags.${MODULE_ID}.enabled`]: false });
-        }
-      }
-
-      scenePatch[`flags.${MODULE_ID}.enabled`] = true;
-      scenePatch[`flags.${MODULE_ID}.manifestUrl`] = manifestUrl;
-      if (singleLevelId) {
-        scenePatch[`flags.${MODULE_ID}.levelId`] = singleLevelId;
-      } else if ("levelId" in prevFlags) {
-        scenePatch[`flags.${MODULE_ID}.-=levelId`] = null;
-      }
-      await targetScene.update(scenePatch);
     }
 
     if (!createCopy) {
@@ -959,432 +958,6 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
 // ============================================================================
 // Pure helpers for Bake Edits & Unbake (fully unit-testable without Foundry)
 // ============================================================================
-
-function toPlainEditRecord(edits) {
-  if (!edits) return null;
-  if (edits instanceof Map) {
-    const out = {};
-    for (const [k, v] of edits) out[k] = v;
-    return out;
-  }
-  return typeof edits === "object" ? edits : null;
-}
-
-function resolveOccModesArray(modeSpec) {
-  const occConst = globalThis.CONST?.OCCLUSION_MODES || {};
-  const valid = new Set(Object.values(occConst).filter(v => typeof v === "number" && v > 0));
-  if (Array.isArray(modeSpec)) {
-    const out = new Set();
-    for (const m of modeSpec) {
-      if (typeof m === "string" && m in occConst && valid.has(occConst[m])) out.add(occConst[m]);
-      else if (typeof m === "number" && (valid.size ? valid.has(m) : m > 0)) out.add(m);
-    }
-    return Array.from(out);
-  }
-  if (typeof modeSpec === "number" && modeSpec > 0) {
-    if (!valid.size) return [modeSpec];
-    const out = [];
-    for (const bit of valid) {
-      if ((modeSpec & bit) === bit) out.push(bit);
-    }
-    return out;
-  }
-  if (typeof modeSpec === "string" && modeSpec in occConst && valid.has(occConst[modeSpec])) {
-    return [occConst[modeSpec]];
-  }
-  return [];
-}
-
-function normalizePersistedDoorState(raw) {
-  if (typeof raw === "boolean") return raw ? 1 : 0;
-  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
-  return undefined;
-}
-
-function resolveWallItem(sk, kind, idx, raw, wallEditsObj, doorStatesObj, levelId) {
-  const wKey = `${sk}:${kind}:${idx}`;
-  const dKey = `${levelId}::${sk}_${kind === "w" ? "w" : ""}${idx}`;
-  const legacyDKey = `${levelId}:${sk}:${kind === "w" ? "w:" : ""}${idx}`;
-  const rawLiveDs = (doorStatesObj && dKey in doorStatesObj)
-    ? doorStatesObj[dKey]
-    : ((doorStatesObj && legacyDKey in doorStatesObj) ? doorStatesObj[legacyDKey] : undefined);
-  const liveDs = normalizePersistedDoorState(rawLiveDs);
-  const rawExtra = kind === "d" ? raw?.[6] : raw?.[9];
-  const rawGid = (rawExtra && typeof rawExtra === "object" && rawExtra.gid) ? rawExtra.gid : undefined;
-
-  if (wallEditsObj && Object.prototype.hasOwnProperty.call(wallEditsObj, wKey)) {
-    const ov = wallEditsObj[wKey];
-    if (ov === null) return null;
-    return {
-      c: Array.isArray(ov.c) ? ov.c.slice(0, 4) : [0, 0, 0, 0],
-      move: ov.move ?? 20,
-      sight: ov.sight ?? 20,
-      light: ov.light ?? 20,
-      sound: ov.sound ?? 20,
-      dir: ov.dir || 0,
-      door: ov.door || 0,
-      ds: ov.door ? (liveDs !== undefined ? liveDs : (ov.ds || 0)) : 0,
-      doorSound: ov.doorSound || "",
-      threshold: ov.threshold || null,
-      animation: (ov.animation?.type && ov.animation?.texture) ? ov.animation : null,
-      gid: ov.gid || rawGid
-    };
-  }
-  if (kind === "d") {
-    const [x1, y1, x2, y2, doorType, defaultDs, extra] = raw;
-    return {
-      c: [x1, y1, x2, y2],
-      move: extra?.move ?? 20,
-      sight: extra?.sight ?? 20,
-      light: extra?.light ?? 20,
-      sound: extra?.sound ?? 20,
-      dir: extra?.dir || 0,
-      door: doorType || 1,
-      ds: liveDs !== undefined ? liveDs : (defaultDs || 0),
-      doorSound: extra?.doorSound || "",
-      threshold: extra?.threshold || null,
-      animation: (extra?.animation?.type && extra?.animation?.texture) ? extra.animation : null,
-      gid: extra?.gid || undefined
-    };
-  }
-  const [x1, y1, x2, y2, move, sight, light, sound, dir, extra] = raw;
-  return {
-    c: [x1, y1, x2, y2],
-    move: move ?? 20,
-    sight: sight ?? 20,
-    light: light ?? 20,
-    sound: sound ?? 20,
-    dir: dir || 0,
-    door: 0,
-    ds: 0,
-    doorSound: "",
-    threshold: extra?.threshold || null,
-    animation: null,
-    gid: extra?.gid || undefined
-  };
-}
-
-function encodeWallToSector(seg) {
-  const [x1, y1, x2, y2] = seg.c;
-  if (seg.door > 0) {
-    const extra = {};
-    if (seg.move !== undefined && seg.move !== 20) extra.move = seg.move;
-    if (seg.sight !== undefined && seg.sight !== 20) extra.sight = seg.sight;
-    if (seg.light !== undefined && seg.light !== 20) extra.light = seg.light;
-    if (seg.sound !== undefined && seg.sound !== 20) extra.sound = seg.sound;
-    if (seg.dir) extra.dir = seg.dir;
-    if (seg.doorSound) extra.doorSound = seg.doorSound;
-    if (seg.gid) extra.gid = seg.gid;
-    if (seg.animation?.type && seg.animation?.texture) extra.animation = { ...seg.animation };
-    if (seg.threshold && (seg.threshold.light || seg.threshold.sight || seg.threshold.sound)) {
-      extra.threshold = { ...seg.threshold };
-    }
-    return {
-      kind: "d",
-      tuple: Object.keys(extra).length
-        ? [x1, y1, x2, y2, seg.door, seg.ds || 0, extra]
-        : [x1, y1, x2, y2, seg.door, seg.ds || 0]
-    };
-  }
-  const tuple = [x1, y1, x2, y2, seg.move, seg.sight, seg.light, seg.sound, seg.dir || 0];
-  const extra = {};
-  if (seg.threshold && (seg.threshold.light || seg.threshold.sight || seg.threshold.sound)) {
-    extra.threshold = { ...seg.threshold };
-  }
-  if (seg.gid) extra.gid = seg.gid;
-  if (Object.keys(extra).length) tuple.push(extra);
-  return { kind: "w", tuple };
-}
-
-function resolveLightItem(sk, idx, raw, lightEditsObj, defaultElev) {
-  const lKey = `${sk}:l:${idx}`;
-  const rawGid = (raw?.[8] && typeof raw[8] === "object" && raw[8].gid) ? raw[8].gid : undefined;
-  if (lightEditsObj && Object.prototype.hasOwnProperty.call(lightEditsObj, lKey)) {
-    const ov = lightEditsObj[lKey];
-    if (ov === null) return null;
-    return {
-      x: ov.x,
-      y: ov.y,
-      dim: ov.dim ?? 0,
-      bright: ov.bright ?? 0,
-      color: ov.color ?? null,
-      alpha: ov.alpha ?? 0.5,
-      anim: ov.anim || "",
-      elevation: Number.isFinite(ov.elevation) ? ov.elevation : defaultElev,
-      hidden: Boolean(ov.hidden),
-      walls: ov.walls !== false,
-      angle: ov.angle ?? 360,
-      rotation: ov.rotation ?? 0,
-      darkMin: ov.darkMin ?? 0,
-      darkMax: ov.darkMax ?? 1,
-      gid: ov.gid || rawGid,
-      ...extractLightStyle(ov)
-    };
-  }
-  const [x, y, dim, bright, color, alpha, anim, customElev, extra] = raw;
-  const ex = extra && typeof extra === "object" ? extra : null;
-  return {
-    x,
-    y,
-    dim: dim || 0,
-    bright: bright || 0,
-    color: color ?? null,
-    alpha: alpha ?? 0.5,
-    anim: anim || "",
-    elevation: Number.isFinite(customElev) ? customElev : defaultElev,
-    hidden: Boolean(ex?.hidden),
-    walls: ex?.walls !== false,
-    angle: ex?.angle ?? 360,
-    rotation: ex?.rotation ?? 0,
-    darkMin: ex?.darkMin ?? 0,
-    darkMax: ex?.darkMax ?? 1,
-    gid: ex?.gid || undefined,
-    ...extractLightStyle(ex)
-  };
-}
-
-function encodeLightTuple(item) {
-  const extra = {};
-  if (item.hidden) extra.hidden = true;
-  if (item.walls === false) extra.walls = false;
-  if ((item.angle ?? 360) < 360) {
-    extra.angle = item.angle;
-    if (item.rotation) extra.rotation = item.rotation;
-  }
-  if ((item.darkMin ?? 0) > 0) extra.darkMin = item.darkMin;
-  if ((item.darkMax ?? 1) < 1) extra.darkMax = item.darkMax;
-  if (Number.isFinite(item.speed) && item.speed !== 3) extra.speed = item.speed;
-  if (Number.isFinite(item.intensity) && item.intensity !== 3) extra.intensity = item.intensity;
-  if (Number.isFinite(item.coloration) && item.coloration !== 1) extra.coloration = item.coloration;
-  if (Number.isFinite(item.attenuation) && item.attenuation !== 0.5) extra.attenuation = item.attenuation;
-  if (Number.isFinite(item.luminosity) && item.luminosity !== 0.5) extra.luminosity = item.luminosity;
-  if (item.gid) extra.gid = item.gid;
-  const tuple = [
-    item.x,
-    item.y,
-    item.dim || 0,
-    item.bright || 0,
-    item.color ?? null,
-    item.alpha ?? 0.5,
-    item.anim || "",
-    item.elevation
-  ];
-  if (Object.keys(extra).length) tuple.push(extra);
-  return tuple;
-}
-
-function resolveSoundItem(sk, idx, raw, soundEditsObj, defaultElev) {
-  const sKey = `${sk}:s:${idx}`;
-  const rawGid = (raw?.[10] && typeof raw[10] === "object" && raw[10].gid) ? raw[10].gid : undefined;
-  if (soundEditsObj && Object.prototype.hasOwnProperty.call(soundEditsObj, sKey)) {
-    const ov = soundEditsObj[sKey];
-    if (ov === null) return null;
-    return {
-      x: ov.x,
-      y: ov.y,
-      radius: ov.radius ?? 20,
-      path: ov.path || "",
-      volume: ov.volume ?? 0.6,
-      walls: ov.walls !== false,
-      easing: ov.easing !== false,
-      darkMin: ov.darkMin ?? 0,
-      darkMax: ov.darkMax ?? 1,
-      elevation: Number.isFinite(ov.elevation) ? ov.elevation : defaultElev,
-      hidden: Boolean(ov.hidden),
-      gid: ov.gid || rawGid
-    };
-  }
-  const [x, y, radius, path, volume, walls, easing, darkMin, darkMax, customElev, extra] = raw;
-  const ex = extra && typeof extra === "object" ? extra : null;
-  return {
-    x,
-    y,
-    radius: Number.isFinite(radius) ? radius : 20,
-    path: path || "",
-    volume: volume ?? 0.6,
-    walls: walls !== false,
-    easing: easing !== false,
-    darkMin: darkMin ?? 0,
-    darkMax: darkMax ?? 1,
-    elevation: Number.isFinite(customElev) ? customElev : defaultElev,
-    hidden: Boolean(ex?.hidden),
-    gid: ex?.gid || undefined
-  };
-}
-
-function encodeSoundTuple(item) {
-  const row = [
-    item.x,
-    item.y,
-    Number.isFinite(item.radius) ? item.radius : 20,
-    item.path || "",
-    item.volume ?? 0.6,
-    item.walls !== false,
-    item.easing !== false,
-    item.darkMin ?? 0,
-    item.darkMax ?? 1,
-    item.elevation
-  ];
-  const extra = {};
-  if (item.hidden) extra.hidden = true;
-  if (item.gid) extra.gid = item.gid;
-  if (Object.keys(extra).length) row.push(extra);
-  return row;
-}
-
-function resolveTileItem(tid, raw, tileEditsObj, defaultElev) {
-  const tKey = `t:${tid}`;
-  if (tileEditsObj && Object.prototype.hasOwnProperty.call(tileEditsObj, tKey)) {
-    const ov = tileEditsObj[tKey];
-    if (ov === null) return null;
-    const preserved = {};
-    if (raw && typeof raw === "object") {
-      for (const k of ["minZ", "maxZ", "sortLayer", "hoverFade", "surfaceMode", "walkable", "gid"]) {
-        if (raw[k] !== undefined) preserved[k] = raw[k];
-      }
-    }
-    return { ...preserved, ...ov, elevation: Number.isFinite(ov.elevation) ? ov.elevation : defaultElev };
-  }
-  if (!raw || typeof raw !== "object") return null;
-  return { ...raw, elevation: Number.isFinite(raw.elevation) ? raw.elevation : defaultElev };
-}
-
-function indexTileIntoSectors(tileSpec, tid, ensureSec, simGrid, simSectorPx) {
-  const rot = tileSpec.rot || 0;
-  const rawAx = tileSpec.anchorX != null ? tileSpec.anchorX : 0.5;
-  const rawAy = tileSpec.anchorY != null ? tileSpec.anchorY : 0.5;
-  const sxVal = (Number.isFinite(tileSpec.scaleX) && tileSpec.scaleX !== 0) ? tileSpec.scaleX : 1;
-  const syVal = (Number.isFinite(tileSpec.scaleY) && tileSpec.scaleY !== 0) ? tileSpec.scaleY : 1;
-  const effAx = sxVal < 0 ? (1 - rawAx) : rawAx;
-  const effAy = syVal < 0 ? (1 - rawAy) : rawAy;
-  const effW = Math.abs(tileSpec.w || 0) * Math.abs(sxVal);
-  const effH = Math.abs(tileSpec.h || 0) * Math.abs(syVal);
-  const pivX = tileSpec.anchorX == null ? (tileSpec.x + (tileSpec.w || 0) * 0.5) : tileSpec.x;
-  const pivY = tileSpec.anchorY == null ? (tileSpec.y + (tileSpec.h || 0) * 0.5) : tileSpec.y;
-  const rad = (rot * Math.PI) / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
-  const dx = (0.5 - effAx) * effW;
-  const dy = (0.5 - effAy) * effH;
-  const cx = pivX + (cos * dx - sin * dy);
-  const cy = pivY + (sin * dx + cos * dy);
-  const rx = (effW * Math.abs(cos) + effH * Math.abs(sin)) * 0.5;
-  const ry = (effW * Math.abs(sin) + effH * Math.abs(cos)) * 0.5;
-  const sx0 = Math.max(0, Math.min(simGrid - 1, Math.floor((cx - rx) / simSectorPx)));
-  const sy0 = Math.max(0, Math.min(simGrid - 1, Math.floor((cy - ry) / simSectorPx)));
-  const sx1 = Math.max(0, Math.min(simGrid - 1, Math.floor((cx + rx) / simSectorPx)));
-  const sy1 = Math.max(0, Math.min(simGrid - 1, Math.floor((cy + ry) / simSectorPx)));
-  for (let sy = sy0; sy <= sy1; sy++) {
-    for (let sx = sx0; sx <= sx1; sx++) {
-      ensureSec(sx, sy).t.push(tid);
-    }
-  }
-}
-
-export function virtualWallToDocData(seg, levelId) {
-  const data = {
-    c: seg.c.slice(0, 4),
-    move: seg.move ?? 20,
-    sight: seg.sight ?? 20,
-    light: seg.light ?? 20,
-    sound: seg.sound ?? 20,
-    dir: seg.dir || 0,
-    door: seg.door || 0,
-    ds: seg.ds || 0,
-    doorSound: seg.doorSound || "",
-    levels: [levelId]
-  };
-  if (seg.threshold && (seg.threshold.light || seg.threshold.sight || seg.threshold.sound)) {
-    data.threshold = {
-      light: seg.threshold.light ?? null,
-      sight: seg.threshold.sight ?? null,
-      sound: seg.threshold.sound ?? null,
-      attenuation: Boolean(seg.threshold.attenuation)
-    };
-  }
-  if (seg.animation?.type && seg.animation?.texture) {
-    data.animation = { ...seg.animation };
-  }
-  return data;
-}
-
-export function virtualLightToDocData(item, levelId) {
-  const config = {
-    dim: item.dim || 0,
-    bright: item.bright || 0,
-    angle: item.angle ?? 360,
-    color: item.color || null,
-    alpha: item.alpha ?? 0.5,
-    attenuation: item.attenuation ?? 0.5,
-    luminosity: item.luminosity ?? 0.5,
-    darkness: { min: item.darkMin ?? 0, max: item.darkMax ?? 1 },
-    animation: { type: item.anim || null, speed: item.speed ?? 3, intensity: item.intensity ?? 3 }
-  };
-  if (Number.isFinite(item.coloration)) config.coloration = item.coloration;
-  return {
-    x: item.x,
-    y: item.y,
-    elevation: item.elevation,
-    rotation: item.rotation || 0,
-    hidden: Boolean(item.hidden),
-    walls: item.walls !== false,
-    levels: [levelId],
-    config
-  };
-}
-
-export function virtualSoundToDocData(item, levelId) {
-  return {
-    x: item.x,
-    y: item.y,
-    elevation: item.elevation,
-    radius: Number.isFinite(item.radius) ? item.radius : 20,
-    path: item.path || "",
-    volume: item.volume ?? 0.6,
-    walls: item.walls !== false,
-    easing: item.easing !== false,
-    hidden: Boolean(item.hidden),
-    darkness: { min: item.darkMin ?? 0, max: item.darkMax ?? 1 },
-    levels: [levelId]
-  };
-}
-
-export function virtualTileToDocData(item, levelId) {
-  const ax = item.anchorX ?? 0.5;
-  const ay = item.anchorY ?? 0.5;
-  const docX = item.anchorX == null ? (item.x + item.w * 0.5) : item.x;
-  const docY = item.anchorY == null ? (item.y + item.h * 0.5) : item.y;
-  return {
-    x: docX,
-    y: docY,
-    width: item.w,
-    height: item.h,
-    rotation: item.rot || 0,
-    elevation: item.elevation,
-    sort: item.sort || 0,
-    alpha: item.alpha ?? 1,
-    hidden: Boolean(item.hidden),
-    levels: [levelId],
-    texture: {
-      src: item.src,
-      tint: (item.tint !== undefined && item.tint !== null && item.tint !== "") ? item.tint : "#ffffff",
-      alphaThreshold: item.alphaThreshold ?? 0.75,
-      anchorX: ax,
-      anchorY: ay,
-      scaleX: item.scaleX ?? 1,
-      scaleY: item.scaleY ?? 1,
-      fit: item.fit ?? "fill"
-    },
-    occlusion: {
-      modes: resolveOccModesArray(item.occlusionMode),
-      alpha: item.occludedAlpha ?? 0.2
-    },
-    restrictions: {
-      light: Boolean(item.restrictsLight),
-      weather: Boolean(item.restrictsWeather)
-    }
-  };
-}
 
 /**
  * Pure transformation: merges virtual edits (`wallEdits`, `lightEdits`, `soundEdits`, `tileEdits`)
@@ -1650,13 +1223,9 @@ export function extractNativeDocsFromLevelSpec(spec, {
 
 export function getSceneManifestInfo(scene) {
   const cfg = scene?.flags?.[MODULE_ID] || {};
-  const hasAnyLevelManifest = Array.from(scene?.levels || []).some(l => {
-    const lc = l?.flags?.[MODULE_ID];
-    return Boolean(lc?.manifestUrl || lc?.inlineManifest);
-  });
   return {
     cfg,
-    sceneManifestUrl: cfg.manifestUrl || ((cfg.enabled && !hasAnyLevelManifest) ? `modules/${MODULE_ID}/assets/pyramid/pyramid_manifest.json` : ""),
+    sceneManifestUrl: cfg.manifestUrl || "",
     sceneLevelId: cfg.levelId || null
   };
 }
@@ -1696,43 +1265,6 @@ async function fetchManifestJson(url, signal = null) {
   const res = await fetch(`${routed}${sep}t=${Date.now()}`, signal ? { signal } : undefined);
   if (!res.ok) throw new Error(`Failed to fetch manifest (${res.status}): ${routed}`);
   return res.json();
-}
-
-function buildLevelEditClearPatch(prevFlags, levelIds) {
-  const patch = {};
-  const levelIdSet = new Set(levelIds);
-  for (const mapKey of ["wallEdits", "lightEdits", "soundEdits", "tileEdits"]) {
-    if (prevFlags?.[mapKey] && typeof prevFlags[mapKey] === "object") {
-      for (const lid of levelIds) {
-        if (lid in prevFlags[mapKey]) {
-          patch[`flags.${MODULE_ID}.${mapKey}.-=${lid}`] = null;
-        }
-      }
-    }
-  }
-  // Clear doorStates for edited levels since sector indices may shift after merging edits
-  if (prevFlags?.doorStates && typeof prevFlags.doorStates === "object") {
-    for (const dKey of Object.keys(prevFlags.doorStates)) {
-      const sep = dKey.indexOf("::");
-      const lid = sep > 0 ? dKey.slice(0, sep) : dKey.split(":")[0];
-      if (lid && levelIdSet.has(lid)) {
-        patch[`flags.${MODULE_ID}.doorStates.-=${dKey}`] = null;
-      }
-    }
-  }
-  return patch;
-}
-
-async function createEmbeddedBatched(scene, docName, items, { signal = null, onBatch = null } = {}) {
-  let created = 0;
-  for (let i = 0; i < items.length; i += DOC_CREATE_BATCH_SIZE) {
-    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-    const chunk = items.slice(i, i + DOC_CREATE_BATCH_SIZE);
-    await scene.createEmbeddedDocuments(docName, chunk);
-    created += chunk.length;
-    onBatch?.(created, items.length);
-  }
-  return created;
 }
 
 /**
@@ -1882,7 +1414,7 @@ async function stitchPyramidToWebp({
 }
 
 /**
- * Check whether a scene is eligible for Bake Edits / Unbake (Boundless enabled, not chunked/superGrid).
+ * Check whether a scene is eligible for Bake Edits / Unbake (Boundless enabled, not chunked).
  */
 export function isSceneBoundlessEditable(scene) {
   if (!scene) return false;
@@ -1963,13 +1495,14 @@ export async function bakeSceneEditsToManifest(controller, scene, {
     let entry = pendingFileMap.get(fileKey);
     if (!entry) {
       const rawManifest = await fetchManifestJson(manifestUrl, signal);
-      if (rawManifest.chunks?.baseUrl || rawManifest.superGrid) {
-        throw new Error("Chunked and superGrid manifests cannot be edited in place.");
+      if (rawManifest.chunks?.baseUrl) {
+        throw new Error("Chunked manifests cannot be edited in place.");
       }
       entry = {
         kind: "file",
         dir,
         filename,
+        origManifest: rawManifest,
         manifest: rawManifest,
         origUrls: new Set([manifestUrl]),
         levelTargets: [],
@@ -1988,68 +1521,42 @@ export async function bakeSceneEditsToManifest(controller, scene, {
     const lvl = allLevels[i];
     const lcfg = lvl.flags?.[MODULE_ID];
     const levelActive = (lcfg?.enabled === true) || (Boolean(cfg.enabled) && lcfg?.enabled !== false);
-    if (!levelActive || !lcfg) continue;
+    if (!levelActive || !lcfg?.manifestUrl) continue;
     const lid = lvl.id;
     const baseElev = getLevelBaseElevation(lvl);
 
-    if (lcfg.inlineManifest) {
-      if (lcfg.inlineManifest.chunks?.baseUrl || lcfg.inlineManifest.superGrid) {
-        throw new Error("Chunked and superGrid manifests cannot be edited in place.");
-      }
-      report(20 + Math.round((i / Math.max(1, allLevels.length)) * 30), game.i18n.format("BOUNDLESS.BakeEdits.StepLevel", { level: lvl.name || lid }));
-      const nativeSpatial = collectNativeForLevel(lvl, lcfg.inlineManifest.simGrid || null);
-      const merged = mergeEditsIntoLevelSpec(lcfg.inlineManifest, {
-        levelId: lid,
-        baseElevation: baseElev,
-        wallEdits: prevFlags.wallEdits?.[lid],
-        lightEdits: prevFlags.lightEdits?.[lid],
-        soundEdits: prevFlags.soundEdits?.[lid],
-        tileEdits: prevFlags.tileEdits?.[lid],
-        doorStates: prevFlags.doorStates,
-        nativeSpatial
-      });
-      attachBakedPolysIfPossible(merged.spec, scene, lvl);
-      pendingWrites.push({ kind: "inline", lvl, spec: merged.spec });
-      totalWalls += merged.counts.walls;
-      totalLights += merged.counts.lights;
-      totalSounds += merged.counts.sounds;
-      totalTiles += merged.counts.tiles;
-      editedLevelIds.push(lid);
-      processedByLevelManifest.add(lid);
-    } else if (lcfg.manifestUrl) {
-      report(20 + Math.round((i / Math.max(1, allLevels.length)) * 30), game.i18n.format("BOUNDLESS.BakeEdits.StepLevel", { level: lvl.name || lid }));
-      const levelFallback = `${fallbackDir}/lvl_${i}_${slugifyPathPart(lvl.name, "lvl")}_${lid.slice(0, 6)}`;
-      const { entry, redirected } = await getOrCreateFileEntry(lcfg.manifestUrl, levelFallback);
-      const rawManifest = entry.manifest;
-      const isMultiLevel = Boolean(rawManifest.levels && typeof rawManifest.levels === "object");
-      const targetSpec = isMultiLevel ? (rawManifest.levels[lid] || null) : rawManifest;
-      if (!targetSpec) continue;
-      if (targetSpec.chunks?.baseUrl || targetSpec.superGrid) {
-        throw new Error("Chunked and superGrid manifests cannot be edited in place.");
-      }
-      const nativeSpatial = collectNativeForLevel(lvl, targetSpec.simGrid || null);
-      const merged = mergeEditsIntoLevelSpec(targetSpec, {
-        levelId: lid,
-        baseElevation: baseElev,
-        wallEdits: prevFlags.wallEdits?.[lid],
-        lightEdits: prevFlags.lightEdits?.[lid],
-        soundEdits: prevFlags.soundEdits?.[lid],
-        tileEdits: prevFlags.tileEdits?.[lid],
-        doorStates: prevFlags.doorStates,
-        nativeSpatial
-      });
-      attachBakedPolysIfPossible(merged.spec, scene, lvl);
-      entry.manifest = isMultiLevel
-        ? { ...rawManifest, levels: { ...rawManifest.levels, [lid]: merged.spec } }
-        : merged.spec;
-      entry.levelTargets.push({ lvl, origUrl: lcfg.manifestUrl, redirected });
-      totalWalls += merged.counts.walls;
-      totalLights += merged.counts.lights;
-      totalSounds += merged.counts.sounds;
-      totalTiles += merged.counts.tiles;
-      editedLevelIds.push(lid);
-      processedByLevelManifest.add(lid);
+    report(20 + Math.round((i / Math.max(1, allLevels.length)) * 30), game.i18n.format("BOUNDLESS.BakeEdits.StepLevel", { level: lvl.name || lid }));
+    const levelFallback = `${fallbackDir}/lvl_${i}_${slugifyPathPart(lvl.name, "lvl")}_${lid.slice(0, 6)}`;
+    const { entry, redirected } = await getOrCreateFileEntry(lcfg.manifestUrl, levelFallback);
+    const rawManifest = entry.manifest;
+    const isMultiLevel = Boolean(rawManifest.levels && typeof rawManifest.levels === "object");
+    const targetSpec = isMultiLevel ? (rawManifest.levels[lid] || null) : rawManifest;
+    if (!targetSpec) continue;
+    if (targetSpec.chunks?.baseUrl) {
+      throw new Error("Chunked manifests cannot be edited in place.");
     }
+    const nativeSpatial = collectNativeForLevel(lvl, targetSpec.simGrid || null);
+    const merged = mergeEditsIntoLevelSpec(targetSpec, {
+      levelId: lid,
+      baseElevation: baseElev,
+      wallEdits: prevFlags.wallEdits?.[lid],
+      lightEdits: prevFlags.lightEdits?.[lid],
+      soundEdits: prevFlags.soundEdits?.[lid],
+      tileEdits: prevFlags.tileEdits?.[lid],
+      doorStates: prevFlags.doorStates,
+      nativeSpatial
+    });
+    attachBakedPolysIfPossible(merged.spec, scene, lvl);
+    entry.manifest = isMultiLevel
+      ? { ...rawManifest, levels: { ...rawManifest.levels, [lid]: merged.spec } }
+      : merged.spec;
+    entry.levelTargets.push({ lvl, origUrl: lcfg.manifestUrl, redirected });
+    totalWalls += merged.counts.walls;
+    totalLights += merged.counts.lights;
+    totalSounds += merged.counts.sounds;
+    totalTiles += merged.counts.tiles;
+    editedLevelIds.push(lid);
+    processedByLevelManifest.add(lid);
   }
 
   // 2. Handle scene-level manifestUrl for any remaining active levels not already handled per-level
@@ -2062,8 +1569,8 @@ export async function bakeSceneEditsToManifest(controller, scene, {
     const sceneFileKey = `${sceneDir}/${sceneFilename}`;
     const existingEntry = pendingFileMap.get(sceneFileKey);
     const rawManifest = existingEntry ? existingEntry.manifest : await fetchManifestJson(sceneManifestUrl, signal);
-    if (rawManifest.chunks?.baseUrl || rawManifest.superGrid) {
-      throw new Error("Chunked and superGrid manifests cannot be edited in place.");
+    if (rawManifest.chunks?.baseUrl) {
+      throw new Error("Chunked manifests cannot be edited in place.");
     }
     let updatedManifest = rawManifest;
     let sceneManifestTouched = false;
@@ -2075,7 +1582,7 @@ export async function bakeSceneEditsToManifest(controller, scene, {
         if (processedByLevelManifest.has(lid) || !nextLevels[lid]) continue;
         if (lvl.flags?.[MODULE_ID]?.enabled === false) continue;
         const spec = nextLevels[lid];
-        if (spec.chunks?.baseUrl || spec.superGrid) continue;
+        if (spec.chunks?.baseUrl) continue;
         const nativeSpatial = collectNativeForLevel(lvl, spec.simGrid || null);
         const merged = mergeEditsIntoLevelSpec(spec, {
           levelId: lid,
@@ -2138,6 +1645,7 @@ export async function bakeSceneEditsToManifest(controller, scene, {
           kind: "file",
           dir: sceneDir,
           filename: sceneFilename,
+          origManifest: rawManifest,
           manifest: updatedManifest,
           origUrls: new Set([sceneManifestUrl]),
           levelTargets: [],
@@ -2153,37 +1661,43 @@ export async function bakeSceneEditsToManifest(controller, scene, {
     throw new Error("No Boundless manifest found on this scene.");
   }
 
-  // Stage 2: Commit validated manifests now that all levels passed validation.
-  // Track committed levels so a mid-commit failure still clears their stale index-based edits.
+  // Stage 2: Commit validated manifests, then immediately clear index-based edits BEFORE pruning absorbed docs.
+  // If scene flag commit fails, restore overwritten manifest files on disk so indices never desync!
   if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  const committedFiles = [];
   const committedLevelIds = [];
+  const rollbackFiles = async () => {
+    for (const f of committedFiles) {
+      try {
+        const origFile = new File([JSON.stringify(f.origManifest)], f.filename, { type: "application/json" });
+        await uploadFileSilent(f.dir, origFile);
+        for (const origUrl of f.origUrls) controller.manifestCache?.delete?.(origUrl);
+      } catch {}
+    }
+  };
+
   try {
     for (const w of pendingWrites) {
-      if (w.kind === "inline") {
-        // Force full replacement (`==`) so deleted sectors/keys never survive Foundry recursive deep merge
-        await w.lvl.update({ [`flags.${MODULE_ID}.==inlineManifest`]: w.spec });
-        if (w.lvl?.id) committedLevelIds.push(w.lvl.id);
-      } else if (w.kind === "file") {
-        if (!w.levelTargets.length && !w.sceneTarget) continue;
-        await ensureDirectoryRecursive(w.dir);
-        const file = new File([JSON.stringify(w.manifest)], w.filename, { type: "application/json" });
-        const upRes = await uploadFileSilent(w.dir, file);
-        const finalUrl = upRes?.path || `${encodePathSegments(w.dir)}/${encodeURIComponent(w.filename)}`;
-        for (const origUrl of w.origUrls) controller.manifestCache?.delete?.(origUrl);
-        controller.manifestCache?.delete?.(finalUrl);
-        const cleanFinal = String(finalUrl || "").split("?")[0].replace(/^\/+/, "");
-        const sameUrl = (orig) => String(orig || "").split("?")[0].replace(/^\/+/, "") === cleanFinal;
-        for (const lt of w.levelTargets) {
-          if (lt.lvl?.id) committedLevelIds.push(lt.lvl.id);
-          if (lt.redirected || !sameUrl(lt.origUrl)) {
-            await lt.lvl.update?.({ [`flags.${MODULE_ID}.manifestUrl`]: finalUrl });
-          }
+      if (!w.levelTargets.length && !w.sceneTarget) continue;
+      await ensureDirectoryRecursive(w.dir);
+      const file = new File([JSON.stringify(w.manifest)], w.filename, { type: "application/json" });
+      const upRes = await uploadFileSilent(w.dir, file);
+      const finalUrl = upRes?.path || `${encodePathSegments(w.dir)}/${encodeURIComponent(w.filename)}`;
+      committedFiles.push(w);
+      for (const origUrl of w.origUrls) controller.manifestCache?.delete?.(origUrl);
+      controller.manifestCache?.delete?.(finalUrl);
+      const cleanFinal = String(finalUrl || "").split("?")[0].replace(/^\/+/, "");
+      const sameUrl = (orig) => String(orig || "").split("?")[0].replace(/^\/+/, "") === cleanFinal;
+      for (const lt of w.levelTargets) {
+        if (lt.lvl?.id) committedLevelIds.push(lt.lvl.id);
+        if (lt.redirected || !sameUrl(lt.origUrl)) {
+          await lt.lvl.update?.({ [`flags.${MODULE_ID}.manifestUrl`]: finalUrl });
         }
-        if (w.sceneTarget) {
-          if (w.sceneTarget.levelIds?.length) committedLevelIds.push(...w.sceneTarget.levelIds);
-          if (w.sceneTarget.redirected || !sameUrl(w.sceneTarget.origUrl)) {
-            scenePatch[`flags.${MODULE_ID}.manifestUrl`] = finalUrl;
-          }
+      }
+      if (w.sceneTarget) {
+        if (w.sceneTarget.levelIds?.length) committedLevelIds.push(...w.sceneTarget.levelIds);
+        if (w.sceneTarget.redirected || !sameUrl(w.sceneTarget.origUrl)) {
+          scenePatch[`flags.${MODULE_ID}.manifestUrl`] = finalUrl;
         }
       }
     }
@@ -2191,53 +1705,36 @@ export async function bakeSceneEditsToManifest(controller, scene, {
     if (committedLevelIds.length) {
       const recoveryPatch = { ...scenePatch, ...buildLevelEditClearPatch(prevFlags, committedLevelIds) };
       if (Object.keys(recoveryPatch).length) {
-        try { await scene.update(recoveryPatch); } catch {}
+        try { await scene.update(recoveryPatch); } catch { await rollbackFiles(); }
       }
+    } else if (committedFiles.length) {
+      await rollbackFiles();
     }
     throw err;
   }
 
-  // 3. Remove or prune absorbed native documents (do NOT abort here — manifests are already committed on disk/flags)
+  // Stage 3: Atomically clear stale index-based edits & bump manifestRev BEFORE removing absorbed native docs
   report(85, game.i18n.localize("BOUNDLESS.Baker.StepUpdatingScene"));
+  Object.assign(scenePatch, buildLevelEditClearPatch(prevFlags, editedLevelIds));
+  scenePatch[`flags.${MODULE_ID}.manifestRev`] = Math.max(Date.now(), (Number(prevFlags.manifestRev) || 0) + 1);
+  try {
+    if (Object.keys(scenePatch).length) {
+      await scene.update(scenePatch);
+    }
+  } catch (err) {
+    await rollbackFiles();
+    throw err;
+  }
+
+  // Stage 4: Remove or prune absorbed native documents (edits are already cleared so indices cannot corrupt)
   if (absorbNative) {
     const editedLevelIdSet = new Set(editedLevelIds);
     const unbakedLevelIds = allLevels.map(l => l.id).filter(lid => !editedLevelIdSet.has(lid));
-    const isPartial = unbakedLevelIds.length > 0;
-    const pruneOrDelete = async (docName, rawIds) => {
-      const unique = Array.from(new Set(rawIds));
-      if (!unique.length) return;
-      if (!isPartial) {
-        await scene.deleteEmbeddedDocuments(docName, unique);
-        return;
-      }
-      const collection = scene.getEmbeddedCollection?.(docName);
-      const toDelete = [];
-      const toUpdate = [];
-      for (const id of unique) {
-        const doc = collection?.get?.(id);
-        if (!doc) continue;
-        const docLevels = doc.levels ? Array.from(doc.levels) : [];
-        if (!docLevels.length) {
-          toUpdate.push({ _id: id, levels: unbakedLevelIds });
-          continue;
-        }
-        const remaining = docLevels.filter(lid => !editedLevelIdSet.has(lid));
-        if (remaining.length === 0) toDelete.push(id);
-        else if (remaining.length < docLevels.length) toUpdate.push({ _id: id, levels: remaining });
-      }
-      if (toUpdate.length) await scene.updateEmbeddedDocuments(docName, toUpdate);
-      if (toDelete.length) await scene.deleteEmbeddedDocuments(docName, toDelete);
-    };
-    await pruneOrDelete("Tile", nativeTileIdsToDelete);
-    await pruneOrDelete("Wall", nativeWallIdsToDelete);
-    await pruneOrDelete("AmbientLight", nativeLightIdsToDelete);
-    await pruneOrDelete("AmbientSound", nativeSoundIdsToDelete);
-  }
-
-  Object.assign(scenePatch, buildLevelEditClearPatch(prevFlags, editedLevelIds));
-  scenePatch[`flags.${MODULE_ID}.manifestRev`] = Math.max(Date.now(), (Number(prevFlags.manifestRev) || 0) + 1);
-  if (Object.keys(scenePatch).length) {
-    await scene.update(scenePatch);
+    const pruneOpts = { isPartial: unbakedLevelIds.length > 0, bakedLevelIdSet: editedLevelIdSet, unbakedLevelIds };
+    await pruneOrDeleteLevelDocs(scene, "Tile", nativeTileIdsToDelete, pruneOpts);
+    await pruneOrDeleteLevelDocs(scene, "Wall", nativeWallIdsToDelete, pruneOpts);
+    await pruneOrDeleteLevelDocs(scene, "AmbientLight", nativeLightIdsToDelete, pruneOpts);
+    await pruneOrDeleteLevelDocs(scene, "AmbientSound", nativeSoundIdsToDelete, pruneOpts);
   }
 
   await controller.lightBatch?.clearPolyCacheDB?.(scene.id, game.world?.id);
@@ -2299,17 +1796,15 @@ export async function unbakeSceneFromBoundless(controller, scene, {
     const levelActive = (lcfg?.enabled === true) || (Boolean(cfg.enabled) && lcfg?.enabled !== false);
     if (!levelActive) continue;
     let spec = null;
-    if (lcfg?.inlineManifest) {
-      spec = lcfg.inlineManifest;
-    } else if (lcfg?.manifestUrl) {
+    if (lcfg?.manifestUrl) {
       const lm = await fetchManifestJson(lcfg.manifestUrl, signal);
       spec = (lm.levels && typeof lm.levels === "object") ? (lm.levels[lvl.id] || null) : lm;
     } else if (cfg.enabled && sceneManifestUrl) {
       if (!sceneManifestLoaded) {
         sceneManifest = await fetchManifestJson(sceneManifestUrl, signal);
         sceneManifestLoaded = true;
-        if (sceneManifest.chunks?.baseUrl || sceneManifest.superGrid) {
-          throw new Error("Chunked and superGrid scenes are too large to unbake into native Foundry documents.");
+        if (sceneManifest.chunks?.baseUrl) {
+          throw new Error("Chunked scenes are too large to unbake into native Foundry documents.");
         }
       }
       if (sceneManifest) {
@@ -2321,8 +1816,8 @@ export async function unbakeSceneFromBoundless(controller, scene, {
       }
     }
     if (!spec) continue;
-    if (spec.chunks?.baseUrl || spec.superGrid) {
-      throw new Error("Chunked and superGrid scenes are too large to unbake into native Foundry documents.");
+    if (spec.chunks?.baseUrl) {
+      throw new Error("Chunked scenes are too large to unbake into native Foundry documents.");
     }
     levelSpecEntries.push({ srcLevel: lvl, idx: i, spec });
   }

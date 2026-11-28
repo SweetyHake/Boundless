@@ -1,8 +1,8 @@
 import { MODULE_ID } from "./utils.mjs";
 import { PERF_CONFIG, perfStats, resetPerfStats } from "./perf-patcher.mjs";
 import { applyLightingRenderScale, applyDisableUiBlur, clearTokenUiBitmapCaches, refreshTokenBars } from "./perf-gpu.mjs";
-import { resetCpuCaches, syncIdleFpsLimiter } from "./perf-cpu.mjs";
-import { restoreAllStandardCulling, updateStandardSceneCulling, syncDecorativeTileShaders } from "./perf-auto.mjs";
+import { resetCpuCaches } from "./perf-cpu.mjs";
+import { restoreAllStandardCulling, updateStandardSceneCulling } from "./perf-auto.mjs";
 
 /**
  * Boundless A/B Regression Benchmark Suite for Foundry VTT v14.
@@ -165,7 +165,6 @@ async function setPerfMode(enabled) {
       }
     }
   }
-  syncDecorativeTileShaders(enabled);
   if (enabled) {
     updateStandardSceneCulling();
   }
@@ -323,10 +322,7 @@ export async function benchmarkCurrentScene(opts = {}) {
   }
 
   const savedPerfEnabled = PERF_CONFIG.perfEnabled;
-  const savedIdleFpsLimit = PERF_CONFIG.perfIdleFpsLimit;
   const savedStats = { ...perfStats };
-  PERF_CONFIG.perfIdleFpsLimit = false;
-  syncIdleFpsLimiter();
   const savedLayer = canvas.activeLayer;
   const savedCamera = {
     x: canvas.stage.pivot.x,
@@ -693,10 +689,8 @@ export async function benchmarkCurrentScene(opts = {}) {
       }
     }
   } finally {
-    PERF_CONFIG.perfIdleFpsLimit = savedIdleFpsLimit;
     try { await game.settings.set("core", "tokenDragPreview", savedDragPreview); } catch {}
     try { await setPerfMode(savedPerfEnabled); } catch {}
-    syncIdleFpsLimiter();
     Object.assign(perfStats, savedStats);
     if (globalThis.canvas?.scene?.id === scene.id) {
       try { savedLayer?.activate?.(); } catch {}
@@ -722,10 +716,7 @@ export async function benchmarkCurrentScene(opts = {}) {
  */
 export async function benchmarkGameplayMechanics() {
   const savedPerfEnabled = PERF_CONFIG.perfEnabled;
-  const savedIdleFpsLimit = PERF_CONFIG.perfIdleFpsLimit;
   const savedStats = { ...perfStats };
-  PERF_CONFIG.perfIdleFpsLimit = false;
-  syncIdleFpsLimiter();
   const rows = [];
   const pushRow = (mechanic, offRes, onRes, thresholds = {}) => {
     const cls = classifyMetric(offRes.ms, onRes.ms, thresholds);
@@ -832,9 +823,7 @@ export async function benchmarkGameplayMechanics() {
       pushRow(`G4. Actor Sheet Open+Render (${pc.items.size} items)`, off, on, { absToleranceMs: 8, warnPct: 8, failPct: 15 });
     }
   } finally {
-    PERF_CONFIG.perfIdleFpsLimit = savedIdleFpsLimit;
     try { await setPerfMode(savedPerfEnabled); } catch {}
-    syncIdleFpsLimiter();
     Object.assign(perfStats, savedStats);
   }
 

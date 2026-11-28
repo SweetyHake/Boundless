@@ -1,6 +1,9 @@
 import {
-  MODULE_ID,
   getShowstopperMovementApi,
+  cleanupMeshShowstopperDof
+} from "./module-compat.mjs";
+import {
+  MODULE_ID,
   isTextureUsable,
   getLevelBaseElevation,
   getLevelBottomElevation,
@@ -251,39 +254,12 @@ export const pyramidMethods = {
     canvas.dimensions.scale.min = this._worldMinScale;
   },
 
-  queueZoomLimitSync() {
-    this.syncZoomLimits();
-  },
-
-  _getPyramidGridDims(layer, z) {
-    const sg = layer.superGrid;
-    if (sg) {
-      const macroMaxZ = sg.macroMaxZ ?? 2;
-      if (z <= macroMaxZ) {
-        const n = 1 << z;
-        return { nx: n, ny: n };
-      }
-      const localN = 1 << (z - (macroMaxZ + 1));
-      return { nx: (sg.cols || 6) * localN, ny: (sg.rows || 6) * localN };
-    }
+  _getPyramidGridDims(_layer, z) {
     const n = 1 << z;
     return { nx: n, ny: n };
   },
 
-  _getPyramidGridSize(layer, z) {
-    const { nx, ny } = this._getPyramidGridDims(layer, z);
-    return Math.max(nx, ny);
-  },
-
   _getPyramidTileSize(layer, z) {
-    const sg = layer.superGrid;
-    if (sg) {
-      const macroMaxZ = sg.macroMaxZ ?? 2;
-      if (z > macroMaxZ) {
-        const localN = 1 << (z - (macroMaxZ + 1));
-        return (sg.regionPx || 100000) / localN;
-      }
-    }
     const span = Math.max(layer.bounds?.w || layer.worldPx || 100000, layer.bounds?.h || layer.worldPx || 100000);
     return span / (1 << z);
   },
@@ -309,34 +285,18 @@ export const pyramidMethods = {
   },
 
   _computeTargetZ(layer, scale, { hysteresis = false, maxZoomZ = null, prevZOverride = null } = {}) {
-    const { worldPx, tilePx, superGrid } = layer;
+    const { worldPx, tilePx } = layer;
     const effMaxZ = maxZoomZ ?? layer.maxZoomZ;
     const rawPrevZ = prevZOverride !== null ? prevZOverride : layer.lastTargetZ;
     const prevZ = hysteresis && Number.isInteger(rawPrevZ) && rawPrevZ >= 0 ? rawPrevZ : -1;
-    const applyHyst = (exact) => {
-      const z = Math.ceil(exact);
-      if (prevZ >= 0 && prevZ <= effMaxZ) {
-        if (z === prevZ + 1 && exact < prevZ + 0.08) return prevZ;
-        if (z === prevZ - 1 && exact > prevZ - 1 - 0.08) return prevZ;
-      }
-      return z;
-    };
-    if (superGrid) {
-      const macroMaxZ = superGrid.macroMaxZ ?? 2;
-      const regionPx = superGrid.regionPx || 100000;
-      const localRatio = (regionPx * scale) / tilePx;
-      const localThreshold = (prevZ > macroMaxZ) ? 0.86 : 0.96;
-      if (localRatio >= (hysteresis ? localThreshold : 0.92)) {
-        const exactLocal = (macroMaxZ + 1) + Math.log2(Math.max(0.5, localRatio));
-        const z = hysteresis ? applyHyst(exactLocal) : Math.ceil(exactLocal);
-        return Math.max(macroMaxZ + 1, Math.min(effMaxZ, z));
-      }
-      const macroExact = Math.log2(Math.max(0.5, (worldPx * scale) / tilePx));
-      return Math.max(0, Math.min(macroMaxZ, applyHyst(macroExact)));
-    }
     const span = Math.max(layer.bounds?.w || worldPx, layer.bounds?.h || worldPx);
     const exactZ = Math.log2((span * scale) / tilePx);
-    return Math.max(0, Math.min(effMaxZ, applyHyst(exactZ)));
+    let z = Math.ceil(exactZ);
+    if (prevZ >= 0 && prevZ <= effMaxZ) {
+      if (z === prevZ + 1 && exactZ < prevZ + 0.08) z = prevZ;
+      else if (z === prevZ - 1 && exactZ > prevZ - 1 - 0.08) z = prevZ;
+    }
+    return Math.max(0, Math.min(effMaxZ, z));
   },
 
   /**
@@ -410,24 +370,6 @@ export const pyramidMethods = {
     } catch (err) {
       console.warn(`${MODULE_ID} | Failed to build opacity mask for level "${layer.level?.name}":`, err);
     }
-  },
-
-  _isPointOccludedByUpperLevels(layer, wx, wy) {
-    if (!layer || layer.level?.isView || layer.isUpper) return false;
-    const layers = this.visibleLevelLayers;
-    if (!layers || layers.length < 2) return false;
-    for (let i = 0; i < layers.length; i++) {
-      const up = layers[i];
-      if (up === layer || !up.opacityMask || !isLevelAbove(up.level, layer.level)) continue;
-      const m = up.opacityMask;
-      const u = (wx - m.x0) / m.worldW;
-      const v = (wy - m.y0) / m.worldH;
-      if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
-      const px = Math.min(m.w - 1, Math.max(0, Math.floor(u * m.w)));
-      const py = Math.min(m.h - 1, Math.max(0, Math.floor(v * m.h)));
-      if (m.alpha[py * m.w + px] >= 240) return true;
-    }
-    return false;
   },
 
   /**
@@ -635,9 +577,7 @@ export const pyramidMethods = {
       m._hoverFadeState.occlusion = 0;
     }
     m._ssDofBlurPx = 0;
-    if (m._ssDofBlurFilter) {
-      try { m._ssDofBlurFilter.blur = 0; } catch {}
-    }
+    cleanupMeshShowstopperDof(m, { destroy: false });
     m.filters = null;
     m.filterArea = null;
     m.mask = null;
@@ -647,8 +587,7 @@ export const pyramidMethods = {
       m._inMeshPool = true;
       this.meshPool.push(m);
     } else {
-      try { m._ssDofBlurFilter?.destroy?.(); } catch {}
-      m._ssDofBlurFilter = null;
+      cleanupMeshShowstopperDof(m, { destroy: true });
       m.destroy();
     }
   },
@@ -717,84 +656,8 @@ export const pyramidMethods = {
 
   resolvePyramidTile(layer, z, x, y) {
     const lid = layer.level.id;
-    const flags = layer.spec.blockFlags;
-    const sg = layer.superGrid;
-
-    if (sg) {
-      const macroMaxZ = sg.macroMaxZ ?? 2;
-      if (z <= macroMaxZ) {
-        const mBase = sg.macroPyramidUrl || layer.pyramidBaseUrl;
-        return { levelId: lid, z, x, y, key: `${lid}::${z}_${x}_${y}`, src: `${mBase}/${z}/${x}_${y}.webp`, tint: 0xffffff };
-      }
-      const localZ = z - (macroMaxZ + 1);
-      const localN = 1 << localZ;
-      const gx = Math.max(0, Math.min((sg.cols || 6) - 1, Math.floor(x / localN)));
-      const gy = Math.max(0, Math.min((sg.rows || 6) - 1, Math.floor(y / localN)));
-      const lx = x - gx * localN;
-      const ly = y - gy * localN;
-      const tint = sg.parsedTints?.[gy]?.[gx] ?? 0xffffff;
-      const bBase = sg.basePyramidUrl || `modules/${MODULE_ID}/assets/pyramid`;
-
-      if (!flags || localZ <= 4) {
-        return { levelId: lid, z, x, y, key: `${lid}::${z}_${x}_${y}`, src: `${bBase}/${localZ}/${lx}_${ly}.webp`, tint };
-      }
-      if (localZ === 5) {
-        const ch = flags[ly]?.[lx] || "6";
-        const src = ch === "F" ? `${bBase}/forest/5_${lx % 4}_${ly % 4}.webp` : `${bBase}/5/${lx}_${ly}.webp`;
-        return { levelId: lid, z, x, y, key: `${lid}::${z}_${x}_${y}`, src, tint };
-      }
-      if (localZ === 6) {
-        const bx = lx >> 1, by = ly >> 1;
-        const ch = flags[by]?.[bx] || "6";
-        const src = ch === "F"
-          ? `${bBase}/forest/6_${bx % 4}_${by % 4}_${lx % 2}_${ly % 2}.webp`
-          : `${bBase}/6/${lx}_${ly}.webp`;
-        return { levelId: lid, z, x, y, key: `${lid}::${z}_${x}_${y}`, src, tint };
-      }
-      // localZ === 7
-      const bx = lx >> 2, by = ly >> 2;
-      const ch = flags[by]?.[bx] || "6";
-      if (ch === "6" || ch === "F") {
-        const px = lx >> 1, py = ly >> 1;
-        const pGlobalX = gx * (localN >> 1) + px;
-        const pGlobalY = gy * (localN >> 1) + py;
-        const pZ = z - 1;
-        const src = ch === "F"
-          ? `${bBase}/forest/6_${bx % 4}_${by % 4}_${px % 2}_${py % 2}.webp`
-          : `${bBase}/6/${px}_${py}.webp`;
-        return { levelId: lid, z: pZ, x: pGlobalX, y: pGlobalY, key: `${lid}::${pZ}_${pGlobalX}_${pGlobalY}`, src, tint };
-      }
-      return { levelId: lid, z, x, y, key: `${lid}::${z}_${x}_${y}`, src: `${bBase}/7/${lx}_${ly}.webp`, tint };
-    }
-
     const base = layer.pyramidBaseUrl;
-    if (!flags || z <= 4) {
-      return { levelId: lid, z, x, y, key: `${lid}::${z}_${x}_${y}`, src: `${base}/${z}/${x}_${y}.webp` };
-    }
-    if (z === 5) {
-      const ch = flags[y]?.[x] || "6";
-      const src = ch === "F" ? `${base}/forest/5_${x % 4}_${y % 4}.webp` : `${base}/5/${x}_${y}.webp`;
-      return { levelId: lid, z: 5, x, y, key: `${lid}::5_${x}_${y}`, src };
-    }
-    if (z === 6) {
-      const bx = x >> 1, by = y >> 1;
-      const ch = flags[by]?.[bx] || "6";
-      const src = ch === "F"
-        ? `${base}/forest/6_${bx % 4}_${by % 4}_${x % 2}_${y % 2}.webp`
-        : `${base}/6/${x}_${y}.webp`;
-      return { levelId: lid, z: 6, x, y, key: `${lid}::6_${x}_${y}`, src };
-    }
-    // z === 7
-    const bx = x >> 2, by = y >> 2;
-    const ch = flags[by]?.[bx] || "6";
-    if (ch === "6" || ch === "F") {
-      const px = x >> 1, py = y >> 1;
-      const src = ch === "F"
-        ? `${base}/forest/6_${bx % 4}_${by % 4}_${px % 2}_${py % 2}.webp`
-        : `${base}/6/${px}_${py}.webp`;
-      return { levelId: lid, z: 6, x: px, y: py, key: `${lid}::6_${px}_${py}`, src };
-    }
-    return { levelId: lid, z: 7, x, y, key: `${lid}::7_${x}_${y}`, src: `${base}/7/${x}_${y}.webp` };
+    return { levelId: lid, z, x, y, key: `${lid}::${z}_${x}_${y}`, src: `${base}/${z}/${x}_${y}.webp` };
   },
 
   hasForegroundTile(layer, z, x, y) {
@@ -863,8 +726,7 @@ export const pyramidMethods = {
         if (fgBase) desiredMap.set(fgBase.key, fgBase);
       } else {
         const baseKey = `${lid}::0_0_0`;
-        const mBase = layer.superGrid?.macroPyramidUrl || layer.pyramidBaseUrl;
-        desiredMap.set(baseKey, { levelId: lid, channel: "bg", z: 0, x: 0, y: 0, key: baseKey, src: `${mBase}/0/0_0.webp` });
+        desiredMap.set(baseKey, { levelId: lid, channel: "bg", z: 0, x: 0, y: 0, key: baseKey, src: `${layer.pyramidBaseUrl}/0/0_0.webp` });
       }
       if (targetZ > 0) {
         const tileWorldSize = this._getPyramidTileSize(layer, targetZ);
@@ -940,11 +802,9 @@ export const pyramidMethods = {
     const stableVp = this.getViewportWorldRect(0.28, null, { predictive: false });
     const vp = this.isCameraFlying ? stableVp : this.getViewportWorldRect(0.28, null, { predictive: true });
 
-    // Update GPU light frustum culling, spatial chunk streaming, POI pin scale, chunked fog culling, spatial audio, and native streamed walls/doors
+    // Update GPU light frustum culling, spatial chunk streaming, chunked fog culling, spatial audio, and native streamed walls/doors
     this.chunkStreamer.update(vp);
     this.lightBatch.updateViewport(stableVp);
-    this.poiManager.updateViewport(stableVp);
-    this.charPins.updateViewport();
     this.fogManager.updateViewportCulling(stableVp);
     // Keep token frustum culling & GPU Impostor Atlas synced even during camera flight (<0.05ms)
     this.tokenStreamer.scheduleSync(stableVp);
@@ -1426,17 +1286,6 @@ export const pyramidMethods = {
     return false;
   },
 
-  hasReadyAncestorCovering(e) {
-    const ch = e.channel || "bg";
-    for (const [, other] of this.tilesByKey) {
-      if (other.levelId === e.levelId && (other.channel || "bg") === ch && other.ready && other.z > 0 && other.z < e.z && other.alpha >= 0.9 &&
-          this.rectsOverlap(e.x0, e.y0, e.sizePx, other.x0, other.y0, other.sizePx)) {
-        return true;
-      }
-    }
-    return false;
-  },
-
   isTileFullyReplacedByDesired(e, vp = null, bucket = null) {
     const ch = e.channel || "bg";
     const s = e.sizePx;
@@ -1525,17 +1374,6 @@ export const pyramidMethods = {
     return false;
   },
 
-  hasAnyReadyDesiredUnderneath(e) {
-    const ch = e.channel || "bg";
-    for (const [, other] of this.tilesByKey) {
-      if (other.levelId === e.levelId && (other.channel || "bg") === ch && other.desired && other.ready && other.z < e.z && other.alpha >= 0.99 &&
-          this.rectsOverlap(e.x0, e.y0, e.sizePx, other.x0, other.y0, other.sizePx)) {
-        return true;
-      }
-    }
-    return false;
-  },
-
   _getOrderedLevelLayers() {
     const vll = this.visibleLevelLayers;
     if (!vll || vll.length <= 1) return vll || [];
@@ -1573,19 +1411,12 @@ export const pyramidMethods = {
     }
   },
 
-  stepCrossfades(dtMs) {
-    if (!this.active || !canvas?.ready) return;
-
-    this.tokenStreamer.step(dtMs);
-    this._stepDynamicLightFades?.(dtMs);
-
-    // Keep CanvasDepthMask synced whenever any mounted roof fades in/out (hoverFade, ALT, token inside, or v14 Region Surface)
-    // Also dynamically reveal interior z=6 tiles + wallsMesh on z=5 when a roof is occluded so ALT / tokens / Regions expose real interiors instead of baked pyramid roofs
-    const occSurfaces = canvas.masks?.occlusion?.occludedSurfaces;
+  _stepRoofOcclusionAndReveals(occSurfaces) {
     let nextRevealSpecs = null;
     let occH1 = 2166136261 >>> 0;
     let occH2 = (occSurfaces?.size ?? 0) | 0;
     let occCount = 0;
+
     if (this.activeOverlays.size > 0) {
       let ovIdx = 0;
       for (const [k, ov] of this.activeOverlays) {
@@ -1652,7 +1483,7 @@ export const pyramidMethods = {
         }
       }
     }
-    // Track light/weather-restricting virtual, native, and upper-level tiles with occlusion (including hoverFade/vision states!)
+
     const hashOccMesh = (tag, idx, m) => {
       const os = m._occlusionState;
       const fade = Math.round((os?.fade ?? m.alpha ?? 1) * 100) & 255;
@@ -1664,7 +1495,7 @@ export const pyramidMethods = {
       occH2 = ((occH2 << 5) - occH2 + v + 1) | 0;
       occCount++;
     };
-    // Iterate only tracked occludable virtual tiles (typically 0-5) instead of scanning 500-1000 decorative props @ 120Hz!
+
     const trackedOccVt = this._trackedOccVirtualTiles;
     if (trackedOccVt && trackedOccVt.size > 0) {
       let vtIdx = 0;
@@ -1702,6 +1533,7 @@ export const pyramidMethods = {
         hashOccMesh(0x300000, ptIdx, m);
       }
     }
+
     if (occH1 !== this._lastRoofOccH1 || occH2 !== this._lastRoofOccH2 || occCount !== this._lastRoofOccCount) {
       this._lastRoofOccH1 = occH1;
       this._lastRoofOccH2 = occH2;
@@ -1710,7 +1542,6 @@ export const pyramidMethods = {
       if (canvas.masks?.depth) canvas.masks.depth.renderDirty = true;
     }
 
-    // Reconcile localized z=6 interior reveal tiles on z=5
     if ((nextRevealSpecs && nextRevealSpecs.size > 0) || this._revealTileKeys.size > 0) {
       for (const oldKey of this._revealTileKeys) {
         if (nextRevealSpecs?.has(oldKey)) continue;
@@ -1718,17 +1549,8 @@ export const pyramidMethods = {
         if (e) {
           e.isReveal = false;
           if (e.layer && e.z !== e.layer.lastTargetZ) {
-            // Preserve live z=6 blockFlags fallback tiles when currently viewing targetZ=7
-            const isBlockFallback = Boolean(
-              e.layer.spec?.blockFlags &&
-              (e.layer.lastTargetZ - e.layer.zOffset) === 7 &&
-              (e.z - e.layer.zOffset) === 6 &&
-              this.resolvePyramidTile(e.layer, e.layer.lastTargetZ, e.x * 2, e.y * 2)?.key === e.key
-            );
-            if (!isBlockFallback) {
-              e.desired = false;
-              this._tilesDirty = true;
-            }
+            e.desired = false;
+            this._tilesDirty = true;
           }
         }
         this._revealTileKeys.delete(oldKey);
@@ -1753,170 +1575,172 @@ export const pyramidMethods = {
         }
       }
     }
+  },
 
-    const isMoving = this.isActivelyMoving();
+  _stepPendingMounts(isMoving) {
     const hasPendingMounts =
       this.pendingTileMounts.length > 0 ||
       this.pendingOverlayMounts.length > 0 ||
       this.pendingVirtualTileMounts.length > 0;
-    if (hasPendingMounts) {
-      const estimateFreshUploadBytes = (tex) => {
-        const bt = tex?.baseTexture;
-        if (!bt) return 0;
-        if (bt._glTextures) {
-          for (const _ in bt._glTextures) return 0;
-        }
-        return this.texMgr._estimateBytes(tex);
-      };
-      const tFrameStart = performance.now();
-      const stepBudgetMs = isMoving ? 1.8 : 3.0;
-      const HEAVY_UPLOAD_BYTES = 2 * 1024 * 1024; // 1024px+ pyramid tiles & roofs; small prop sprites (<=2MB) use the byte + small-count budget
-      const gpuUploadBudget = isMoving ? (5 * 1024 * 1024) : Math.min(9 * 1024 * 1024, MAX_GPU_UPLOAD_BYTES_PER_FRAME);
-      const maxHeavyUploads = isMoving ? 1 : 2;
-      const maxSmallUploads = isMoving ? 6 : 14;
-      let frameGpuUploadBytes = 0;
-      let frameHeavyUploads = 0;
-      let frameSmallUploads = 0;
+    if (!hasPendingMounts) return;
 
-      const canUploadFresh = (estBytes) => {
-        if (estBytes <= 0) return true;
-        if (estBytes > HEAVY_UPLOAD_BYTES) {
-          if (frameHeavyUploads >= maxHeavyUploads) return false;
-        } else {
-          if (frameSmallUploads >= maxSmallUploads) return false;
-        }
-        if (frameGpuUploadBytes > 0 && (frameGpuUploadBytes + estBytes) > gpuUploadBudget) return false;
-        return true;
-      };
-      const recordFreshUpload = (estBytes) => {
-        if (estBytes <= 0) return;
-        frameGpuUploadBytes += estBytes;
-        if (estBytes > HEAVY_UPLOAD_BYTES) frameHeavyUploads++;
-        else frameSmallUploads++;
-      };
-
-      const bindTextureNow = (tex) => {
-        const bt = tex?.baseTexture;
-        if (bt && !bt.destroyed && canvas.app?.renderer?.texture?.bind) {
-          try { canvas.app.renderer.texture.bind(bt); } catch {}
-        }
-      };
-
-      // 1. Pyramid tiles FIRST so zoom/pan never starves background chunks behind heavy 4K roofs or hundreds of props!
-      if (this.pendingTileMounts.length > 0) {
-        const maxMounts = isMoving ? 6 : 16;
-        let mounted = 0;
-        while (this.pendingTileMounts.length > 0 && mounted < maxMounts) {
-          if (mounted > 0 && (performance.now() - tFrameStart) >= stepBudgetMs) break;
-          const peek = this.pendingTileMounts[0];
-          const estBytes = estimateFreshUploadBytes(peek?.tex);
-          if (!canUploadFresh(estBytes)) break;
-          const item = this.pendingTileMounts.shift();
-          const e = this.tilesByKey.get(item.key);
-          if (!e || e !== item.entry || e.ready || e.fadingOut || (!e.desired && e.z > 0)) continue;
-          const tex = isTextureUsable(item.tex) ? item.tex : this.texMgr.getSync(e.src);
-          if (!isTextureUsable(tex)) {
-            this.tilesByKey.delete(item.key);
-            if (e.layer) {
-              if (e.channel === "fg") e.layer.lastForegroundPyramidKey = "";
-              else e.layer.lastPyramidKey = "";
-            }
-            continue;
-          }
-          if (this._mountTileMesh(e, tex, item.instant)) {
-            mounted++;
-            if (estBytes > 0) {
-              bindTextureNow(tex);
-              recordFreshUpload(estBytes);
-            }
-          }
-        }
-        if (this.pendingTileMounts.length > 0) this._tilesDirty = true;
+    const estimateFreshUploadBytes = (tex) => {
+      const bt = tex?.baseTexture;
+      if (!bt) return 0;
+      if (bt._glTextures) {
+        for (const _ in bt._glTextures) return 0;
       }
+      return this.texMgr._estimateBytes(tex);
+    };
+    const tFrameStart = performance.now();
+    const stepBudgetMs = isMoving ? 1.8 : 3.0;
+    const HEAVY_UPLOAD_BYTES = 2 * 1024 * 1024;
+    const gpuUploadBudget = isMoving ? (5 * 1024 * 1024) : Math.min(9 * 1024 * 1024, MAX_GPU_UPLOAD_BYTES_PER_FRAME);
+    const maxHeavyUploads = isMoving ? 1 : 2;
+    const maxSmallUploads = isMoving ? 6 : 14;
+    let frameGpuUploadBytes = 0;
+    let frameHeavyUploads = 0;
+    let frameSmallUploads = 0;
 
-      // 2. Frame-budgeted overlay mounting
-      if (this.pendingOverlayMounts.length > 0) {
-        const maxCachedOvMounts = isMoving ? 6 : 12;
-        let mountedOv = 0;
-        let freshHeavyOv = 0;
-        const curVp = this.getViewportWorldRect(0.35, null, { predictive: !this.isCameraFlying });
-        const visNow = this.getViewportWorldRect(0.0);
-        const roofsBlockingZ5 = this.visibleLevelLayers.some(l => this._hasPendingVisibleRoofs(l, visNow));
-        while (this.pendingOverlayMounts.length > 0 && mountedOv < maxCachedOvMounts) {
-          if ((mountedOv > 0 || frameGpuUploadBytes > 0) && (performance.now() - tFrameStart) >= stepBudgetMs) {
-            if (!roofsBlockingZ5 || mountedOv > 0) break;
+    const canUploadFresh = (estBytes) => {
+      if (estBytes <= 0) return true;
+      if (estBytes > HEAVY_UPLOAD_BYTES) {
+        if (frameHeavyUploads >= maxHeavyUploads) return false;
+      } else if (frameSmallUploads >= maxSmallUploads) {
+        return false;
+      }
+      if (frameGpuUploadBytes > 0 && (frameGpuUploadBytes + estBytes) > gpuUploadBudget) return false;
+      return true;
+    };
+    const recordFreshUpload = (estBytes) => {
+      if (estBytes <= 0) return;
+      frameGpuUploadBytes += estBytes;
+      if (estBytes > HEAVY_UPLOAD_BYTES) frameHeavyUploads++;
+      else frameSmallUploads++;
+    };
+    const bindTextureNow = (tex) => {
+      const bt = tex?.baseTexture;
+      if (bt && !bt.destroyed && canvas.app?.renderer?.texture?.bind) {
+        try { canvas.app.renderer.texture.bind(bt); } catch {}
+      }
+    };
+
+    // 1. Pyramid tiles first so zoom/pan never starves background chunks
+    if (this.pendingTileMounts.length > 0) {
+      const maxMounts = isMoving ? 6 : 16;
+      let mounted = 0;
+      while (this.pendingTileMounts.length > 0 && mounted < maxMounts) {
+        if (mounted > 0 && (performance.now() - tFrameStart) >= stepBudgetMs) break;
+        const peek = this.pendingTileMounts[0];
+        const estBytes = estimateFreshUploadBytes(peek?.tex);
+        if (!canUploadFresh(estBytes)) break;
+        const item = this.pendingTileMounts.shift();
+        const e = this.tilesByKey.get(item.key);
+        if (!e || e !== item.entry || e.ready || e.fadingOut || (!e.desired && e.z > 0)) continue;
+        const tex = isTextureUsable(item.tex) ? item.tex : this.texMgr.getSync(e.src);
+        if (!isTextureUsable(tex)) {
+          this.tilesByKey.delete(item.key);
+          if (e.layer) {
+            if (e.channel === "fg") e.layer.lastForegroundPyramidKey = "";
+            else e.layer.lastPyramidKey = "";
           }
-          const peek = this.pendingOverlayMounts[0];
-          const estBytes = estimateFreshUploadBytes(peek?.tRoof) + estimateFreshUploadBytes(peek?.tWalls);
+          continue;
+        }
+        if (this._mountTileMesh(e, tex, item.instant)) {
+          mounted++;
           if (estBytes > 0) {
-            if (!canUploadFresh(estBytes)) break;
-            if (estBytes > HEAVY_UPLOAD_BYTES && (freshHeavyOv > 0 || (!roofsBlockingZ5 && isMoving && this.pendingTileMounts.length > 0))) break;
-          }
-          const item = this.pendingOverlayMounts.shift();
-          if (item?.fullId) this._pendingOverlayKeys.delete(item.fullId);
-          if (this._mountOverlayMeshes(item, curVp)) {
-            mountedOv++;
-            if (estBytes > 0) {
-              if (estimateFreshUploadBytes(item.tRoof) > 0) bindTextureNow(item.tRoof);
-              if (estimateFreshUploadBytes(item.tWalls) > 0) bindTextureNow(item.tWalls);
-              recordFreshUpload(estBytes);
-              if (estBytes > HEAVY_UPLOAD_BYTES) freshHeavyOv++;
-            }
+            bindTextureNow(tex);
+            recordFreshUpload(estBytes);
           }
         }
-        if (mountedOv > 0) {
-          canvas.primary.sortDirty = true;
-          this._tilesDirty = true;
-          this._occlusionDirty = true;
-          this._markDepthDirty({ syncElev: true });
-          this._roofTokenOccDirty = true;
-          this.invalidateShowstopperSurfaces();
-        }
-        if (this.pendingOverlayMounts.length > 0) this._tilesDirty = true;
       }
-
-      // 3. Frame-budgeted virtual tile mounting
-      if (this.pendingVirtualTileMounts.length > 0 && (performance.now() - tFrameStart) < stepBudgetMs) {
-        const maxVtMounts = isMoving ? 14 : 32;
-        let mountedVt = 0;
-        let anyVtLight = false;
-        let anyVtOcc = false;
-        const curVp = this.getViewportWorldRect(0.28, null, { predictive: !this.isCameraFlying });
-        while (this.pendingVirtualTileMounts.length > 0 && mountedVt < maxVtMounts) {
-          if ((mountedVt > 0 || frameGpuUploadBytes > 0) && (performance.now() - tFrameStart) >= stepBudgetMs) break;
-          const peek = this.pendingVirtualTileMounts[0];
-          const estBytes = estimateFreshUploadBytes(peek?.tex);
-          if (!canUploadFresh(estBytes)) break;
-          const item = this.pendingVirtualTileMounts.shift();
-          if (item?.fullId) this._pendingVirtualTileKeys.delete(item.fullId);
-          const m = this._mountVirtualTileMesh(item, curVp);
-          if (m) {
-            mountedVt++;
-            if (estBytes > 0) {
-              bindTextureNow(item.tex);
-              recordFreshUpload(estBytes);
-            }
-            if (m.restrictsLight || m.restrictsWeather) anyVtLight = true;
-            if (m.occlusionMode !== CONST.OCCLUSION_MODES.NONE) anyVtOcc = true;
-          }
-        }
-        if (mountedVt > 0) {
-          canvas.primary.sortDirty = true;
-          this.invalidateShowstopperSurfaces();
-          if (anyVtOcc) {
-            this._occlusionDirty = true;
-            this._roofTokenOccDirty = true;
-          }
-          if (anyVtLight) {
-            this._markDepthDirty({ syncElev: true });
-          }
-        }
-        if (this.pendingVirtualTileMounts.length > 0) this._tilesDirty = true;
-      } else if (this.pendingVirtualTileMounts.length > 0) {
-        this._tilesDirty = true;
-      }
+      if (this.pendingTileMounts.length > 0) this._tilesDirty = true;
     }
 
+    // 2. Frame-budgeted overlay mounting
+    if (this.pendingOverlayMounts.length > 0) {
+      const maxCachedOvMounts = isMoving ? 6 : 12;
+      let mountedOv = 0;
+      let freshHeavyOv = 0;
+      const curVp = this.getViewportWorldRect(0.35, null, { predictive: !this.isCameraFlying });
+      const visNow = this.getViewportWorldRect(0.0);
+      const roofsBlockingZ5 = this.visibleLevelLayers.some(l => this._hasPendingVisibleRoofs(l, visNow));
+      while (this.pendingOverlayMounts.length > 0 && mountedOv < maxCachedOvMounts) {
+        if ((mountedOv > 0 || frameGpuUploadBytes > 0) && (performance.now() - tFrameStart) >= stepBudgetMs) {
+          if (!roofsBlockingZ5 || mountedOv > 0) break;
+        }
+        const peek = this.pendingOverlayMounts[0];
+        const estBytes = estimateFreshUploadBytes(peek?.tRoof) + estimateFreshUploadBytes(peek?.tWalls);
+        if (estBytes > 0) {
+          if (!canUploadFresh(estBytes)) break;
+          if (estBytes > HEAVY_UPLOAD_BYTES && (freshHeavyOv > 0 || (!roofsBlockingZ5 && isMoving && this.pendingTileMounts.length > 0))) break;
+        }
+        const item = this.pendingOverlayMounts.shift();
+        if (item?.fullId) this._pendingOverlayKeys.delete(item.fullId);
+        if (this._mountOverlayMeshes(item, curVp)) {
+          mountedOv++;
+          if (estBytes > 0) {
+            if (estimateFreshUploadBytes(item.tRoof) > 0) bindTextureNow(item.tRoof);
+            if (estimateFreshUploadBytes(item.tWalls) > 0) bindTextureNow(item.tWalls);
+            recordFreshUpload(estBytes);
+            if (estBytes > HEAVY_UPLOAD_BYTES) freshHeavyOv++;
+          }
+        }
+      }
+      if (mountedOv > 0) {
+        canvas.primary.sortDirty = true;
+        this._tilesDirty = true;
+        this._occlusionDirty = true;
+        this._markDepthDirty({ syncElev: true });
+        this._roofTokenOccDirty = true;
+        this.invalidateShowstopperSurfaces();
+      }
+      if (this.pendingOverlayMounts.length > 0) this._tilesDirty = true;
+    }
+
+    // 3. Frame-budgeted virtual tile mounting
+    if (this.pendingVirtualTileMounts.length > 0 && (performance.now() - tFrameStart) < stepBudgetMs) {
+      const maxVtMounts = isMoving ? 14 : 32;
+      let mountedVt = 0;
+      let anyVtLight = false;
+      let anyVtOcc = false;
+      const curVp = this.getViewportWorldRect(0.28, null, { predictive: !this.isCameraFlying });
+      while (this.pendingVirtualTileMounts.length > 0 && mountedVt < maxVtMounts) {
+        if ((mountedVt > 0 || frameGpuUploadBytes > 0) && (performance.now() - tFrameStart) >= stepBudgetMs) break;
+        const peek = this.pendingVirtualTileMounts[0];
+        const estBytes = estimateFreshUploadBytes(peek?.tex);
+        if (!canUploadFresh(estBytes)) break;
+        const item = this.pendingVirtualTileMounts.shift();
+        if (item?.fullId) this._pendingVirtualTileKeys.delete(item.fullId);
+        const m = this._mountVirtualTileMesh(item, curVp);
+        if (m) {
+          mountedVt++;
+          if (estBytes > 0) {
+            bindTextureNow(item.tex);
+            recordFreshUpload(estBytes);
+          }
+          if (m.restrictsLight || m.restrictsWeather) anyVtLight = true;
+          if (m.occlusionMode !== CONST.OCCLUSION_MODES.NONE) anyVtOcc = true;
+        }
+      }
+      if (mountedVt > 0) {
+        canvas.primary.sortDirty = true;
+        this.invalidateShowstopperSurfaces();
+        if (anyVtOcc) {
+          this._occlusionDirty = true;
+          this._roofTokenOccDirty = true;
+        }
+        if (anyVtLight) {
+          this._markDepthDirty({ syncElev: true });
+        }
+      }
+      if (this.pendingVirtualTileMounts.length > 0) this._tilesDirty = true;
+    } else if (this.pendingVirtualTileMounts.length > 0) {
+      this._tilesDirty = true;
+    }
+  },
+
+  _stepDepthAndIdleMaintenance(isMoving) {
     if (this._depthElevSyncNeeded) {
       this._depthElevSyncNeeded = false;
       this.lightBatch.syncDepthElevations(this._hasMultiElevationDepth());
@@ -1925,10 +1749,8 @@ export const pyramidMethods = {
       if (canvas.masks?.depth) canvas.masks.depth.renderDirty = true;
     }
 
-    if (this._depthDirty || this._depthDeferred) {
+    if (this._depthDirty) {
       this._depthDirty = false;
-      this._depthDeferred = false;
-      this._lastDepthRenderMs = performance.now();
       if (canvas.masks?.depth) {
         canvas.masks.depth.renderDirty = true;
       }
@@ -1956,7 +1778,6 @@ export const pyramidMethods = {
       this.syncRoofTokenOcclusion();
     }
 
-    // Once camera settles after zoom/pan, perform a single clean pass to trim far-offscreen virtual tiles & fill padding
     if (this._vtIdleCleanupNeeded && !isMoving && this.pendingTileMounts.length === 0) {
       this._vtIdleCleanupNeeded = false;
       const idleVp = this.getViewportWorldRect(0.28);
@@ -1968,22 +1789,105 @@ export const pyramidMethods = {
         this.syncVirtualTiles(layer, layer.lastTargetZ >= 0 ? layer.lastTargetZ : this._computeTargetZ(layer, idleVp.scale), idleVp, idleSharedVtSeen);
       }
     }
+  },
 
-    if (!this._tilesDirty) {
-      // Incremental VRAM pruning strictly while camera is idle (max 4 textures/frame)
-      if (!isMoving && this.pendingTileMounts.length === 0 && (this._pruneNeeded || this.texMgr.needsPrune())) {
-        if (!this.texMgr.needsPrune()) {
-          this._pruneNeeded = false;
-        } else {
-          const evicted = this.texMgr.prune(this._collectInUseTextures(), 4);
-          if (evicted === 0 || !this.texMgr.needsPrune()) {
-            this._pruneNeeded = false;
+  _stepOverlayLifecycle(levelReadyState, vp, occSurfaces) {
+    let stillActive = false;
+    const retiringOvKeys = [];
+    for (const [ovKey, ov] of this.activeOverlays) {
+      const layer = this.levelLayers.get(ov.levelId);
+      const localZ = layer ? (layer.lastTargetZ - layer.zOffset) : -1;
+      const roofsMounted = Boolean(layer?._roofsMountedMode);
+      const st = levelReadyState.get(ov.levelId);
+      if (ov.retiring) {
+        if (roofsMounted) {
+          ov.retiring = false;
+          if (ov.roofMesh && !ov.roofMesh.destroyed) {
+            ov.roofMesh.restrictsLight = true;
+            ov.roofMesh.restrictsWeather = true;
+            ov.roofMesh.occlusionMode = CONST.OCCLUSION_MODES.FADE | CONST.OCCLUSION_MODES.RADIAL | CONST.OCCLUSION_MODES.SURFACE;
+            ov.roofMesh.hoverFade = ov.ovSpec?.hoverFade ?? true;
+            ov.roofMesh.updateCanvasTransform?.();
           }
+          if (layer) layer.lastOverlayKey = "";
+          this._markDepthDirty({ syncElev: true });
+          this._occlusionDirty = true;
+        } else {
+          const z4Ready = !layer?.hasPyramid || Boolean(st?.visDesiredReady && st?.hasVisDesiredNonZero) || Boolean(st?.allReadyOpaque) || layer.lastTargetZ <= 0;
+          const spec = ov.ovSpec;
+          const halfDiag = spec ? Math.hypot(spec.w || 0, spec.h || 0) * 0.5 : 0;
+          const offScreen = !spec || (spec.cx + halfDiag < vp.x0 || spec.cx - halfDiag > vp.x1 || spec.cy + halfDiag < vp.y0 || spec.cy - halfDiag > vp.y1);
+          if (z4Ready || offScreen) {
+            retiringOvKeys.push(ovKey);
+          } else {
+            stillActive = true;
+          }
+          continue;
         }
       }
-      return;
+      const isZ6 = localZ >= 6;
+      const canReveal = roofsMounted;
+      const revealOnLowerZ = Boolean(!isZ6 && ov.roofMesh && this._isRoofRevealed(ov.roofMesh, occSurfaces));
+      const a = isZ6 ? (st ? st.finestZ6Alpha : 1.0) : (revealOnLowerZ ? 1.0 : 0.0);
+      if (ov.wallsMesh) {
+        ov.wallsMesh.visible = a > 0.02;
+        if (Math.abs(ov.wallsMesh.unoccludedAlpha - a) > 0.001) {
+          ov.wallsMesh.unoccludedAlpha = a;
+        }
+      }
+      if (ov.roofMesh) {
+        const wantOcc = canReveal
+          ? (CONST.OCCLUSION_MODES.FADE | CONST.OCCLUSION_MODES.RADIAL | CONST.OCCLUSION_MODES.SURFACE)
+          : CONST.OCCLUSION_MODES.NONE;
+        if (ov.roofMesh.occlusionMode !== wantOcc) {
+          ov.roofMesh.occlusionMode = wantOcc;
+          if (!canReveal) {
+            ov.roofMesh.debounceSetOcclusion?.cancel?.();
+            ov.roofMesh.occluded = false;
+          }
+          this._occlusionDirty = true;
+        }
+        ov.roofMesh.hoverFade = canReveal;
+        if (ov.roofMesh.unoccludedAlpha !== 1.0) ov.roofMesh.unoccludedAlpha = 1.0;
+      }
     }
 
+    if (retiringOvKeys.length > 0) {
+      let retiredRoof = false;
+      for (const ovKey of retiringOvKeys) {
+        const ov = this.activeOverlays.get(ovKey);
+        if (!ov) continue;
+        if (ov.roofMesh) this._emit("overlayRetire", { key: ovKey, ov, mesh: ov.roofMesh });
+        if (ov.wallsMesh) this.retireMesh(ov.wallsMesh);
+        if (ov.roofMesh) {
+          this.retireMesh(ov.roofMesh);
+          retiredRoof = true;
+        }
+        this.activeOverlays.delete(ovKey);
+      }
+      if (retiredRoof) {
+        this._markDepthDirty({ syncElev: true });
+        this.syncRoofTokenOcclusion();
+        this.invalidateShowstopperSurfaces();
+      }
+    }
+    return { stillActive, retiredCount: retiringOvKeys.length };
+  },
+
+  _stepIdleVramPrune(isMoving, stillActive, forceCheck = false) {
+    if (isMoving || this.pendingTileMounts.length > 0) return;
+    if (!this._pruneNeeded && !forceCheck && !this.texMgr.needsPrune()) return;
+    if (!this.texMgr.needsPrune()) {
+      this._pruneNeeded = false;
+      return;
+    }
+    const evicted = this.texMgr.prune(this._collectInUseTextures(), 4);
+    if ((evicted === 0 && !stillActive) || !this.texMgr.needsPrune()) {
+      this._pruneNeeded = false;
+    }
+  },
+
+  _stepPyramidTileSwaps(dtMs, isMoving, occSurfaces) {
     const safeDt = (Number.isFinite(dtMs) && dtMs > 0) ? Math.min(dtMs, 250) : 16.6;
     const step = safeDt / CROSSFADE_MS;
     const vp = this.getViewportWorldRect(0.28);
@@ -2013,7 +1917,6 @@ export const pyramidMethods = {
       }
     }
 
-    // Pass 1: inspect readiness of desired tiles per level and channel (background & optional foreground)
     for (const [, e] of this.tilesByKey) {
       if (e.z === 0 || !e.desired || e.isReveal) continue;
       const isFg = e.channel === "fg";
@@ -2031,7 +1934,6 @@ export const pyramidMethods = {
       }
     }
 
-    // Hold z>=5 interior-cutout swap until all visible roofs for that level are mounted so bare interiors never flash on zoom-in!
     for (const layer of this.visibleLevelLayers) {
       const st = levelReadyState.get(layer.level.id);
       if (st && st.visDesiredReady && this._hasPendingVisibleRoofs(layer, visVp)) {
@@ -2040,7 +1942,6 @@ export const pyramidMethods = {
       }
     }
 
-    // Pre-bucket ready tiles by (levelId, channel) in O(M) to avoid O(M^2) inner scans in Pass 2
     const readyVisBuckets = new Map();
     const readyDesBuckets = new Map();
     for (const e of this.tilesByKey.values()) {
@@ -2058,7 +1959,6 @@ export const pyramidMethods = {
       }
     }
 
-    // Pass 2: atomic 1-frame LOD swap once all visible desired tiles are ready (zero double-alpha blending & zero depth flicker!)
     for (const [k, e] of this.tilesByKey) {
       const isFg = e.channel === "fg";
       const st = isFg ? fgReadyState.get(e.levelId) : levelReadyState.get(e.levelId);
@@ -2136,98 +2036,17 @@ export const pyramidMethods = {
       }
     }
 
-    // Hide z=0 base meshes & native Foundry level textures whenever sharper tiles (z > 0) cover the screen
     if (this._syncBaseLayerVisibility(visVp, levelReadyState, fgReadyState)) {
       anyPyramidSwapped = true;
     }
-
-    if (anyPyramidSwapped) {
-      canvas.primary.sortDirty = true;
-    }
+    if (anyPyramidSwapped) canvas.primary.sortDirty = true;
     if (anyBgPyramidSwapped && canvas.masks?.depth) {
       canvas.masks.depth._elevationDirty = true;
       canvas.masks.depth.renderDirty = true;
     }
 
-    const retiringOvKeys = [];
-    for (const [ovKey, ov] of this.activeOverlays) {
-      const layer = this.levelLayers.get(ov.levelId);
-      const localZ = layer ? (layer.lastTargetZ - layer.zOffset) : -1;
-      const roofsMounted = Boolean(layer?._roofsMountedMode);
-      const st = levelReadyState.get(ov.levelId);
-      if (ov.retiring) {
-        if (roofsMounted) {
-          // User zoomed back in before retirement finished — un-retire and restore roof occlusion/light properties
-          ov.retiring = false;
-          if (ov.roofMesh && !ov.roofMesh.destroyed) {
-            ov.roofMesh.restrictsLight = true;
-            ov.roofMesh.restrictsWeather = true;
-            ov.roofMesh.occlusionMode = CONST.OCCLUSION_MODES.FADE | CONST.OCCLUSION_MODES.RADIAL | CONST.OCCLUSION_MODES.SURFACE;
-            ov.roofMesh.hoverFade = ov.ovSpec?.hoverFade ?? true;
-            ov.roofMesh.updateCanvasTransform?.();
-          }
-          if (layer) layer.lastOverlayKey = "";
-          this._markDepthDirty({ syncElev: true });
-          this._occlusionDirty = true;
-        } else {
-          const z4Ready = !layer?.hasPyramid || Boolean(st?.visDesiredReady && st?.hasVisDesiredNonZero) || Boolean(st?.allReadyOpaque) || layer.lastTargetZ <= 0;
-          const spec = ov.ovSpec;
-          const halfDiag = spec ? Math.hypot(spec.w || 0, spec.h || 0) * 0.5 : 0;
-          const offScreen = !spec || (spec.cx + halfDiag < vp.x0 || spec.cx - halfDiag > vp.x1 || spec.cy + halfDiag < vp.y0 || spec.cy - halfDiag > vp.y1);
-          if (z4Ready || offScreen) {
-            retiringOvKeys.push(ovKey);
-          } else {
-            stillActive = true;
-          }
-          continue;
-        }
-      }
-      const isZ6 = localZ >= 6;
-      const canReveal = roofsMounted;
-      const revealOnLowerZ = Boolean(!isZ6 && ov.roofMesh && this._isRoofRevealed(ov.roofMesh, occSurfaces));
-      const a = isZ6 ? (st ? st.finestZ6Alpha : 1.0) : (revealOnLowerZ ? 1.0 : 0.0);
-      if (ov.wallsMesh) {
-        ov.wallsMesh.visible = a > 0.02;
-        if (Math.abs(ov.wallsMesh.unoccludedAlpha - a) > 0.001) {
-          ov.wallsMesh.unoccludedAlpha = a;
-        }
-      }
-      if (ov.roofMesh) {
-        const wantOcc = canReveal
-          ? (CONST.OCCLUSION_MODES.FADE | CONST.OCCLUSION_MODES.RADIAL | CONST.OCCLUSION_MODES.SURFACE)
-          : CONST.OCCLUSION_MODES.NONE;
-        if (ov.roofMesh.occlusionMode !== wantOcc) {
-          ov.roofMesh.occlusionMode = wantOcc;
-          if (!canReveal) {
-            ov.roofMesh.debounceSetOcclusion?.cancel?.();
-            ov.roofMesh.occluded = false;
-          }
-          this._occlusionDirty = true;
-        }
-        ov.roofMesh.hoverFade = canReveal;
-        if (ov.roofMesh.unoccludedAlpha !== 1.0) ov.roofMesh.unoccludedAlpha = 1.0;
-      }
-    }
-
-    if (retiringOvKeys.length > 0) {
-      let retiredRoof = false;
-      for (const ovKey of retiringOvKeys) {
-        const ov = this.activeOverlays.get(ovKey);
-        if (!ov) continue;
-        if (ov.roofMesh) this._emit("overlayRetire", { key: ovKey, ov, mesh: ov.roofMesh });
-        if (ov.wallsMesh) this.retireMesh(ov.wallsMesh);
-        if (ov.roofMesh) {
-          this.retireMesh(ov.roofMesh);
-          retiredRoof = true;
-        }
-        this.activeOverlays.delete(ovKey);
-      }
-      if (retiredRoof) {
-        this._markDepthDirty({ syncElev: true });
-        this.syncRoofTokenOcclusion();
-        this.invalidateShowstopperSurfaces();
-      }
-    }
+    const ovRes = this._stepOverlayLifecycle(levelReadyState, vp, occSurfaces);
+    if (ovRes.stillActive) stillActive = true;
 
     for (const k of toDelete) {
       const e = this.tilesByKey.get(k);
@@ -2236,17 +2055,27 @@ export const pyramidMethods = {
     }
 
     this._tilesDirty = stillActive;
+    this._stepIdleVramPrune(isMoving, stillActive, ovRes.retiredCount > 0 || toDelete.length > 0);
+  },
 
-    // Run incremental VRAM pruning AFTER retired overlays and old LOD tiles have been removed from active maps
-    if (!isMoving && this.pendingTileMounts.length === 0 && (this._pruneNeeded || retiringOvKeys.length > 0 || toDelete.length > 0 || this.texMgr.needsPrune())) {
-      if (!this.texMgr.needsPrune()) {
-        this._pruneNeeded = false;
-      } else {
-        const evicted = this.texMgr.prune(this._collectInUseTextures(), 4);
-        if ((evicted === 0 && !stillActive) || !this.texMgr.needsPrune()) {
-          this._pruneNeeded = false;
-        }
-      }
+  stepCrossfades(dtMs) {
+    if (!this.active || !canvas?.ready) return;
+
+    this.tokenStreamer.step(dtMs);
+    this._stepDynamicLightFades?.(dtMs);
+
+    const occSurfaces = canvas.masks?.occlusion?.occludedSurfaces;
+    this._stepRoofOcclusionAndReveals(occSurfaces);
+
+    const isMoving = this.isActivelyMoving();
+    this._stepPendingMounts(isMoving);
+    this._stepDepthAndIdleMaintenance(isMoving);
+
+    if (!this._tilesDirty) {
+      this._stepIdleVramPrune(isMoving, false, false);
+      return;
     }
+
+    this._stepPyramidTileSwaps(dtMs, isMoving, occSurfaces);
   }
 };

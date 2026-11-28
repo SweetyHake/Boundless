@@ -197,7 +197,12 @@ export async function loadLevelPolysFromDB(worldId, sceneId, levelIds) {
   });
 }
 
-let _clearGen = 0;
+let _globalClearGen = 0;
+const _clearGenByScene = new Map();
+
+function getSceneClearGen(sceneId) {
+  return `${_globalClearGen}:${_clearGenByScene.get(sceneId) || 0}`;
+}
 
 /**
  * Persist computed light shadow polygons per level to IndexedDB and prune old records beyond MAX_LEVEL_RECORDS.
@@ -205,13 +210,14 @@ let _clearGen = 0;
  */
 export async function saveLevelPolysToDB(worldId, sceneId, entriesByLevel, { maxRecords = MAX_LEVEL_RECORDS } = {}) {
   if (!sceneId || !(entriesByLevel instanceof Map) || !entriesByLevel.size) return false;
-  const startGen = _clearGen;
+  const startGen = getSceneClearGen(sceneId);
+  const isStale = () => getSceneClearGen(sceneId) !== startGen;
   const db = await openPolyCacheDB();
-  if (!db || _clearGen !== startGen) return false;
+  if (!db || isStale()) return false;
 
   const now = Date.now();
   const writeOnce = (targetDb) => new Promise((resolve) => {
-    if (_clearGen !== startGen) { resolve({ saved: false, quotaHit: false }); return; }
+    if (isStale()) { resolve({ saved: false, quotaHit: false }); return; }
     let quotaHit = false;
     let settled = false;
     let tx = null;
@@ -236,7 +242,6 @@ export async function saveLevelPolysToDB(worldId, sceneId, entriesByLevel, { max
       }
       tx.oncomplete = () => done({ saved: true, quotaHit: false });
       tx.onerror = (ev) => {
-        // Per W3C IndexedDB spec, during tx.onerror the error lives on ev.target.error while tx.error is still null.
         const err = ev?.target?.error || tx.error;
         try { ev?.preventDefault?.(); } catch {}
         if (err?.name === "QuotaExceededError") {
@@ -266,26 +271,26 @@ export async function saveLevelPolysToDB(worldId, sceneId, entriesByLevel, { max
 
   let { saved, quotaHit } = await writeOnce(db);
 
-  if (quotaHit && _clearGen === startGen) {
+  if (quotaHit && !isStale()) {
     const freshDb = await openPolyCacheDB();
-    if (freshDb && _clearGen === startGen) {
-      const evicted = await _pruneHalfRecords(freshDb);
-      if (evicted > 0 && _clearGen === startGen) {
+    if (freshDb && !isStale()) {
+      const evicted = await _pruneRecords(freshDb, (total) => (total > 0 ? Math.max(1, Math.ceil(total / 2)) : 0));
+      if (evicted > 0 && !isStale()) {
         const retryDb = await openPolyCacheDB();
-        if (retryDb && _clearGen === startGen) {
+        if (retryDb && !isStale()) {
           const retry = await writeOnce(retryDb);
           saved = retry.saved;
         }
       }
     }
-  } else if (saved && maxRecords > 0 && _clearGen === startGen) {
+  } else if (saved && maxRecords > 0 && !isStale()) {
     const freshDb = await openPolyCacheDB();
-    if (freshDb && _clearGen === startGen) await _pruneOldRecords(freshDb, maxRecords);
+    if (freshDb && !isStale()) await _pruneRecords(freshDb, (total) => total - maxRecords);
   }
   return saved;
 }
 
-function _pruneHalfRecords(db) {
+function _pruneRecords(db, calcToDelete) {
   return new Promise((resolve) => {
     let deleted = 0;
     try {
@@ -294,8 +299,7 @@ function _pruneHalfRecords(db) {
       const countReq = store.count();
       countReq.onsuccess = () => {
         try {
-          const total = countReq.result || 0;
-          const toDelete = total > 0 ? Math.max(1, Math.ceil(total / 2)) : 0;
+          const toDelete = calcToDelete(countReq.result || 0);
           if (toDelete <= 0) return;
           const idx = store.index("updatedAt");
           const cursorReq = typeof idx.openKeyCursor === "function" ? idx.openKeyCursor() : idx.openCursor();
@@ -332,57 +336,19 @@ function _pruneHalfRecords(db) {
   });
 }
 
-function _pruneOldRecords(db, maxRecords) {
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      const store = tx.objectStore(STORE_NAME);
-      const countReq = store.count();
-      countReq.onsuccess = () => {
-        try {
-          const excess = (countReq.result || 0) - maxRecords;
-          if (excess <= 0) return;
-          const idx = store.index("updatedAt");
-          let deleted = 0;
-          const cursorReq = typeof idx.openKeyCursor === "function" ? idx.openKeyCursor() : idx.openCursor();
-          cursorReq.onsuccess = () => {
-            try {
-              const cursor = cursorReq.result;
-              if (!cursor || deleted >= excess) return;
-              // W3C IndexedDB: cursor.delete() on a key-only cursor always throws InvalidStateError
-              store.delete(cursor.primaryKey);
-              deleted++;
-              cursor.continue();
-            } catch {}
-          };
-          cursorReq.onerror = (ev) => { try { ev?.preventDefault?.(); } catch {} };
-        } catch {}
-      };
-      countReq.onerror = (ev) => { try { ev?.preventDefault?.(); } catch {} };
-      tx.oncomplete = () => resolve();
-      tx.onerror = (ev) => {
-        const err = ev?.target?.error || tx.error;
-        try { ev?.preventDefault?.(); } catch {}
-        handleDbTxError(err);
-        resolve();
-      };
-      tx.onabort = (ev) => {
-        const err = ev?.target?.error || tx.error;
-        if (err) handleDbTxError(err);
-        resolve();
-      };
-    } catch (err) {
-      handleDbTxError(err);
-      resolve();
-    }
-  });
+function bumpClearGen(sceneId) {
+  if (sceneId) {
+    _clearGenByScene.set(sceneId, (_clearGenByScene.get(sceneId) || 0) + 1);
+  } else {
+    _globalClearGen++;
+  }
 }
 
 /**
  * Clear all persisted light polygon cache entries from IndexedDB (or only those matching `sceneId`, optionally scoped by `worldId`).
  */
 export async function clearPolyCacheDB(sceneId = null, worldId = null) {
-  _clearGen++;
+  bumpClearGen(sceneId);
   const db = await openPolyCacheDB();
   if (!db) return false;
 
@@ -393,7 +359,6 @@ export async function clearPolyCacheDB(sceneId = null, worldId = null) {
       if (!sceneId && !worldId) {
         store.clear();
       } else if (typeof store.openKeyCursor === "function") {
-        // Key-only cursor avoids deserializing megabytes of Float32Array polygons when clearing a scene
         const cursorReq = store.openKeyCursor();
         cursorReq.onsuccess = () => {
           try {
@@ -422,7 +387,7 @@ export async function clearPolyCacheDB(sceneId = null, worldId = null) {
         };
         cursorReq.onerror = (ev) => { try { ev?.preventDefault?.(); } catch {} };
       }
-      tx.oncomplete = () => { _clearGen++; resolve(true); };
+      tx.oncomplete = () => { bumpClearGen(sceneId); resolve(true); };
       tx.onerror = (ev) => {
         const err = ev?.target?.error || tx.error;
         try { ev?.preventDefault?.(); } catch {}

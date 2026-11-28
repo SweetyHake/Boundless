@@ -2,7 +2,7 @@ import { MODULE_ID } from "./utils.mjs";
 
 /**
  * Shared safe method-patching utility and live diagnostics registry
- * for the Boundless zero-config Performance Engine (Foundry VTT v14+).
+ * for the Boundless Performance Engine (Foundry VTT v14+).
  *
  * Uses `libWrapper` when installed and active; falls back cleanly to direct
  * prototype/static wrapping with original-reference tracking when absent.
@@ -14,12 +14,10 @@ export const PERF_CONFIG = {
   // Master switch
   perfEnabled: true,
 
-  // GPU Render Engine (Prime Performance class)
+  // GPU Render Engine
   perfTokenUiBatching: true,
-  perfTokenUiCache: true,
   perfWallSprites: true,
   perfControlIconCache: true,
-  perfLightShaders: true,
   perfLightingScale: "auto", // "auto" | "full" | "balanced" | "performance"
   perfDisableUiBlur: false,
 
@@ -28,7 +26,6 @@ export const PERF_CONFIG = {
   perfDragCoalesce: true,
   perfFogOcclusionThrottle: true,
   perfEnrichCache: true,
-  perfIdleFpsLimit: false,
 
   // Standard Scene Auto-Optimizer
   perfAutoCulling: true,
@@ -39,27 +36,13 @@ export const PERF_CONFIG = {
 export const perfStats = {
   // GPU
   tokenBatchedFrames: 0,
-  tokenLayerCacheHits: 0,
-  tokenLayerCacheBakes: 0,
   tokenCulledUi: 0,
   tokenBarsCached: 0,
   tokenEffectsCached: 0,
   wallSpritesUpdated: 0,
   controlIconsBatched: 0,
-  lightingLayerBatched: 0,
-  lightShadersOptimized: 0,
-  lightingPartialRebuilds: 0,
 
   // CPU
-  flagsDeduped: 0,
-  tokensPruned: 0,
-  notesPruned: 0,
-  losHits: 0,
-  losMisses: 0,
-  cellVisHits: 0,
-  cellVisMisses: 0,
-  cellFogHits: 0,
-  cellFogMisses: 0,
   fogCommitted: 0,
   fogSkipped: 0,
   fogTrailing: 0,
@@ -72,12 +55,7 @@ export const perfStats = {
   occObjSkipped: 0,
   occObjTrailing: 0,
   occlusionGuardSkipped: 0,
-  textSkipped: 0,
-  sweepSkipped: 0,
-  sweepRun: 0,
   geomCacheHits: 0,
-  geomFastBuilds: 0,
-  detFilterSkipped: 0,
   enrichHits: 0,
   enrichMisses: 0,
   dragDestRun: 0,
@@ -85,9 +63,6 @@ export const perfStats = {
   dragDestFlushed: 0,
   measureHits: 0,
   measureRuns: 0,
-  emulatedSkipped: 0,
-  lightFieldsSkipped: 0,
-  idleThrottles: 0,
 
   // Auto-optimizer (standard scenes)
   autoCulledTiles: 0,
@@ -95,8 +70,6 @@ export const perfStats = {
   autoCulledLightMeshes: 0,
   autoCulledDoors: 0,
   autoCulledSounds: 0,
-  lightAnimSkipped: 0,
-  rollValidateHits: 0,
   vramTexturesDisposed: 0,
   vramBytesFreed: 0,
   standardLevelsPrewarmed: 0
@@ -252,7 +225,8 @@ export function wrapFoundryMethod(className, method, wrapperFn, opts = {}) {
 
 /**
  * Wrap a method directly on an object/prototype (for classes not in `foundry.canvas.*` namespaces).
- * Deduplicates by `(targetObj, label || method)` so distinct Boundless patches can safely chain on the same method.
+ * Deduplicates strictly by `(targetObj, dedupKey)` so distinct Boundless patches can safely chain on the same method
+ * without blocking `wrapFoundryMethod` deduplication.
  */
 export function wrapTargetMethod(targetObj, method, label, wrapperFn) {
   if (!targetObj || typeof targetObj[method] !== "function") return null;
@@ -264,7 +238,6 @@ export function wrapTargetMethod(targetObj, method, label, wrapperFn) {
   const dedupKey = label ? `${method}::${label}` : method;
   if (wrappedSet.has(dedupKey)) return { original: targetObj[method], fullPath: label };
   wrappedSet.add(dedupKey);
-  wrappedSet.add(method);
 
   const prev = targetObj[method];
   targetObj[method] = makeDirectWrapper(prev, wrapperFn);
