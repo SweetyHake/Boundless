@@ -114,72 +114,86 @@ const coreDrawPromises = new WeakMap();
  */
 export function installLazyTokenLayerPatch() {
   if (lazyPatchInstalled) return;
-  const TokenLayerCls = foundry.canvas?.layers?.TokenLayer ?? CONFIG.Token?.layerClass;
+  if (typeof globalThis.libWrapper?.register !== "function") return;
+  const TokenLayerCls = foundry.canvas?.layers?.TokenLayer;
   if (!TokenLayerCls?.prototype?.viewedDocuments) return;
 
   if (typeof TokenLayerCls.prototype._draw === "function") {
-    const origLayerDraw = TokenLayerCls.prototype._draw;
-    TokenLayerCls.prototype._draw = async function (...args) {
-      lazyDrawDepth++;
-      try {
-        return await origLayerDraw.apply(this, args);
-      } finally {
-        lazyDrawDepth = Math.max(0, lazyDrawDepth - 1);
-        if (lazyDrawDepth === 0) {
-          const ts = globalThis.Boundless?.tokenStreamer;
-          const scene = this.scene ?? globalThis.canvas?.scene;
-          if (ts?.enabled && scene?.id && ts.sceneId === scene.id) {
-            ts._lastStreamKey = "";
-            ts.impostors?.markVisibilityDirty?.();
-            ts._queueSyncMicrotask?.(true);
+    globalThis.libWrapper.register(
+      MODULE_ID,
+      "foundry.canvas.layers.TokenLayer.prototype._draw",
+      async function (wrapped, ...args) {
+        lazyDrawDepth++;
+        try {
+          return await wrapped(...args);
+        } finally {
+          lazyDrawDepth = Math.max(0, lazyDrawDepth - 1);
+          if (lazyDrawDepth === 0) {
+            const ts = globalThis.Boundless?.tokenStreamer;
+            const scene = this.scene ?? globalThis.canvas?.scene;
+            if (ts?.enabled && scene?.id && ts.sceneId === scene.id) {
+              ts._lastStreamKey = "";
+              ts.impostors?.markVisibilityDirty?.();
+              ts._queueSyncMicrotask?.(true);
+            }
           }
         }
-      }
-    };
+      },
+      "WRAPPER"
+    );
   }
 
-  const origViewed = TokenLayerCls.prototype.viewedDocuments;
-  TokenLayerCls.prototype.viewedDocuments = function* () {
-    const scene = this.scene ?? canvas?.scene;
-    if (lazyDrawDepth <= 0 || !isLazyTokenLayerActiveForScene(scene)) {
-      yield* origViewed.call(this);
-      return;
-    }
-    const viewKey = `${scene.id}::${canvas?.level?.id ?? ""}`;
-    const combatIds = buildCombatTokenIdSet(scene.id);
-    for (const doc of origViewed.call(this)) {
-      if (isAlwaysMountedTokenDoc(doc, combatIds)) {
-        yield doc;
-      } else {
-        lazyFilteredViewKey = viewKey;
+  globalThis.libWrapper.register(
+    MODULE_ID,
+    "foundry.canvas.layers.TokenLayer.prototype.viewedDocuments",
+    function* (wrapped) {
+      const scene = this.scene ?? canvas?.scene;
+      if (lazyDrawDepth <= 0 || !isLazyTokenLayerActiveForScene(scene)) {
+        yield* wrapped();
+        return;
       }
-    }
-  };
-  const TokenCls = foundry.canvas?.placeables?.Token ?? CONFIG.Token?.objectClass;
-  if (TokenCls?.prototype?.draw) {
-    const origDraw = TokenCls.prototype.draw;
-    TokenCls.prototype.draw = function (...args) {
-      coreDrawingCounts.set(this, (coreDrawingCounts.get(this) || 0) + 1);
-      const cleanup = (promiseRef) => {
-        const rem = (coreDrawingCounts.get(this) || 1) - 1;
-        if (rem <= 0) {
-          coreDrawingCounts.delete(this);
-          if (!promiseRef || coreDrawPromises.get(this) === promiseRef) coreDrawPromises.delete(this);
+      const viewKey = `${scene.id}::${canvas?.level?.id ?? ""}`;
+      const combatIds = buildCombatTokenIdSet(scene.id);
+      for (const doc of wrapped()) {
+        if (isAlwaysMountedTokenDoc(doc, combatIds)) {
+          yield doc;
         } else {
-          coreDrawingCounts.set(this, rem);
+          lazyFilteredViewKey = viewKey;
         }
-      };
-      let rawRes;
-      try {
-        rawRes = origDraw.apply(this, args);
-      } catch (err) {
-        cleanup(null);
-        throw err;
       }
-      const p = Promise.resolve(rawRes).finally(() => cleanup(p));
-      coreDrawPromises.set(this, p);
-      return p;
-    };
+    },
+    "WRAPPER"
+  );
+
+  const TokenCls = foundry.canvas?.placeables?.Token;
+  if (TokenCls?.prototype?.draw) {
+    globalThis.libWrapper.register(
+      MODULE_ID,
+      "foundry.canvas.placeables.Token.prototype.draw",
+      function (wrapped, ...args) {
+        coreDrawingCounts.set(this, (coreDrawingCounts.get(this) || 0) + 1);
+        const cleanup = (promiseRef) => {
+          const rem = (coreDrawingCounts.get(this) || 1) - 1;
+          if (rem <= 0) {
+            coreDrawingCounts.delete(this);
+            if (!promiseRef || coreDrawPromises.get(this) === promiseRef) coreDrawPromises.delete(this);
+          } else {
+            coreDrawingCounts.set(this, rem);
+          }
+        };
+        let rawRes;
+        try {
+          rawRes = wrapped(...args);
+        } catch (err) {
+          cleanup(null);
+          throw err;
+        }
+        const p = Promise.resolve(rawRes).finally(() => cleanup(p));
+        coreDrawPromises.set(this, p);
+        return p;
+      },
+      "WRAPPER"
+    );
   }
   lazyPatchInstalled = true;
 }

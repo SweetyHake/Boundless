@@ -183,44 +183,18 @@ export function wrapFoundryMethod(className, method, wrapperFn, opts = {}) {
     return { original, fullPath, viaLibWrapper: existing.via === "libWrapper" };
   }
 
-  const hasLibWrapper = Boolean(globalThis.libWrapper?.register && globalThis.game?.modules?.get?.("lib-wrapper")?.active);
-  if (hasLibWrapper) {
-    try {
-      globalThis.libWrapper.register(MODULE_ID, fullPath, wrapperFn, opts.type || "MIXED");
-      activePatches.set(fullPath, { via: "libWrapper", active: true });
-      return { original, fullPath, viaLibWrapper: true };
-    } catch (err) {
-      // Never direct-monkey-patch over an active libWrapper target (breaks other modules' libWrapper chain)
-      console.warn(`${MODULE_ID} | libWrapper.register failed for ${fullPath}; skipping patch to preserve module compatibility:`, err);
-      return null;
-    }
+  if (typeof globalThis.libWrapper?.register !== "function") {
+    console.error(`${MODULE_ID} | libWrapper is required for ${fullPath}`);
+    return null;
   }
-
-  // Avoid double-wrapping inherited methods already wrapped on a parent prototype in direct-wrap mode
-  if (!Object.prototype.hasOwnProperty.call(targetObj, method)) {
-    let proto = Object.getPrototypeOf(targetObj);
-    while (proto) {
-      if (DIRECT_WRAPPED.get(proto)?.has(method)) {
-        return { original, fullPath, viaLibWrapper: false };
-      }
-      proto = Object.getPrototypeOf(proto);
-    }
+  try {
+    globalThis.libWrapper.register(MODULE_ID, fullPath, wrapperFn, opts.type || "MIXED");
+    activePatches.set(fullPath, { via: "libWrapper", active: true });
+    return { original, fullPath, viaLibWrapper: true };
+  } catch (err) {
+    console.warn(`${MODULE_ID} | libWrapper.register failed for ${fullPath}; skipping patch to preserve module compatibility:`, err);
+    return null;
   }
-
-  let wrappedSet = DIRECT_WRAPPED.get(targetObj);
-  if (!wrappedSet) {
-    wrappedSet = new Set();
-    DIRECT_WRAPPED.set(targetObj, wrappedSet);
-  }
-  if (wrappedSet.has(method)) {
-    return { original, fullPath, viaLibWrapper: false };
-  }
-  wrappedSet.add(method);
-
-  const prev = original;
-  targetObj[method] = makeDirectWrapper(prev, wrapperFn);
-  activePatches.set(fullPath, { via: "direct", active: true });
-  return { original: prev, fullPath, viaLibWrapper: false };
 }
 
 /**

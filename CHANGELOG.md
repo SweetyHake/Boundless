@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.1
+
+- Migrate all core, GPU, selection, and token streaming patches to `libWrapper` and declare `lib-wrapper` as a required dependency
+- Fix map flicker during zoom LOD transitions and indoor light bleeding through roofs at macro zoom
+- Refactor core subsystems and hand off UX features (character pins, camera flight, fog brush, and POI) to Showstopper integration
+
 ## 1.2.0
 
 - Add zero-config performance engine for all Foundry VTT v14 scenes: token UI layer batching, 2x sprite atlas for walls, control icons, doors, D&D 5e map location pins, and token status effects, precomputed Noise/FBM LUT for animated light shaders, CPU perception and drag optimization, standard-scene culling, and idle VRAM cleanup

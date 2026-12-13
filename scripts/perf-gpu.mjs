@@ -505,13 +505,14 @@ function patchDoorControls() {
 let _mapLocPatched = false;
 function patchDnd5eMapLocationIcons() {
   if (_mapLocPatched) return true;
+  if (typeof globalThis.libWrapper?.register !== "function") return false;
   const MapLoc = globalThis.dnd5e?.canvas?.MapLocationControlIcon;
   if (!MapLoc?.prototype?._refresh) return false;
   _mapLocPatched = true;
 
   // Minimal shadow-only optimization: removes per-pin PIXI.BlurFilter(16) FBO pass
   // while leaving all pin geometry (extrude, bg, border, text) untouched by dnd5e.
-  wrapTargetMethod(MapLoc.prototype, "_refresh", "dnd5e.MapLocationControlIcon.prototype._refresh", function (wrapped) {
+  globalThis.libWrapper.register(MODULE_ID, "dnd5e.canvas.MapLocationControlIcon.prototype._refresh", function (wrapped) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfControlIconCache || isPrimePerfActive()) {
       if (this._blShadowSp) this._blShadowSp.visible = false;
       if (this.shadow && this._blOrigShadowFilters !== undefined) {
@@ -546,7 +547,7 @@ function patchDnd5eMapLocationIcons() {
     shSp.width = shSp.height = (r + 10) * (128 / 30);
     shSp.tint = style.shadowColor ?? 0x000000;
     perfStats.controlIconsBatched++;
-  });
+  }, "WRAPPER");
 
   return true;
 }
@@ -917,10 +918,16 @@ function isBarbrawlActive() {
   return Boolean(globalThis.game?.modules?.get?.("barbrawl")?.active);
 }
 
+let _hpBarsPatched = false;
 function patchDnd5eHpBars() {
-  const Token5eCls = globalThis.dnd5e?.canvas?.Token5e ?? globalThis.CONFIG?.Token?.objectClass;
-  if (!Token5eCls?.prototype?._drawHPBar) return false;
-  return Boolean(wrapTargetMethod(Token5eCls.prototype, "_drawHPBar", "Token5e.prototype._drawHPBar", function (wrapped, number, bar, data, ...rest) {
+  if (_hpBarsPatched) return true;
+  if (typeof globalThis.libWrapper?.register !== "function") return false;
+  const targetPath = globalThis.dnd5e?.canvas?.Token5e?.prototype?._drawHPBar
+    ? "dnd5e.canvas.Token5e.prototype._drawHPBar"
+    : (globalThis.CONFIG?.Token?.objectClass?.prototype?._drawHPBar ? "CONFIG.Token.objectClass.prototype._drawHPBar" : null);
+  if (!targetPath) return false;
+  _hpBarsPatched = true;
+  globalThis.libWrapper.register(MODULE_ID, targetPath, function (wrapped, number, bar, data, ...rest) {
     const hp = this.actor?.system?.attributes?.hp;
     const rawMax = Number(hp?.max) || 0;
     const effMax = Number(hp?.effectiveMax ?? hp?.max) || 0;
@@ -947,7 +954,8 @@ function patchDnd5eHpBars() {
       hideBar3SliceSprites(bar);
       return wrapped(number, bar, data, ...rest);
     }
-  }));
+  }, "MIXED");
+  return true;
 }
 
 function patchTokenUiSprites() {

@@ -192,34 +192,42 @@ export class MacroSelectionOverlay {
  */
 export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
   if (patchesInstalled) return;
+  if (typeof globalThis.libWrapper?.register !== "function") return;
   const PlaceablesLayerCls = foundry.canvas?.layers?.PlaceablesLayer;
-  const TokenLayerCls = foundry.canvas?.layers?.TokenLayer ?? CONFIG.Token?.layerClass;
-  const TokenCls = foundry.canvas?.placeables?.Token ?? CONFIG.Token?.objectClass;
-  const PerceptionCls = foundry.canvas?.perception?.PerceptionManager ?? canvas?.perception?.constructor;
+  const TokenLayerCls = foundry.canvas?.layers?.TokenLayer;
+  const TokenCls = foundry.canvas?.placeables?.Token;
+  const PerceptionCls = foundry.canvas?.perception?.PerceptionManager;
   if (!TokenLayerCls?.prototype || !TokenCls?.prototype?.initializeVisionSource) return;
 
-  const origInitVision = TokenCls.prototype.initializeVisionSource;
-  TokenCls.prototype.initializeVisionSource = function (...args) {
-    if (_bulkSelectDepth > 0 && !args[0]?.deleted && globalThis.canvas?.ready && (controller?.active || PERF_CONFIG?.perfEnabled)) {
-      _bulkVisionDirty = true;
-      return;
-    }
-    return origInitVision.apply(this, args);
-  };
-
-  let origPerceptionUpdate = null;
-  if (PerceptionCls?.prototype?.update) {
-    origPerceptionUpdate = PerceptionCls.prototype.update;
-    PerceptionCls.prototype.update = function (flags = {}, ...rest) {
-      if (_bulkSelectDepth > 0 && (controller?.active || PERF_CONFIG?.perfEnabled) && flags && typeof flags === "object") {
-        if (!_bulkPerceptionFlags) _bulkPerceptionFlags = {};
-        for (const [k, v] of Object.entries(flags)) {
-          if (v) _bulkPerceptionFlags[k] = v;
-        }
+  globalThis.libWrapper.register(
+    MODULE_ID,
+    "foundry.canvas.placeables.Token.prototype.initializeVisionSource",
+    function (wrapped, ...args) {
+      if (_bulkSelectDepth > 0 && !args[0]?.deleted && globalThis.canvas?.ready && (controller?.active || PERF_CONFIG?.perfEnabled)) {
+        _bulkVisionDirty = true;
         return;
       }
-      return origPerceptionUpdate.call(this, flags, ...rest);
-    };
+      return wrapped(...args);
+    },
+    "MIXED"
+  );
+
+  if (PerceptionCls?.prototype?.update) {
+    globalThis.libWrapper.register(
+      MODULE_ID,
+      "foundry.canvas.perception.PerceptionManager.prototype.update",
+      function (wrapped, flags = {}, ...rest) {
+        if (_bulkSelectDepth > 0 && (controller?.active || PERF_CONFIG?.perfEnabled) && flags && typeof flags === "object") {
+          if (!_bulkPerceptionFlags) _bulkPerceptionFlags = {};
+          for (const [k, v] of Object.entries(flags)) {
+            if (v) _bulkPerceptionFlags[k] = v;
+          }
+          return;
+        }
+        return wrapped(flags, ...rest);
+      },
+      "MIXED"
+    );
   }
 
   const runBulkOnTokenLayer = (layer, fn) => {
@@ -264,92 +272,100 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
   };
 
   const wrapBulkMethod = (methodName, extraHooks = null) => {
-    const orig = TokenLayerCls.prototype[methodName];
-    if (typeof orig !== "function") return;
-    TokenLayerCls.prototype[methodName] = function (...args) {
-      if (!controller?.active && !PERF_CONFIG?.perfEnabled) return orig.apply(this, args);
-      if (extraHooks?.before) extraHooks.before.call(this, args);
-      const res = runBulkOnTokenLayer(this, () => orig.apply(this, args));
-      if (extraHooks?.after) extraHooks.after.call(this, args, res);
-      return res;
-    };
+    if (typeof TokenLayerCls.prototype[methodName] !== "function") return;
+    globalThis.libWrapper.register(
+      MODULE_ID,
+      `foundry.canvas.layers.TokenLayer.prototype.${methodName}`,
+      function (wrapped, ...args) {
+        if (!controller?.active && !PERF_CONFIG?.perfEnabled) return wrapped(...args);
+        if (extraHooks?.before) extraHooks.before.call(this, args);
+        const res = runBulkOnTokenLayer(this, () => wrapped(...args));
+        if (extraHooks?.after) extraHooks.after.call(this, args, res);
+        return res;
+      },
+      "WRAPPER"
+    );
   };
 
   // 1. Marquee `selectObjects`: support impostors & unmounted TokenDocuments seamlessly at ANY zoom!
   if (typeof TokenLayerCls.prototype.selectObjects === "function") {
-    const origSelectObjects = TokenLayerCls.prototype.selectObjects;
-    TokenLayerCls.prototype.selectObjects = function (...args) {
-      if (!controller?.active && !PERF_CONFIG?.perfEnabled) return origSelectObjects.apply(this, args);
-      let missing = null;
-      const streamer = controller?.tokenStreamer;
-      const callArgs = args.slice();
-      if (controller?.active && streamer?.enabled && this.options?.controllableObjects !== false) {
-        const rect = callArgs[0];
-        if (
-          rect &&
-          Number.isFinite(rect.x) &&
-          Number.isFinite(rect.y) &&
-          Number.isFinite(rect.width) &&
-          Number.isFinite(rect.height) &&
-          rect.width !== 0 &&
-          rect.height !== 0
-        ) {
-          const normRect = (rect.width < 0 || rect.height < 0)
-            ? {
-                ...rect,
-                x: rect.width < 0 ? rect.x + rect.width : rect.x,
-                y: rect.height < 0 ? rect.y + rect.height : rect.y,
-                width: Math.abs(rect.width),
-                height: Math.abs(rect.height)
+    globalThis.libWrapper.register(
+      MODULE_ID,
+      "foundry.canvas.layers.TokenLayer.prototype.selectObjects",
+      function (wrapped, ...args) {
+        if (!controller?.active && !PERF_CONFIG?.perfEnabled) return wrapped(...args);
+        let missing = null;
+        const streamer = controller?.tokenStreamer;
+        const callArgs = args.slice();
+        if (controller?.active && streamer?.enabled && this.options?.controllableObjects !== false) {
+          const rect = callArgs[0];
+          if (
+            rect &&
+            Number.isFinite(rect.x) &&
+            Number.isFinite(rect.y) &&
+            Number.isFinite(rect.width) &&
+            Number.isFinite(rect.height) &&
+            rect.width !== 0 &&
+            rect.height !== 0
+          ) {
+            const normRect = (rect.width < 0 || rect.height < 0)
+              ? {
+                  ...rect,
+                  x: rect.width < 0 ? rect.x + rect.width : rect.x,
+                  y: rect.height < 0 ? rect.y + rect.height : rect.y,
+                  width: Math.abs(rect.width),
+                  height: Math.abs(rect.height)
+                }
+              : rect;
+            callArgs[0] = normRect;
+            streamer.cancelPendingSelection();
+            const docs = streamer.getControllableDocsInRect(normRect);
+            if (docs.length > 0) {
+              const m = streamer.prepareMountedTokensForSelection(docs);
+              if (m.length > 0) missing = m;
+            }
+          }
+        }
+        const res = runBulkOnTokenLayer(this, () => wrapped(...callArgs));
+        if (controller?.active && streamer?.enabled && this.options?.controllableObjects !== false) {
+          if (missing?.length) {
+            const normRect = callArgs[0];
+            const remainingBudget = Math.max(0, MAX_MARQUEE_MATERIALIZE - (this.controlled?.length || 0));
+            const selRect = (normRect && typeof PIXI?.Rectangle === "function")
+              ? new PIXI.Rectangle(normRect.x, normRect.y, normRect.width, normRect.height)
+              : null;
+            if (remainingBudget > 0) {
+              streamer.materializeAndSelect(missing, {
+                releaseOthers: false,
+                maxCount: remainingBudget,
+                selectionRect: selRect,
+                bulkRunner: (fn) => runBulkOnTokenLayer(this, fn)
+              });
+            }
+          }
+          if (!streamer._nativeTokensActive) {
+            queueMicrotask(() => {
+              if (controller.active && streamer.enabled && !streamer._nativeTokensActive) {
+                streamer.scheduleSync(null, true);
               }
-            : rect;
-          callArgs[0] = normRect;
-          streamer.cancelPendingSelection();
-          const docs = streamer.getControllableDocsInRect(normRect);
-          if (docs.length > 0) {
-            const m = streamer.prepareMountedTokensForSelection(docs);
-            if (m.length > 0) missing = m;
-          }
-        }
-      }
-      const res = runBulkOnTokenLayer(this, () => origSelectObjects.apply(this, callArgs));
-      if (controller?.active && streamer?.enabled && this.options?.controllableObjects !== false) {
-        if (missing?.length) {
-          const normRect = callArgs[0];
-          const remainingBudget = Math.max(0, MAX_MARQUEE_MATERIALIZE - (this.controlled?.length || 0));
-          const selRect = (normRect && typeof PIXI?.Rectangle === "function")
-            ? new PIXI.Rectangle(normRect.x, normRect.y, normRect.width, normRect.height)
-            : null;
-          if (remainingBudget > 0) {
-            streamer.materializeAndSelect(missing, {
-              releaseOthers: false,
-              maxCount: remainingBudget,
-              selectionRect: selRect,
-              bulkRunner: (fn) => runBulkOnTokenLayer(this, fn)
             });
+          } else if (controller._roofHiddenTokens?.size) {
+            // Restore roof occlusion on mounted tokens temporarily un-culled by prepareMountedTokensForSelection that were not selected
+            let restoredRoof = false;
+            for (const tok of controller._roofHiddenTokens) {
+              if (tok && !tok.destroyed && !tok.controlled && tok.renderable) {
+                tok.renderable = false;
+                if (tok.mesh && !tok.mesh.destroyed) tok.mesh.renderable = false;
+                restoredRoof = true;
+              }
+            }
+            if (restoredRoof) controller._roofTokenOccDirty = true;
           }
         }
-        if (!streamer._nativeTokensActive) {
-          queueMicrotask(() => {
-            if (controller.active && streamer.enabled && !streamer._nativeTokensActive) {
-              streamer.scheduleSync(null, true);
-            }
-          });
-        } else if (controller._roofHiddenTokens?.size) {
-          // Restore roof occlusion on mounted tokens temporarily un-culled by prepareMountedTokensForSelection that were not selected
-          let restoredRoof = false;
-          for (const tok of controller._roofHiddenTokens) {
-            if (tok && !tok.destroyed && !tok.controlled && tok.renderable) {
-              tok.renderable = false;
-              if (tok.mesh && !tok.mesh.destroyed) tok.mesh.renderable = false;
-              restoredRoof = true;
-            }
-          }
-          if (restoredRoof) controller._roofTokenOccDirty = true;
-        }
-      }
-      return res;
-    };
+        return res;
+      },
+      "WRAPPER"
+    );
   }
 
   // 2. `releaseAll`: cancel pending async selection and smoothly hand macro-zoom tokens back to Impostors
@@ -395,17 +411,19 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
     globalThis.Hooks.on("canvasTearDown", () => { lastSelectAllState = null; });
   }
   if (PlaceablesLayerCls?.prototype?._onSelectAllKey) {
-    const origSelectAllKey = PlaceablesLayerCls.prototype._onSelectAllKey;
-    PlaceablesLayerCls.prototype._onSelectAllKey = function (event) {
-      if (isEditableFocused()) return false;
-      if (!this.options?.controllableObjects || !this.active) {
-        return origSelectAllKey.call(this, event);
-      }
+    globalThis.libWrapper.register(
+      MODULE_ID,
+      "foundry.canvas.layers.PlaceablesLayer.prototype._onSelectAllKey",
+      function (wrapped, event) {
+        if (isEditableFocused()) return false;
+        if (!this.options?.controllableObjects || !this.active) {
+          return wrapped(event);
+        }
 
-      const isBoundless = Boolean(controller?.active);
-      if (!isBoundless && !PERF_CONFIG?.perfEnabled) {
-        return origSelectAllKey.call(this, event);
-      }
+        const isBoundless = Boolean(controller?.active);
+        if (!isBoundless && !PERF_CONFIG?.perfEnabled) {
+          return wrapped(event);
+        }
       const layerName = this.options?.name || this.constructor?.name || "";
       const levelId = `${canvas?.scene?.id || ""}:${canvas?.level?.id || ""}`;
       const nowMs = performance.now();
@@ -540,14 +558,18 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
         }
       }
 
-      return origSelectAllKey.call(this, event);
-    };
+      return wrapped(event);
+      },
+      "MIXED"
+    );
   }
 
   // 5. Click & double-click directly on GPU Token Impostors at macro/orbital zoom
   if (typeof TokenLayerCls.prototype._onClickLeft === "function") {
-    const origClickLeft = TokenLayerCls.prototype._onClickLeft;
-    TokenLayerCls.prototype._onClickLeft = function (event) {
+    globalThis.libWrapper.register(
+      MODULE_ID,
+      "foundry.canvas.layers.TokenLayer.prototype._onClickLeft",
+      function (wrapped, event) {
       const streamer = controller?.tokenStreamer;
       if (
         this.active &&
@@ -607,13 +629,17 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
           }
         }
       }
-      return origClickLeft.call(this, event);
-    };
+      return wrapped(event);
+      },
+      "MIXED"
+    );
   }
 
   if (typeof TokenLayerCls.prototype._onClickLeft2 === "function") {
-    const origClickLeft2 = TokenLayerCls.prototype._onClickLeft2;
-    TokenLayerCls.prototype._onClickLeft2 = function (event) {
+    globalThis.libWrapper.register(
+      MODULE_ID,
+      "foundry.canvas.layers.TokenLayer.prototype._onClickLeft2",
+      function (wrapped, event) {
       const streamer = controller?.tokenStreamer;
       if (
         this.active &&
@@ -669,14 +695,18 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
           }
         }
       }
-      return origClickLeft2.call(this, event);
-    };
+      return wrapped(event);
+      },
+      "MIXED"
+    );
   }
 
   // Right-click on macro-zoom impostor opens native Token HUD cleanly
   if (typeof TokenLayerCls.prototype._onClickRight === "function") {
-    const origClickRight = TokenLayerCls.prototype._onClickRight;
-    TokenLayerCls.prototype._onClickRight = function (event) {
+    globalThis.libWrapper.register(
+      MODULE_ID,
+      "foundry.canvas.layers.TokenLayer.prototype._onClickRight",
+      function (wrapped, event) {
       const streamer = controller?.tokenStreamer;
       if (
         this.active &&
@@ -715,8 +745,10 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
           }
         }
       }
-      return origClickRight.call(this, event);
-    };
+      return wrapped(event);
+      },
+      "MIXED"
+    );
   }
 
   patchesInstalled = true;
