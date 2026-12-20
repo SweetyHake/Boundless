@@ -19,10 +19,107 @@ import {
  */
 
 let _cpuInstalled = false;
+let _enrichObserver = null;
+let _panDeferrer = null;
+
+export function setEnrichObserver(fn) {
+  _enrichObserver = typeof fn === "function" ? fn : null;
+}
+
+export function createPanHoverDeferrer({
+  isEnabled = () => Boolean(PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && PERF_CONFIG.perfPanDeferHover),
+  restoreDelayMs = 150,
+  getView = () => globalThis.canvas?.app?.view ?? null,
+  isCanvasReady = () => Boolean(globalThis.canvas?.ready),
+  triggerEmulateMove = () => globalThis.foundry?.canvas?.interaction?.MouseInteractionManager?.emulateMoveEvent?.(),
+  onDefer = () => { perfStats.panHoverDeferred++; }
+} = {}) {
+  let moving = false;
+  let leftDown = false;
+  let timerId = null;
+  let view = null;
+
+  const finish = (refreshHover = true) => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    const wasMoving = moving;
+    const prevView = view;
+    moving = false;
+    view = null;
+    if (wasMoving && refreshHover && isCanvasReady() && getView() === prevView) {
+      try { triggerEmulateMove(); } catch {}
+    }
+  };
+
+  return {
+    onPan() {
+      if (!isEnabled() || !isCanvasReady() || leftDown) return;
+      if (!moving) {
+        moving = true;
+        view = getView();
+      }
+      if (timerId !== null) clearTimeout(timerId);
+      timerId = setTimeout(() => finish(true), restoreDelayMs);
+    },
+    onPointerDown(event) {
+      if (event?.button === 0) leftDown = true;
+      finish(true);
+    },
+    onPointerUp(event) {
+      if (event?.button === 0) leftDown = false;
+    },
+    onPointerCancel() {
+      leftDown = false;
+      finish(true);
+    },
+    onBlur() {
+      leftDown = false;
+      finish(true);
+    },
+    onTearDown() {
+      finish(false);
+    },
+    shouldDefer() {
+      if (!moving || leftDown || !isEnabled()) return false;
+      onDefer();
+      return true;
+    },
+    isMoving: () => moving,
+    finish
+  };
+}
+
+function installPanDeferHover() {
+  if (_panDeferrer) return;
+  const deferrer = createPanHoverDeferrer();
+  const reg = wrapFoundryMethod("MouseInteractionManager", "emulateMoveEvent", function (wrapped, ...args) {
+    if (deferrer.shouldDefer()) return;
+    return wrapped(...args);
+  }, { key: "cpu:panDeferHover", type: "MIXED", staticOnly: true });
+  if (!reg) return;
+  _panDeferrer = deferrer;
+
+  Hooks.on("canvasPan", () => deferrer.onPan());
+  Hooks.on("canvasTearDown", () => deferrer.onTearDown());
+  if (typeof globalThis.window?.addEventListener === "function") {
+    window.addEventListener("pointerdown", (e) => deferrer.onPointerDown(e), { capture: true, passive: true });
+    window.addEventListener("pointerup", (e) => deferrer.onPointerUp(e), { capture: true, passive: true });
+    window.addEventListener("pointercancel", () => deferrer.onPointerCancel(), { capture: true, passive: true });
+    window.addEventListener("blur", () => deferrer.onBlur());
+  }
+}
 
 let _exploredVer = 0;
 const _enrichCache = new Map();
+let _enrichGen = 0;
 const _fogGuardSnap = new Map();
+
+function clearEnrichCache() {
+  _enrichGen++;
+  _enrichCache.clear();
+}
 let _measureCaches = new WeakMap();
 
 let _visGuardToken = null;
@@ -328,21 +425,29 @@ const _occObjThrottle = makeTickerThrottle(
 );
 
 function patchFogAndOcclusion() {
-  const regFog = wrapFoundryMethod("FogManager", "commit", _fogThrottle.wrapper);
+  const regFog = wrapFoundryMethod("FogManager", "commit", _fogThrottle.wrapper, {
+    key: "cpu:fogCommitThrottle",
+    type: "MIXED"
+  });
 
-  const regSave = wrapFoundryMethod("FogManager", "save", function (wrapped, ...args) {
+  const regSave = wrapFoundryMethod("FogManager", "save", function () {
     if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfFogOcclusionThrottle && _fogThrottle.isDirty()) {
       try {
         if (_fogThrottle.flush(this)) perfStats.fogSaveFlushed++;
       } catch {}
     }
-    return wrapped(...args);
-  }, { type: "WRAPPER" });
+  }, { key: "cpu:fogSaveFlush", type: "LISTENER" });
 
-  const regOcc1 = wrapFoundryMethod("CanvasOcclusionMask", "_updateOcclusionMask", _occMaskThrottle.wrapper);
-  const regOcc2 = wrapFoundryMethod("CanvasOcclusionMask", "_updateOccludedObjects", _occObjThrottle.wrapper);
+  const regOcc1 = wrapFoundryMethod("CanvasOcclusionMask", "_updateOcclusionMask", _occMaskThrottle.wrapper, {
+    key: "cpu:occMaskThrottle",
+    type: "MIXED"
+  });
+  const regOcc2 = wrapFoundryMethod("CanvasOcclusionMask", "_updateOccludedObjects", _occObjThrottle.wrapper, {
+    key: "cpu:occObjThrottle",
+    type: "MIXED"
+  });
 
-  const regPerc = wrapFoundryMethod("PerceptionManager", "update", function (wrapped, flags) {
+  const regPerc = wrapFoundryMethod("PerceptionManager", "update", function (wrapped, flags, ...rest) {
     if (
       PERF_CONFIG.perfEnabled &&
       PERF_CONFIG.perfFogOcclusionThrottle &&
@@ -355,8 +460,8 @@ function patchFogAndOcclusion() {
       perfStats.occlusionGuardSkipped++;
       return;
     }
-    return wrapped(flags);
-  });
+    return wrapped(flags, ...rest);
+  }, { key: "cpu:occlusionGuard", type: "MIXED", priority: 10, perfMode: "FAST" });
 
   const regVis = wrapFoundryMethod("Token", "_refreshVisibility", function (wrapped) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfFogOcclusionThrottle) return wrapped();
@@ -369,7 +474,7 @@ function patchFogAndOcclusion() {
       _visGuardToken = prevToken;
       _visGuardWasVisible = prevWasVisible;
     }
-  }, { type: "WRAPPER" });
+  }, { key: "cpu:visibilityGuard", type: "WRAPPER", perfMode: "FAST" });
 
   return [Boolean(regFog), Boolean(regSave), Boolean(regOcc1), Boolean(regOcc2), Boolean(regPerc), Boolean(regVis)];
 }
@@ -392,6 +497,10 @@ function clearDragPending() {
   _dragQ.pending = null;
 }
 
+let _flushingDragDest = false;
+let _activeMoveDestRef = null;
+let _moveCalledDest = false;
+
 function flushDragDestination(forceSync = false, overrideEvent = null) {
   if (_dragQ.timerId !== null && forceSync) {
     clearTimeout(_dragQ.timerId);
@@ -401,25 +510,64 @@ function flushDragDestination(forceSync = false, overrideEvent = null) {
   if (!pending) return;
   _dragQ.pending = null;
   _dragQ.last = performance.now();
-  const { token, point, snap } = pending;
+  const { token, point, snap, options } = pending;
   if (!token || token.destroyed || !globalThis.canvas?.ready) return;
   if (token.layer?._draggedToken && token.layer._draggedToken !== token) return;
   if (!token.mouseInteractionManager?.interactionData?.contexts) return;
   const ovDest = overrideEvent?.interactionData?.destination;
   const finalPoint = (Number.isFinite(ovDest?.x) && Number.isFinite(ovDest?.y)) ? { x: ovDest.x, y: ovDest.y } : point;
   const finalSnap = overrideEvent ? !overrideEvent.shiftKey : snap;
+  const finalOpts = options ? { ...options, snap: finalSnap } : { snap: finalSnap };
   perfStats.dragDestFlushed++;
   const t0 = performance.now();
-  try { token._updateDragDestination(finalPoint, { snap: finalSnap }); }
+  _flushingDragDest = true;
+  try { token._updateDragDestination(finalPoint, finalOpts); }
   catch (err) { console.error(`${MODULE_ID} | drag flush error:`, err); }
+  finally { _flushingDragDest = false; }
   _dragRecalcMs = performance.now() - t0;
 }
 
 function patchDragAndMovement() {
-  const okMove = wrapFoundryMethod("Token", "_onDragLeftMove", function (wrapped, event) {
-    const dest = event?.interactionData?.destination;
-    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfDragCoalesce || !Number.isFinite(dest?.x) || !Number.isFinite(dest?.y)) {
-      return wrapped(event);
+  // Track native `_onDragLeftMove` calls via a non-conflicting WRAPPER so we:
+  //  1. Coalesce ONLY core pointer-move `_updateDragDestination(event.interactionData.destination, ...)`,
+  //     never throttling programmatic calls (e.g. Showstopper drag-attack `plan.center`).
+  //  2. Cancel any stale queued drag timer if a MIXED drag-move module (e.g. Showstopper target lock)
+  //     intercepted `_onDragLeftMove` without invoking core `_updateDragDestination`.
+  wrapFoundryMethod("Token", "_onDragLeftMove", function (wrapped, event, ...rest) {
+    const prevDestRef = _activeMoveDestRef;
+    const prevCalled = _moveCalledDest;
+    _activeMoveDestRef = event?.interactionData?.destination ?? null;
+    _moveCalledDest = false;
+    try {
+      return wrapped(event, ...rest);
+    } finally {
+      if (!_moveCalledDest && _dragQ.pending && _dragQ.pending.token === this) {
+        clearDragPending();
+      }
+      _activeMoveDestRef = prevDestRef;
+      _moveCalledDest = prevCalled;
+    }
+  }, { key: "cpu:dragMoveTrack", type: "WRAPPER", perfMode: "FAST" });
+
+  // Coalesce `_updateDragDestination` rather than `_onDragLeftMove` so edge-panning
+  // and third-party drag hooks (e.g. Showstopper drag-attack) always run without conflict.
+  const okMove = wrapFoundryMethod("Token", "_updateDragDestination", function (wrapped, point, options = {}) {
+    const isNativeMoveCall = Boolean(_activeMoveDestRef && point === _activeMoveDestRef);
+    if (isNativeMoveCall) _moveCalledDest = true;
+
+    if (
+      _flushingDragDest ||
+      !isNativeMoveCall ||
+      !PERF_CONFIG.perfEnabled ||
+      !PERF_CONFIG.perfDragCoalesce ||
+      !Number.isFinite(point?.x) ||
+      !Number.isFinite(point?.y)
+    ) {
+      // Programmatic `_updateDragDestination` (e.g. Showstopper approach cell) supersedes any pending timer.
+      if (!_flushingDragDest && _dragQ.pending && _dragQ.pending.token === this) {
+        clearDragPending();
+      }
+      return wrapped(point, options);
     }
 
     const ms = getDragWindowMs();
@@ -430,13 +578,17 @@ function patchDragAndMovement() {
       clearDragPending();
       perfStats.dragDestRun++;
       const t0 = performance.now();
-      const res = wrapped(event);
+      const res = wrapped(point, options);
       _dragRecalcMs = performance.now() - t0;
       return res;
     }
 
-    try { canvas._onDragCanvasPan(event); } catch {}
-    _dragQ.pending = { token: this, point: { x: dest.x, y: dest.y }, snap: !event.shiftKey };
+    _dragQ.pending = {
+      token: this,
+      point: { x: point.x, y: point.y },
+      snap: Boolean(options?.snap),
+      options: options && typeof options === "object" ? { ...options } : null
+    };
     perfStats.dragDestSkipped++;
     if (_dragQ.timerId === null) {
       const delay = Math.max(1, Math.ceil(ms - elapsed));
@@ -445,38 +597,34 @@ function patchDragAndMovement() {
         flushDragDestination(false);
       }, delay);
     }
-  });
+  }, { key: "cpu:dragDestCoalesce", type: "MIXED" });
 
-  const okDrop = wrapFoundryMethod("Token", "_onDragLeftDrop", function (wrapped, event, ...rest) {
+  // Use LISTENER for pre-flush/cleanup hooks so Boundless always runs BEFORE any
+  // WRAPPER/MIXED module (e.g. Showstopper, multi-token-edit) with zero conflict risk.
+  const okDrop = wrapFoundryMethod("Token", "_onDragLeftDrop", function (event) {
     flushDragDestination(true, event);
-    return wrapped(event, ...rest);
-  }, { type: "WRAPPER" });
+  }, { key: "cpu:dragDropFlush", type: "LISTENER" });
 
-  const okWaypoint = wrapFoundryMethod("Token", "_addDragWaypoint", function (wrapped, ...args) {
+  const okWaypoint = wrapFoundryMethod("Token", "_addDragWaypoint", function () {
     flushDragDestination(true);
-    return wrapped(...args);
-  }, { type: "WRAPPER" });
+  }, { key: "cpu:dragWaypointFlush", type: "LISTENER" });
 
-  const okDragClick = wrapFoundryMethod("Token", "_onDragClickLeft", function (wrapped, event, ...rest) {
+  const okDragClick = wrapFoundryMethod("Token", "_onDragClickLeft", function (event) {
     flushDragDestination(true, event);
-    return wrapped(event, ...rest);
-  }, { type: "WRAPPER" });
+  }, { key: "cpu:dragClickFlush", type: "LISTENER" });
 
-  const okRemoveWp = wrapFoundryMethod("Token", "_removeDragWaypoint", function (wrapped, ...args) {
+  const okRemoveWp = wrapFoundryMethod("Token", "_removeDragWaypoint", function () {
     flushDragDestination(true);
-    return wrapped(...args);
-  }, { type: "WRAPPER" });
+  }, { key: "cpu:dragRemoveWpFlush", type: "LISTENER" });
 
-  const okElev = wrapFoundryMethod("Token", "_changeDragElevation", function (wrapped, ...args) {
+  const okElev = wrapFoundryMethod("Token", "_changeDragElevation", function () {
     flushDragDestination(true);
-    return wrapped(...args);
-  }, { type: "WRAPPER" });
+  }, { key: "cpu:dragElevFlush", type: "LISTENER" });
 
-  const okFinal = wrapFoundryMethod("Token", "_finalizeDragLeft", function (wrapped, ...args) {
+  const okFinal = wrapFoundryMethod("Token", "_finalizeDragLeft", function () {
     clearDragPending();
     _dragRecalcMs = 0;
-    return wrapped(...args);
-  }, { type: "WRAPPER" });
+  }, { key: "cpu:dragFinalizeCleanup", type: "LISTENER" });
 
   const okMeasure = wrapFoundryMethod("Token", "measureMovementPath", function (wrapped, waypoints, options = {}) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfDragCoalesce || !Array.isArray(waypoints) || waypoints.length < 2) {
@@ -502,7 +650,7 @@ function patchDragAndMovement() {
     if (cache.size >= 4) cache.delete(cache.keys().next().value);
     cache.set(key, cloneMeasureResult(res));
     return res;
-  });
+  }, { key: "cpu:measurePathCache", type: "MIXED" });
 
   return [Boolean(okMove), Boolean(okDrop), Boolean(okWaypoint), Boolean(okDragClick), Boolean(okRemoveWp), Boolean(okElev), Boolean(okFinal), Boolean(okMeasure)];
 }
@@ -560,20 +708,36 @@ function patchGeometryAndEnrichCaches() {
   };
 
   const okGeoms = ["PointLightSource", "PointDarknessSource", "PointVisionSource"].map((cls) =>
-    Boolean(wrapFoundryMethod(cls, "_updateGeometry", exactGeomCacheWrapper))
+    Boolean(wrapFoundryMethod(cls, "_updateGeometry", exactGeomCacheWrapper, {
+      key: `cpu:geomCache:${cls}`,
+      type: "MIXED"
+    }))
   );
 
   const okEnrich = wrapFoundryMethod("TextEditor", "enrichHTML", function (wrapped, content, options = {}) {
+    const observe = _enrichObserver;
+    const tStart = observe ? performance.now() : 0;
+    const wrapObserved = (result) => {
+      if (!observe) return result;
+      if (result?.then) {
+        return result.finally(() => {
+          try { observe(tStart, performance.now()); } catch {}
+        });
+      }
+      try { observe(tStart, performance.now()); } catch {}
+      return result;
+    };
+
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfEnrichCache || options?.rollData || typeof content !== "string") {
-      return wrapped(content, options);
+      return wrapObserved(wrapped(content, options));
     }
     const o = options ?? {};
-    if (o.relativeTo && !o.relativeTo.uuid) return wrapped(content, options);
-    if (o.rolls !== false && /\[\[(?!\/)/.test(content)) return wrapped(content, options);
-    if (o.custom !== false && o.relativeTo && (content.includes("[[") || content.includes("&Reference"))) return wrapped(content, options);
-    if (o.embeds !== false && content.includes("@Embed[")) return wrapped(content, options);
+    if (o.relativeTo && !o.relativeTo.uuid) return wrapObserved(wrapped(content, options));
+    if (o.rolls !== false && /\[\[(?!\/)/.test(content)) return wrapObserved(wrapped(content, options));
+    if (o.custom !== false && o.relativeTo && (content.includes("[[") || content.includes("&Reference"))) return wrapObserved(wrapped(content, options));
+    if (o.embeds !== false && content.includes("@Embed[")) return wrapObserved(wrapped(content, options));
     for (const k in o) {
-      if (!_enrichAllowedKeys.has(k)) return wrapped(content, options);
+      if (!_enrichAllowedKeys.has(k)) return wrapObserved(wrapped(content, options));
     }
     const b = (v, def) => ((v ?? def) ? 1 : 0);
     const key = `${content}|s${b(o.secrets, false)}|d${b(o.documents, true)}`
@@ -583,18 +747,20 @@ function patchGeometryAndEnrichCaches() {
     if (hit !== undefined) {
       perfStats.enrichHits++;
       if (_enrichCache.size > 1) { _enrichCache.delete(key); _enrichCache.set(key, hit); }
-      return Promise.resolve(hit);
+      return wrapObserved(Promise.resolve(hit));
     }
     perfStats.enrichMisses++;
+    const gen = _enrichGen;
     const res = wrapped(content, options);
     const store = (val) => {
+      if (gen !== _enrichGen) return;
       if (_enrichCache.size >= 800) _enrichCache.delete(_enrichCache.keys().next().value);
       _enrichCache.set(key, val);
     };
     if (res?.then) res.then(store, () => {});
     else store(res);
-    return res;
-  }, { staticOnly: true });
+    return wrapObserved(res);
+  }, { key: "cpu:enrichCache", type: "MIXED", staticOnly: true });
 
   return [...okGeoms, Boolean(okEnrich)];
 }
@@ -631,7 +797,7 @@ export function resetCpuCaches({ flushPending = false } = {}) {
     _occObjThrottle.flushIfDirty();
   }
   _exploredVer++;
-  _enrichCache.clear();
+  clearEnrichCache();
   _measureCaches = new WeakMap();
   _fogGuardSnap.clear();
   _dragQ.last = 0;
@@ -639,6 +805,7 @@ export function resetCpuCaches({ flushPending = false } = {}) {
   _fogThrottle.reset();
   _occMaskThrottle.reset();
   _occObjThrottle.reset();
+  _panDeferrer?.finish(false);
 }
 
 export function installCpuPerfEngine() {
@@ -646,6 +813,7 @@ export function installCpuPerfEngine() {
   _cpuInstalled = true;
 
   if (globalThis.game?.settings?.get?.("core", "noCanvas")) return;
+  installPanDeferHover();
   if (isAgPerfCoreActive()) {
     console.info(`${MODULE_ID} | AG Perf Core detected; yielding overlapping CPU perception patches.`);
     return;
@@ -676,10 +844,10 @@ export function installCpuPerfEngine() {
   }
   Hooks.on("updateActor", (_doc, changes) => {
     if (changes && ("name" in changes || "img" in changes || "ownership" in changes)) {
-      _enrichCache.clear();
+      clearEnrichCache();
     }
   });
   for (const h of ["createActor", "deleteActor", "createItem", "updateItem", "deleteItem", "createActiveEffect", "updateActiveEffect", "deleteActiveEffect", "createJournalEntry", "updateJournalEntry", "deleteJournalEntry", "createJournalEntryPage", "updateJournalEntryPage", "deleteJournalEntryPage", "createScene", "updateScene", "deleteScene", "createMacro", "updateMacro", "deleteMacro", "createRollTable", "updateRollTable", "deleteRollTable", "updateUser"]) {
-    Hooks.on(h, () => { _enrichCache.clear(); });
+    Hooks.on(h, () => { clearEnrichCache(); });
   }
 }

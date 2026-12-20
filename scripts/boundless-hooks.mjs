@@ -4,17 +4,21 @@ import { PERF_CONFIG } from "./perf-patcher.mjs";
 import { installGpuPerfEngine, refreshGpuPerfSettings } from "./perf-gpu.mjs";
 import { installCpuPerfEngine, resetCpuCaches } from "./perf-cpu.mjs";
 import { installAutoPerfEngine, updateStandardSceneCulling, restoreAllStandardCulling, cancelAutoPerfTimers } from "./perf-auto.mjs";
+import { installAdaptiveFpsEngine, refreshAdaptiveFps } from "./perf-fps.mjs";
+import { installSheetPerfEngine, refreshSheetPerfSettings } from "./perf-sheets.mjs";
+import { installLazyChatEngine, refreshLazyChatSettings } from "./perf-chat.mjs";
+import { installUiPerfEngine, refreshUiPerfSettings } from "./perf-ui.mjs";
+import { installWebpUploadEngine } from "./perf-webp-upload.mjs";
 import { MAX_LOS_RADIUS_PX } from "./boundless-lighting.mjs";
 import { MODULE_ID } from "./utils.mjs";
+import { registerWrapper } from "./wrapper.mjs";
 
 let losPatchInstalled = false;
 export function installLosHorizonPatch() {
   if (losPatchInstalled) return;
-  if (typeof globalThis.libWrapper?.register !== "function") return;
   const PVS = foundry.canvas?.sources?.PointVisionSource;
   if (!PVS?.prototype?._getPolygonConfiguration) return;
-  globalThis.libWrapper.register(
-    MODULE_ID,
+  const reg = registerWrapper(
     "foundry.canvas.sources.PointVisionSource.prototype._getPolygonConfiguration",
     function (wrapped, ...args) {
       const cfg = wrapped(...args);
@@ -33,9 +37,9 @@ export function installLosHorizonPatch() {
       }
       return cfg;
     },
-    "WRAPPER"
+    { key: "core:losHorizon", type: "WRAPPER" }
   );
-  losPatchInstalled = true;
+  if (reg) losPatchInstalled = true;
 }
 
 export function installBulkSelectionPatch(controller) {
@@ -52,14 +56,12 @@ let hoverFadeHitTestPatchInstalled = false;
 let _inHoverFadeHitTest = false;
 export function installHoverFadeHitTestPatch(controller) {
   if (hoverFadeHitTestPatchInstalled) return;
-  if (typeof globalThis.libWrapper?.register !== "function") return;
   const PCG = foundry.canvas?.groups?.PrimaryCanvasGroup;
   const PSM = foundry.canvas?.primary?.PrimarySpriteMesh;
   if (!PCG?.prototype?._onMouseMove || !PSM?.prototype?.containsCanvasPoint) return;
 
   let _hasActiveHoverFade = false;
-  globalThis.libWrapper.register(
-    MODULE_ID,
+  const regMove = registerWrapper(
     "foundry.canvas.groups.PrimaryCanvasGroup.prototype._onMouseMove",
     function (wrapped, currentPos, hasMouseMoved, ...rest) {
       if (!controller?.active && !PERF_CONFIG.perfEnabled) {
@@ -111,11 +113,10 @@ export function installHoverFadeHitTestPatch(controller) {
         _inHoverFadeHitTest = false;
       }
     },
-    "MIXED"
+    { key: "core:hoverFadeMouseMove", type: "MIXED", perfMode: "FAST" }
   );
 
-  globalThis.libWrapper.register(
-    MODULE_ID,
+  const regContains = registerWrapper(
     "foundry.canvas.primary.PrimarySpriteMesh.prototype.containsCanvasPoint",
     function (wrapped, ...args) {
       if (_inHoverFadeHitTest) {
@@ -135,10 +136,15 @@ export function installHoverFadeHitTestPatch(controller) {
       }
       return wrapped(...args);
     },
-    "MIXED"
+    { key: "core:hoverFadeContainsPoint", type: "MIXED", perfMode: "FAST" }
   );
 
-  hoverFadeHitTestPatchInstalled = true;
+  if (regMove && regContains) {
+    hoverFadeHitTestPatchInstalled = true;
+  } else {
+    regMove?.unregister?.();
+    regContains?.unregister?.();
+  }
 }
 
 export function syncPerfConfigFromSettings() {
@@ -162,6 +168,14 @@ export function syncPerfConfigFromSettings() {
   PERF_CONFIG.perfDragCoalesce = cpu;
   PERF_CONFIG.perfFogOcclusionThrottle = cpu;
   PERF_CONFIG.perfEnrichCache = cpu;
+  PERF_CONFIG.perfPanDeferHover = cpu;
+  PERF_CONFIG.perfAdaptiveFps = Boolean(read("perfAdaptiveFps", true));
+  PERF_CONFIG.perfMaxFps = Math.max(0, Math.min(240, Math.round(Number(read("perfMaxFps", 0)) || 0)));
+  PERF_CONFIG.perfSheetRenderMerge = Boolean(read("perfSheetRenderMerge", true));
+  PERF_CONFIG.perfLazyChat = Boolean(read("perfLazyChat", true));
+  PERF_CONFIG.perfDragResize = Boolean(read("perfDragResize", true));
+  PERF_CONFIG.perfReduceUiEffects = Boolean(read("perfReduceUiEffects", false));
+  PERF_CONFIG.perfWebpUpload = Boolean(read("perfWebpUpload", false));
   PERF_CONFIG.perfAutoCulling = auto;
   PERF_CONFIG.perfVramCleanup = auto;
   PERF_CONFIG.perfIdleLevelPrewarm = auto;
@@ -174,6 +188,10 @@ export function registerBoundlessHooks(controller) {
         syncPerfConfigFromSettings();
         resetCpuCaches({ flushPending: true });
         refreshGpuPerfSettings();
+        refreshAdaptiveFps();
+        refreshSheetPerfSettings();
+        refreshLazyChatSettings();
+        refreshUiPerfSettings();
         if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfIdleLevelPrewarm) {
           controller._cancelIdleLevelPrewarm?.();
         }
@@ -254,6 +272,70 @@ export function registerBoundlessHooks(controller) {
         default: false,
         onChange: onPerfChange
       });
+      game.settings.register(MODULE_ID, "perfAdaptiveFps", {
+        name: "BOUNDLESS.Perf.AdaptiveFps",
+        hint: "BOUNDLESS.Perf.AdaptiveFpsHint",
+        scope: "client",
+        config: true,
+        type: Boolean,
+        default: true,
+        onChange: onPerfChange
+      });
+      game.settings.register(MODULE_ID, "perfMaxFps", {
+        name: "BOUNDLESS.Perf.MaxFps",
+        hint: "BOUNDLESS.Perf.MaxFpsHint",
+        scope: "client",
+        config: true,
+        type: Number,
+        range: { min: 0, max: 240, step: 1 },
+        default: 0,
+        onChange: onPerfChange
+      });
+      game.settings.register(MODULE_ID, "perfSheetRenderMerge", {
+        name: "BOUNDLESS.Perf.SheetRenderMerge",
+        hint: "BOUNDLESS.Perf.SheetRenderMergeHint",
+        scope: "client",
+        config: true,
+        type: Boolean,
+        default: true,
+        onChange: onPerfChange
+      });
+      game.settings.register(MODULE_ID, "perfLazyChat", {
+        name: "BOUNDLESS.Perf.LazyChat",
+        hint: "BOUNDLESS.Perf.LazyChatHint",
+        scope: "client",
+        config: true,
+        type: Boolean,
+        default: true,
+        onChange: onPerfChange
+      });
+      game.settings.register(MODULE_ID, "perfDragResize", {
+        name: "BOUNDLESS.Perf.DragResize",
+        hint: "BOUNDLESS.Perf.DragResizeHint",
+        scope: "client",
+        config: true,
+        type: Boolean,
+        default: true,
+        onChange: onPerfChange
+      });
+      game.settings.register(MODULE_ID, "perfReduceUiEffects", {
+        name: "BOUNDLESS.Perf.ReduceUiEffects",
+        hint: "BOUNDLESS.Perf.ReduceUiEffectsHint",
+        scope: "client",
+        config: true,
+        type: Boolean,
+        default: false,
+        onChange: onPerfChange
+      });
+      game.settings.register(MODULE_ID, "perfWebpUpload", {
+        name: "BOUNDLESS.Perf.WebpUpload",
+        hint: "BOUNDLESS.Perf.WebpUploadHint",
+        scope: "client",
+        config: true,
+        type: Boolean,
+        default: false,
+        onChange: onPerfChange
+      });
       game.settings.register(MODULE_ID, "vramProfile", {
         name: "BOUNDLESS.Settings.VramProfile",
         hint: "BOUNDLESS.Settings.VramProfileHint",
@@ -286,6 +368,11 @@ export function registerBoundlessHooks(controller) {
     installGpuPerfEngine();
     installCpuPerfEngine();
     installAutoPerfEngine(controller);
+    installAdaptiveFpsEngine();
+    installSheetPerfEngine();
+    installLazyChatEngine();
+    installUiPerfEngine();
+    installWebpUploadEngine();
   });
 
   Hooks.once("ready", () => {

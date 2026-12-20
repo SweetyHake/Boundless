@@ -594,7 +594,7 @@ function scheduleStandardLevelPrewarm() {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfIdleLevelPrewarm) return;
   if (!isStandardSceneActive()) return;
 
-  const profile = _controllerRef?.vramProfile;
+  const profile = _controllerRef?.texMgr?.effectiveProfile ?? _controllerRef?.texMgr?.vramProfile ?? _controllerRef?.vramProfile;
   if (profile === "low") return;
 
   const scene = globalThis.canvas?.scene;

@@ -127,6 +127,7 @@ test("spatial-codec roundtrip preserves Tile offsetX/Y, Light shadows/contrast/s
 });
 
 test("scene-embedded-dispatcher restores scene methods cleanly regardless of unmount order and splits mixed batches", async () => {
+  installBaseGlobals();
   const { registerSceneEmbeddedHandler } = await import("../scripts/scene-embedded-dispatcher.mjs");
 
   const nativeUpdates = [];
@@ -142,46 +143,87 @@ test("scene-embedded-dispatcher restores scene methods cleanly regardless of unm
     }
   }
 
-  const scene = new FakeScene();
-  const protoUpdate = FakeScene.prototype.updateEmbeddedDocuments;
-  const protoDelete = FakeScene.prototype.deleteEmbeddedDocuments;
+  const prevDocuments = globalThis.foundry.documents;
+  const prevLibWrapper = globalThis.libWrapper;
+  globalThis.foundry.documents = { Scene: FakeScene };
 
-  const unregWall = registerSceneEmbeddedHandler(scene, "Wall", {
-    onUpdate: async (updates) => ({
-      handled: updates.filter(u => u._id.startsWith("vw")).map(u => ({ _id: u._id, virtual: "wall" })),
-      remaining: updates.filter(u => !u._id.startsWith("vw"))
-    }),
-    onDelete: async (ids) => ({
-      handled: ids.filter(id => id.startsWith("vw")).map(id => ({ _id: id, virtual: "wall" })),
-      remaining: ids.filter(id => !id.startsWith("vw"))
-    })
-  });
-  const unregLight = registerSceneEmbeddedHandler(scene, "AmbientLight", {
-    onUpdate: async (updates) => ({
-      handled: updates.filter(u => u._id.startsWith("vl")).map(u => ({ _id: u._id, virtual: "light" })),
-      remaining: updates.filter(u => !u._id.startsWith("vl"))
-    })
-  });
+  const lwEntries = new Map();
+  let nextLwId = 1;
+  globalThis.libWrapper = {
+    register(_mod, target, fn, type) {
+      const parts = target.split(".");
+      const prop = parts.pop();
+      let owner = globalThis;
+      for (const p of parts) owner = owner[p];
+      const orig = owner[prop];
+      owner[prop] = function (...args) {
+        return fn.call(this, orig.bind(this), ...args);
+      };
+      const id = nextLwId++;
+      lwEntries.set(id, { owner, prop, orig, target, type });
+      return id;
+    },
+    unregister(_mod, idOrTarget) {
+      const entry = typeof idOrTarget === "number"
+        ? lwEntries.get(idOrTarget)
+        : [...lwEntries.values()].find((e) => e.target === idOrTarget);
+      if (!entry) return;
+      entry.owner[entry.prop] = entry.orig;
+      for (const [k, v] of lwEntries) {
+        if (v === entry) lwEntries.delete(k);
+      }
+    }
+  };
 
-  // Mixed Wall batch splits virtual + native cleanly
-  const res = await scene.updateEmbeddedDocuments("Wall", [{ _id: "vw1" }, { _id: "nat1" }]);
-  assert.equal(res.length, 2);
-  assert.equal(nativeUpdates.length, 1);
-  assert.deepEqual(nativeUpdates[0].updates, [{ _id: "nat1" }]);
+  try {
+    const scene = new FakeScene();
+    const protoUpdate = FakeScene.prototype.updateEmbeddedDocuments;
+    const protoDelete = FakeScene.prototype.deleteEmbeddedDocuments;
 
-  // Unmount in FIFO order (first registered unmounted first!) -> Light handler MUST remain intact
-  unregWall();
-  unregWall(); // idempotent
-  const lightRes = await scene.updateEmbeddedDocuments("AmbientLight", [{ _id: "vl1" }]);
-  assert.deepEqual(lightRes, [{ _id: "vl1", virtual: "light" }]);
-  assert.equal(nativeUpdates.length, 1);
+    const unregWall = registerSceneEmbeddedHandler(scene, "Wall", {
+      onUpdate: async (updates) => ({
+        handled: updates.filter(u => u._id.startsWith("vw")).map(u => ({ _id: u._id, virtual: "wall" })),
+        remaining: updates.filter(u => !u._id.startsWith("vw"))
+      }),
+      onDelete: async (ids) => ({
+        handled: ids.filter(id => id.startsWith("vw")).map(id => ({ _id: id, virtual: "wall" })),
+        remaining: ids.filter(id => !id.startsWith("vw"))
+      })
+    });
+    const unregLight = registerSceneEmbeddedHandler(scene, "AmbientLight", {
+      onUpdate: async (updates) => ({
+        handled: updates.filter(u => u._id.startsWith("vl")).map(u => ({ _id: u._id, virtual: "light" })),
+        remaining: updates.filter(u => !u._id.startsWith("vl"))
+      })
+    });
 
-  // Unmount last handler -> scene reverts completely to prototype methods
-  unregLight();
-  assert.equal(Object.prototype.hasOwnProperty.call(scene, "updateEmbeddedDocuments"), false);
-  assert.equal(Object.prototype.hasOwnProperty.call(scene, "deleteEmbeddedDocuments"), false);
-  assert.equal(scene.updateEmbeddedDocuments, protoUpdate);
-  assert.equal(scene.deleteEmbeddedDocuments, protoDelete);
+    assert.equal(lwEntries.size, 2, "must wrap Scene.prototype via libWrapper without touching scene instance");
+    assert.equal(Object.prototype.hasOwnProperty.call(scene, "updateEmbeddedDocuments"), false);
+
+    // Mixed Wall batch splits virtual + native cleanly
+    const res = await scene.updateEmbeddedDocuments("Wall", [{ _id: "vw1" }, { _id: "nat1" }]);
+    assert.equal(res.length, 2);
+    assert.equal(nativeUpdates.length, 1);
+    assert.deepEqual(nativeUpdates[0].updates, [{ _id: "nat1" }]);
+
+    // Unmount in FIFO order (first registered unmounted first!) -> Light handler MUST remain intact
+    unregWall();
+    unregWall(); // idempotent
+    const lightRes = await scene.updateEmbeddedDocuments("AmbientLight", [{ _id: "vl1" }]);
+    assert.deepEqual(lightRes, [{ _id: "vl1", virtual: "light" }]);
+    assert.equal(nativeUpdates.length, 1);
+
+    // Unmount last handler -> libWrapper wrappers unregistered and scene reverts completely to prototype methods
+    unregLight();
+    assert.equal(lwEntries.size, 0, "all Scene libWrapper entries must be unregistered once no handlers remain");
+    assert.equal(Object.prototype.hasOwnProperty.call(scene, "updateEmbeddedDocuments"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(scene, "deleteEmbeddedDocuments"), false);
+    assert.equal(scene.updateEmbeddedDocuments, protoUpdate);
+    assert.equal(scene.deleteEmbeddedDocuments, protoDelete);
+  } finally {
+    globalThis.foundry.documents = prevDocuments;
+    globalThis.libWrapper = prevLibWrapper;
+  }
 });
 
 test("module-compat unifies Showstopper occlusion/hide detection and effective elevation math", async () => {
@@ -801,4 +843,314 @@ test("Boundless.unmount publishes boundlessUnmount AFTER setting active=false an
   assert.equal(observedActive, false, "boundlessUnmount listeners must observe active === false");
   assert.equal(observedFogEnabled, false, "boundlessUnmount listeners must observe fogManager.enabled === false");
   assert.equal(ctrl._localEditEchoCounts.size, 0, "unmount must clear _localEditEchoCounts");
+});
+
+test("socket handlers authenticate via server 2nd-arg senderId and reject spoofed/missing senderId", async () => {
+  installBaseGlobals();
+  const { lightingMethods } = await import("../scripts/boundless-lighting.mjs");
+  const { ChunkedFogManager } = await import("../scripts/chunked-fog.mjs");
+
+  const gm = { id: "gm1", isGM: true, active: true, can: () => true };
+  const playerNoPerm = { id: "pNo", isGM: false, active: true, can: () => false };
+  const playerOk = { id: "pOk", isGM: false, active: true, can: () => true };
+  const users = new Map([["gm1", gm], ["pNo", playerNoPerm], ["pOk", playerOk]]);
+  users.activeGM = gm;
+  globalThis.game.user = gm;
+  globalThis.game.users = users;
+  globalThis.game.paused = false;
+
+  // Verify _ensureSocket forwards 2nd callback arg senderId
+  let socketCb = null;
+  let observedArgs = null;
+  globalThis.game.socket = { on: (_ch, cb) => { socketCb = cb; } };
+  const socketProbe = {
+    ...lightingMethods,
+    _socketRegistered: false,
+    _onSocketMessage(payload, senderId) { observedArgs = [payload, senderId]; }
+  };
+  socketProbe._ensureSocket();
+  socketCb({ type: "doorRequest", senderId: "gm1" }, "pNo");
+  assert.deepEqual(observedArgs, [{ type: "doorRequest", senderId: "gm1" }, "pNo"], "_ensureSocket must forward authenticated 2nd arg senderId");
+
+  // Spoofed doorRequest claiming payload.senderId="gm1" with authenticated sender "pNo" (no WALL_DOORS) or missing senderId must be rejected
+  const updates = [];
+  const manifest = { sectors: { "0_0": { d: [[0, 0, 100, 0, 1, 0]] } } };
+  const scene = {
+    id: "scSock",
+    active: true,
+    navigation: true,
+    levels: new Map([["lvl1", { id: "lvl1", flags: { boundless: { manifestUrl: "m.json" } } }]]),
+    flags: { boundless: { doorStates: {} } },
+    async update(patch) { updates.push(patch); }
+  };
+  globalThis.game.scenes = new Map([["scSock", scene]]);
+  globalThis.canvas = { scene: { id: "other" } };
+
+  const ctrl = {
+    ...lightingMethods,
+    active: false,
+    async _fetchManifest() { return manifest; },
+    fogManager: { handleSocketMessage: () => false }
+  };
+
+  await ctrl._onSocketMessage({ type: "doorRequest", sceneId: "scSock", senderId: "gm1", dKey: "lvl1::0_0_0", ds: 1 });
+  await ctrl._onSocketMessage({ type: "doorRequest", sceneId: "scSock", senderId: "gm1", dKey: "lvl1::0_0_0", ds: 1 }, "");
+  await ctrl._onSocketMessage({ type: "doorRequest", sceneId: "scSock", senderId: "gm1", dKey: "lvl1::0_0_0", ds: 1 }, "pNo");
+  assert.equal(updates.length, 0, "missing or spoofed senderId must not authorize remote doorRequest");
+
+  await ctrl._onSocketMessage({ type: "doorRequest", sceneId: "scSock", senderId: "gm1", dKey: "lvl1::0_0_0", ds: 1 }, "pOk");
+  assert.equal(updates.length, 1, "authorized 2nd-arg senderId must still persist doorRequest");
+
+  // ChunkedFogManager must reject missing/empty/spoofed socketSenderId on active level and cross-scene paths
+  let applied = 0;
+  let persisted = 0;
+  const fogScene = { id: "scFog", active: false, navigation: false, tokenVision: true, testUserPermission: () => false, tokens: [], flags: { boundless: { fogMode: "shared" } } };
+  globalThis.game.scenes = new Map([["scFog", fogScene]]);
+  const fm = new ChunkedFogManager();
+  fm.enabled = true;
+  fm.sceneId = "scFog";
+  fm.levelId = "lvl1";
+  fm.mode = CONST.FOG_EXPLORATION_MODES.SHARED;
+  fm._applyPolygons = () => { applied++; };
+  fm._persistRemoteSharedReveal = async () => { persisted++; };
+
+  assert.equal(fm.handleSocketMessage({ type: "fogReveal", sceneId: "scFog", levelId: "lvl1", senderId: "gm1", polygons: [[0, 0, 10, 0, 10, 10]] }), false);
+  assert.equal(fm.handleSocketMessage({ type: "fogReveal", sceneId: "scFog", levelId: "lvl1", senderId: "gm1", polygons: [[0, 0, 10, 0, 10, 10]] }, ""), false);
+  fm.handleSocketMessage({ type: "fogReveal", sceneId: "scFog", levelId: "lvl1", senderId: "gm1", polygons: [[0, 0, 10, 0, 10, 10]] }, "pNo");
+  assert.equal(applied, 0, "spoofed payload.senderId must not bypass fogReveal authorization");
+  assert.equal(fm.handleSocketMessage({ type: "fogReveal", sceneId: "otherFog", levelId: "lvl1", senderId: "gm1", polygons: [[0, 0, 10, 0, 10, 10]] }), false);
+  assert.equal(persisted, 0, "cross-scene fogReveal without authenticated socketSenderId must be rejected");
+});
+
+test("lightingMethods._handleRemoteDoorRequest rejects unsafe levelId when scene.levels is empty", async () => {
+  installBaseGlobals();
+  const { lightingMethods } = await import("../scripts/boundless-lighting.mjs");
+  const updates = [];
+  const gm = { id: "gm1", isGM: true, active: true };
+  globalThis.game.users = new Map([["gm1", gm]]);
+  const scene = {
+    id: "scNoLvls",
+    levels: new Map(),
+    flags: { boundless: { doorStates: {}, wallEdits: {} } },
+    async update(patch) { updates.push(patch); }
+  };
+  globalThis.game.scenes = new Map([["scNoLvls", scene]]);
+  const ctrl = { ...lightingMethods };
+
+  for (const badLevelId of ["", "-=lvl1", "a.b", "lvl$1"]) {
+    await ctrl._handleRemoteDoorRequest({ type: "doorRequest", sceneId: "scNoLvls", dKey: `${badLevelId}::0_0_0`, ds: 1 }, "gm1");
+  }
+  assert.equal(updates.length, 0, "unsafe levelId values must be rejected before constructing flag update paths");
+});
+
+test("perf-cpu enrichHTML cache ignores stale in-flight Promise resolution after invalidation", async () => {
+  installBaseGlobals();
+  const { installCpuPerfEngine, resetCpuCaches } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+
+  const prevEnrich = globalThis.TextEditor;
+  const resolvers = [];
+  const calls = [];
+  globalThis.TextEditor = {
+    enrichHTML(content) {
+      calls.push(content);
+      return new Promise((resolve) => { resolvers.push(resolve); });
+    }
+  };
+  globalThis.game.settings = { get: () => false };
+  globalThis.libWrapper = {
+    register(_mod, target, fn) {
+      if (target === "TextEditor.enrichHTML") {
+        const orig = globalThis.TextEditor.enrichHTML.bind(globalThis.TextEditor);
+        globalThis.TextEditor.enrichHTML = (...args) => fn(orig, ...args);
+      }
+    }
+  };
+  const hookMap = new Map();
+  globalThis.Hooks = { on(name, fn) { if (!hookMap.has(name)) hookMap.set(name, []); hookMap.get(name).push(fn); } };
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevCache = PERF_CONFIG.perfEnrichCache;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfEnrichCache = true;
+  try {
+    installCpuPerfEngine();
+    // Sanity check: resolved value IS cached on normal completion
+    const pWarm = globalThis.TextEditor.enrichHTML("<p>Warm</p>", {});
+    resolvers[0]("<p>WARM</p>");
+    assert.equal(await pWarm, "<p>WARM</p>");
+    assert.equal(await globalThis.TextEditor.enrichHTML("<p>Warm</p>", {}), "<p>WARM</p>");
+    assert.equal(calls.length, 1, "completed enrichHTML result must hit cache");
+
+    // In-flight promise invalidated before resolution must NOT resurrect stale value
+    const p1 = globalThis.TextEditor.enrichHTML("<p>Actor</p>", {});
+    resetCpuCaches(); // invalidates cache while p1 is still in flight
+    resolvers[1]("<p>OLD</p>");
+    assert.equal(await p1, "<p>OLD</p>");
+
+    const p2 = globalThis.TextEditor.enrichHTML("<p>Actor</p>", {});
+    assert.equal(calls.length, 3, "stale p1 resolution must NOT repopulate cache after resetCpuCaches()");
+    resolvers[2]("<p>NEW</p>");
+    assert.equal(await p2, "<p>NEW</p>");
+  } finally {
+    globalThis.TextEditor = prevEnrich;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfEnrichCache = prevCache;
+  }
+});
+
+test("perf-auto scheduleStandardLevelPrewarm skips prewarming when controller.texMgr.effectiveProfile is low", async () => {
+  installBaseGlobals();
+  const { installAutoPerfEngine, cancelAutoPerfTimers } = await import("../scripts/perf-auto.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+
+  const scheduled = [];
+  const origSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const rec = { fn, ms, cleared: false };
+    scheduled.push(rec);
+    return rec;
+  };
+  const origClearTimeout = globalThis.clearTimeout;
+  globalThis.clearTimeout = (id) => { if (id && typeof id === "object") id.cleared = true; };
+
+  globalThis.game.settings = { get: () => false };
+  globalThis.Hooks = { on() {} };
+  globalThis.canvas = {
+    ready: true,
+    scene: {
+      id: "stdMulti",
+      flags: {},
+      levels: [
+        { id: "lvl1", background: { src: "a.webp" } },
+        { id: "lvl2", background: { src: "b.webp" } }
+      ]
+    },
+    level: { id: "lvl1" },
+    app: { screen: { width: 800, height: 600 } },
+    stage: { pivot: { x: 0, y: 0 }, scale: { x: 1, y: 1 } }
+  };
+
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevPrewarm = PERF_CONFIG.perfIdleLevelPrewarm;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfIdleLevelPrewarm = true;
+  try {
+    const ctrl = { active: false, texMgr: { effectiveProfile: "low", vramProfile: "auto" } };
+    installAutoPerfEngine(ctrl);
+    ctrl._runStandardAutoPerf();
+    assert.equal(scheduled.filter(s => s.ms === 2200).length, 0, "low effectiveProfile must skip sibling level prewarm timer");
+
+    ctrl.texMgr.effectiveProfile = "medium";
+    ctrl._runStandardAutoPerf();
+    assert.equal(scheduled.filter(s => s.ms === 2200).length, 1, "non-low effectiveProfile should schedule sibling level prewarm timer");
+  } finally {
+    cancelAutoPerfTimers();
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfIdleLevelPrewarm = prevPrewarm;
+  }
+});
+
+test("escapeHtml escapes single quotes and decodeSectorWall ignores inherited prototype keys", async () => {
+  const { escapeHtml } = await import("../scripts/utils.mjs");
+  assert.equal(escapeHtml(`a'b"c<d>e&f`), "a&#39;b&quot;c&lt;d&gt;e&amp;f");
+
+  const { resolveWallItem } = await import("../scripts/spatial-codec.mjs");
+  const proto = { "lvl1::0_0_0": 1 };
+  const doorStates = Object.create(proto);
+  const seg = resolveWallItem("0_0", "d", 0, [0, 0, 100, 0, 1, 0], null, doorStates, "lvl1");
+  assert.equal(seg.ds, 0, "inherited prototype doorState keys must be ignored");
+});
+
+test("installGlobalSelectionPatches _onSelectAllKey delegates to wrapped(event) on plan.action === 'level'", async () => {
+  installBaseGlobals();
+  const { installGlobalSelectionPatches } = await import("../scripts/boundless-selection.mjs");
+
+  const registered = new Map();
+  globalThis.libWrapper = {
+    register(_mod, target, fn) { registered.set(target, fn); }
+  };
+  globalThis.foundry = {
+    canvas: {
+      layers: {
+        PlaceablesLayer: { prototype: { _onSelectAllKey() {} } },
+        TokenLayer: { prototype: { _onClickLeft() {} } }
+      },
+      placeables: { Token: { prototype: { initializeVisionSource() {} } } }
+    }
+  };
+  globalThis.Hooks = { on() {} };
+  globalThis.ui = { notifications: { info() {}, warn() {} } };
+  globalThis.game.keyboard = { hasFocus: false };
+  globalThis.document = { activeElement: null, body: {} };
+  globalThis.PIXI = { Rectangle: class { constructor(x, y, width, height) { Object.assign(this, { x, y, width, height }); } } };
+  globalThis.canvas = {
+    ready: true,
+    scene: { id: "sSel" },
+    level: { id: "lSel" },
+    screenDimensions: [800, 600],
+    app: { screen: { width: 800, height: 600 } },
+    stage: { pivot: { x: 400, y: 300 }, scale: { x: 1, y: 1 } }
+  };
+
+  installGlobalSelectionPatches({ active: false }, { perfEnabled: true });
+  const handler = registered.get("foundry.canvas.layers.PlaceablesLayer.prototype._onSelectAllKey");
+  assert.equal(typeof handler, "function");
+
+  let wrappedCalls = 0;
+  let selectedRect = null;
+  const objs = Array.from({ length: 90 }, (_, i) => ({ _overlapsSelection: () => i < 10 }));
+  const fakeLayer = {
+    active: true,
+    options: { controllableObjects: true, name: "drawings" },
+    controllableObjects: () => objs,
+    selectObjects: (r) => { selectedRect = r; }
+  };
+  const wrapped = () => { wrappedCalls++; return "LEVEL_OK"; };
+
+  assert.equal(handler.call(fakeLayer, wrapped, {}), true, "first Ctrl+A selects viewport");
+  assert.ok(selectedRect, "viewport selection should call selectObjects");
+  assert.equal(handler.call(fakeLayer, wrapped, {}), "LEVEL_OK", "second Ctrl+A must call wrapped(event) instead of throwing ReferenceError");
+  assert.equal(wrappedCalls, 1);
+});
+
+test("installLazyTokenLayerPatch viewedDocuments WRAPPER calls wrapped() synchronously before returning iterator", async () => {
+  installBaseGlobals();
+  const { installLazyTokenLayerPatch } = await import("../scripts/token-streamer.mjs");
+
+  const registered = new Map();
+  globalThis.libWrapper = {
+    register(_mod, target, fn, type) { registered.set(target, { fn, type }); }
+  };
+  globalThis.foundry = {
+    canvas: {
+      layers: {
+        TokenLayer: {
+          prototype: {
+            async _draw() {},
+            *viewedDocuments() {}
+          }
+        }
+      },
+      placeables: { Token: { prototype: { draw() {} } } }
+    }
+  };
+  globalThis.canvas = { ready: true, scene: { id: "sLazy", flags: {}, levels: [] } };
+
+  installLazyTokenLayerPatch();
+  const entry = registered.get("foundry.canvas.layers.TokenLayer.prototype.viewedDocuments");
+  assert.ok(entry, "viewedDocuments wrapper must be registered");
+  assert.equal(entry.type, "WRAPPER");
+
+  let wrappedCalled = false;
+  const docs = [{ id: "t1" }, { id: "t2" }];
+  const fakeWrapped = () => {
+    wrappedCalled = true;
+    return (function* () { yield* docs; })();
+  };
+
+  const iter = entry.fn.call({ scene: { id: "sLazy", flags: {}, levels: [] } }, fakeWrapped);
+  assert.equal(wrappedCalled, true, "libWrapper WRAPPER must call wrapped() synchronously before returning generator");
+  assert.deepEqual([...iter], docs, "returned iterator must yield all documents when lazy draw is inactive");
 });

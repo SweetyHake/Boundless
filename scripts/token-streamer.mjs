@@ -6,6 +6,7 @@ import {
   setTokenJumpShadowRenderable,
   cleanupTokenShowstopperState
 } from "./module-compat.mjs";
+import { registerWrapper } from "./wrapper.mjs";
 
 const TOKEN_SECTOR_PX = 4000;       // 40x40 cells per spatial bucket
 const MOUNT_ENTER_SCALE = 0.11;     // Start streaming native NPC placeables when descending past 0.11x (11px/token)
@@ -114,13 +115,12 @@ const coreDrawPromises = new WeakMap();
  */
 export function installLazyTokenLayerPatch() {
   if (lazyPatchInstalled) return;
-  if (typeof globalThis.libWrapper?.register !== "function") return;
   const TokenLayerCls = foundry.canvas?.layers?.TokenLayer;
   if (!TokenLayerCls?.prototype?.viewedDocuments) return;
 
+  let regLayerDraw = null;
   if (typeof TokenLayerCls.prototype._draw === "function") {
-    globalThis.libWrapper.register(
-      MODULE_ID,
+    regLayerDraw = registerWrapper(
       "foundry.canvas.layers.TokenLayer.prototype._draw",
       async function (wrapped, ...args) {
         lazyDrawDepth++;
@@ -139,36 +139,37 @@ export function installLazyTokenLayerPatch() {
           }
         }
       },
-      "WRAPPER"
+      { key: "tokenStreamer:drawLayer", type: "WRAPPER" }
     );
   }
 
-  globalThis.libWrapper.register(
-    MODULE_ID,
+  const regViewed = registerWrapper(
     "foundry.canvas.layers.TokenLayer.prototype.viewedDocuments",
-    function* (wrapped) {
+    function (wrapped) {
+      const inner = wrapped();
       const scene = this.scene ?? canvas?.scene;
       if (lazyDrawDepth <= 0 || !isLazyTokenLayerActiveForScene(scene)) {
-        yield* wrapped();
-        return;
+        return inner;
       }
       const viewKey = `${scene.id}::${canvas?.level?.id ?? ""}`;
       const combatIds = buildCombatTokenIdSet(scene.id);
-      for (const doc of wrapped()) {
-        if (isAlwaysMountedTokenDoc(doc, combatIds)) {
-          yield doc;
-        } else {
-          lazyFilteredViewKey = viewKey;
+      return (function* () {
+        for (const doc of inner) {
+          if (isAlwaysMountedTokenDoc(doc, combatIds)) {
+            yield doc;
+          } else {
+            lazyFilteredViewKey = viewKey;
+          }
         }
-      }
+      })();
     },
-    "WRAPPER"
+    { key: "tokenStreamer:viewedDocuments", type: "WRAPPER" }
   );
 
+  let regTokenDraw = null;
   const TokenCls = foundry.canvas?.placeables?.Token;
   if (TokenCls?.prototype?.draw) {
-    globalThis.libWrapper.register(
-      MODULE_ID,
+    regTokenDraw = registerWrapper(
       "foundry.canvas.placeables.Token.prototype.draw",
       function (wrapped, ...args) {
         coreDrawingCounts.set(this, (coreDrawingCounts.get(this) || 0) + 1);
@@ -192,10 +193,15 @@ export function installLazyTokenLayerPatch() {
         coreDrawPromises.set(this, p);
         return p;
       },
-      "WRAPPER"
+      { key: "tokenStreamer:tokenDraw", type: "WRAPPER" }
     );
   }
-  lazyPatchInstalled = true;
+  if (regViewed) {
+    lazyPatchInstalled = true;
+  } else {
+    regLayerDraw?.unregister?.();
+    regTokenDraw?.unregister?.();
+  }
 }
 
 /**

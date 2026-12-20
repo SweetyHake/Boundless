@@ -552,7 +552,7 @@ test("Boundless lighting blocks client doorState spoofing, survives non-string d
   globalThis.game.users.activeGM = { id: "gm1" };
 
   // 1. Spoofed GM doorState socket packet must NOT mutate doorStates
-  await ctrl._onSocketMessage({ type: "doorState", sceneId: "s1", senderId: "gm1", dKey: "lvl::0_0_0", ds: 1 });
+  await ctrl._onSocketMessage({ type: "doorState", sceneId: "s1", senderId: "gm1", dKey: "lvl::0_0_0", ds: 1 }, "gm1");
   assert.equal(ctrl.doorStates.size, 0, "unauthenticated doorState socket must not mutate state");
 
   // 2. Non-string dKey payloads must return null safely without throwing TypeError
@@ -606,7 +606,7 @@ test("ChunkedFogManager guards malformed brush/polygon payloads, skips localStor
 
   // 2. Empty levelId on socket fogReveal must be rejected (no cross-level reveal leak)
   fm.mode = CONST.FOG_EXPLORATION_MODES.SHARED;
-  assert.equal(fm.handleSocketMessage({ type: "fogReveal", sceneId: "s1", levelId: "", polygons: [[0, 0, 100, 0, 100, 100]] }), false);
+  assert.equal(fm.handleSocketMessage({ type: "fogReveal", sceneId: "s1", levelId: "", polygons: [[0, 0, 100, 0, 100, 100]] }, "player1"), false);
 
   // 3. SHARED mode must not write to private localStorage
   fm._applyBrushStrokes([[500, 500, 200, 0]], { markDirty: false });
@@ -1627,24 +1627,24 @@ test("lightingMethods._onSocketMessage handles cross-scene fogReveal and doorReq
     active: false, // GM is on a standard non-Boundless scene!
     async _fetchManifest(url) { return url === "worlds/w/other_lvl1.json" ? remoteManifest : null; },
     fogManager: {
-      handleSocketMessage(payload) {
-        if (payload.type === "fogReveal") { fogHandled++; return true; }
+      handleSocketMessage(payload, senderId) {
+        if (payload.type === "fogReveal" && senderId === "player1") { fogHandled++; return true; }
         return false;
       }
     }
   };
 
-  await ctrl._onSocketMessage({ type: "fogReveal", sceneId: "otherScene", senderId: "player1", polygons: [[0, 0, 10, 0, 10, 10]] });
+  await ctrl._onSocketMessage({ type: "fogReveal", sceneId: "otherScene", senderId: "player1", polygons: [[0, 0, 10, 0, 10, 10]] }, "player1");
   assert.equal(fogHandled, 1, "cross-scene fogReveal must reach fogManager even when GM is on an inactive/other scene");
 
   // Normal unlocked door -> persisted via remoteScene.update
-  await ctrl._onSocketMessage({ type: "doorRequest", sceneId: "otherScene", senderId: "player1", dKey: "lvl1::0_0_0", ds: 1 });
+  await ctrl._onSocketMessage({ type: "doorRequest", sceneId: "otherScene", senderId: "player1", dKey: "lvl1::0_0_0", ds: 1 }, "player1");
   assert.equal(sceneUpdates.length, 1);
   assert.equal(sceneUpdates[0]["flags.boundless.doorStates.lvl1::0_0_0"], 1);
 
   // Secret door (idx 1) and locked door (idx 2) -> rejected
-  await ctrl._onSocketMessage({ type: "doorRequest", sceneId: "otherScene", senderId: "player1", dKey: "lvl1::0_0_1", ds: 1 });
-  await ctrl._onSocketMessage({ type: "doorRequest", sceneId: "otherScene", senderId: "player1", dKey: "lvl1::0_0_2", ds: 1 });
+  await ctrl._onSocketMessage({ type: "doorRequest", sceneId: "otherScene", senderId: "player1", dKey: "lvl1::0_0_1", ds: 1 }, "player1");
+  await ctrl._onSocketMessage({ type: "doorRequest", sceneId: "otherScene", senderId: "player1", dKey: "lvl1::0_0_2", ds: 1 }, "player1");
   assert.equal(sceneUpdates.length, 1, "secret and locked doors on remote scenes must remain protected");
 });
 

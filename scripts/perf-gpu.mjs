@@ -4,7 +4,7 @@ import {
   perfStats,
   isPrimePerfActive,
   wrapFoundryMethod,
-  wrapTargetMethod
+  wrapPathMethod
 } from "./perf-patcher.mjs";
 
 /**
@@ -289,7 +289,7 @@ function patchWallSprites() {
       this.directionIcon.tint = wc;
     }
     perfStats.wallSpritesUpdated++;
-  }, { type: "MIXED" });
+  }, { key: "gpu:wallRefreshLine", type: "MIXED" });
 
   const okEnd = wrapFoundryMethod("Wall", "_refreshEndpoints", function (wrapped) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfWallSprites) {
@@ -345,7 +345,7 @@ function patchWallSprites() {
       this._blEndR = endR;
       this.endpoints.hitArea = makeEndpointsHitArea(c[0], c[1], c[2], c[3], endR);
     }
-  }, { type: "MIXED" });
+  }, { key: "gpu:wallRefreshEndpoints", type: "MIXED" });
 
   return [Boolean(okLine), Boolean(okEnd)];
 }
@@ -419,31 +419,21 @@ function patchControlIcons() {
     bdSp.height = spSize;
     bdSp.tint = this.border.tint;
 
-    if (!this._blTintHooked) {
-      this._blTintHooked = true;
-      const origBgRender = this.bg._render;
-      this.bg._render = function (renderer) {
-        syncGraphicsChildTint(this, this.parent?._blBgSprite);
-        return origBgRender.call(this, renderer);
-      };
-      const origBdRender = this.border._render;
-      this.border._render = function (renderer) {
-        syncGraphicsChildTint(this, this.parent?._blBorderSprite);
-        return origBdRender.call(this, renderer);
-      };
-    }
-
     perfStats.controlIconsBatched++;
-  }, { type: "WRAPPER" });
+  }, { key: "gpu:controlIconRefresh", type: "WRAPPER" });
 
-  const okClear = wrapFoundryMethod("ControlIcon", "_clear", function (wrapped) {
+  const okRender = wrapFoundryMethod("ControlIcon", "render", function () {
+    if (this._blBgSprite?.visible) syncGraphicsChildTint(this.bg, this._blBgSprite);
+    if (this._blBorderSprite?.visible) syncGraphicsChildTint(this.border, this._blBorderSprite);
+  }, { key: "gpu:controlIconTintSync", type: "LISTENER", perfMode: "FAST" });
+
+  const okClear = wrapFoundryMethod("ControlIcon", "_clear", function () {
     if (this._blBgSprite) this._blBgSprite.visible = false;
     if (this._blBorderSprite) this._blBorderSprite.visible = false;
     if (this._blShadowSp) this._blShadowSp.visible = false;
-    return wrapped();
-  }, { type: "WRAPPER" });
+  }, { key: "gpu:controlIconClear", type: "LISTENER" });
 
-  return [Boolean(okRefresh), Boolean(okClear)];
+  return [Boolean(okRefresh), Boolean(okRender), Boolean(okClear)];
 }
 
 function patchDoorControls() {
@@ -497,7 +487,7 @@ function patchDoorControls() {
 
     perfStats.controlIconsBatched++;
     return res;
-  }, { type: "WRAPPER" });
+  }, { key: "gpu:doorControlDraw", type: "WRAPPER" });
 
   return Boolean(okDraw);
 }
@@ -505,14 +495,12 @@ function patchDoorControls() {
 let _mapLocPatched = false;
 function patchDnd5eMapLocationIcons() {
   if (_mapLocPatched) return true;
-  if (typeof globalThis.libWrapper?.register !== "function") return false;
   const MapLoc = globalThis.dnd5e?.canvas?.MapLocationControlIcon;
   if (!MapLoc?.prototype?._refresh) return false;
-  _mapLocPatched = true;
 
   // Minimal shadow-only optimization: removes per-pin PIXI.BlurFilter(16) FBO pass
   // while leaving all pin geometry (extrude, bg, border, text) untouched by dnd5e.
-  globalThis.libWrapper.register(MODULE_ID, "dnd5e.canvas.MapLocationControlIcon.prototype._refresh", function (wrapped) {
+  const reg = wrapPathMethod("dnd5e.canvas.MapLocationControlIcon.prototype._refresh", function (wrapped) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfControlIconCache || isPrimePerfActive()) {
       if (this._blShadowSp) this._blShadowSp.visible = false;
       if (this.shadow && this._blOrigShadowFilters !== undefined) {
@@ -547,8 +535,10 @@ function patchDnd5eMapLocationIcons() {
     shSp.width = shSp.height = (r + 10) * (128 / 30);
     shSp.tint = style.shadowColor ?? 0x000000;
     perfStats.controlIconsBatched++;
-  }, "WRAPPER");
+  }, { key: "gpu:dnd5eMapLocationShadow", type: "WRAPPER" });
 
+  if (!reg) return false;
+  _mapLocPatched = true;
   return true;
 }
 
@@ -729,14 +719,26 @@ export function isMainScreenRender(renderer) {
   return !renderer.renderTexture?.current;
 }
 
+let _tokenBatcherHandle = null;
+let _tokenBatcherObjects = null;
+
+function detachTokenUiBatcher() {
+  if (_tokenBatcherHandle) {
+    _tokenBatcherHandle.unregister();
+    _tokenBatcherHandle = null;
+  }
+  _tokenBatcherObjects = null;
+}
+
 function attachTokenUiBatcher() {
   const objects = globalThis.canvas?.tokens?.objects;
-  if (!objects || objects._blBatcherAttached) return;
-  objects._blBatcherAttached = true;
+  if (!objects) return;
+  if (_tokenBatcherObjects === objects && _tokenBatcherHandle?.isActive?.()) return;
+  detachTokenUiBatcher();
 
   const batchTokens = [];
 
-  wrapTargetMethod(objects, "render", "TokenLayer.objects.render", function (wrapped, renderer) {
+  const handle = wrapPathMethod("canvas.tokens.objects.render", function (wrapped, renderer) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfTokenUiBatching || isPrimePerfActive()) {
       return wrapped(renderer);
     }
@@ -827,7 +829,12 @@ function attachTokenUiBatcher() {
       batchTokens.length = 0;
     }
     perfStats.tokenBatchedFrames++;
-  });
+  }, { key: "gpu:tokenUiBatcher", type: "MIXED", perfMode: "FAST" });
+
+  if (handle) {
+    _tokenBatcherHandle = handle;
+    _tokenBatcherObjects = objects;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -920,14 +927,12 @@ function isBarbrawlActive() {
 
 let _hpBarsPatched = false;
 function patchDnd5eHpBars() {
-  if (_hpBarsPatched) return true;
-  if (typeof globalThis.libWrapper?.register !== "function") return false;
+  if (_hpBarsPatched || isBarbrawlActive()) return true;
   const targetPath = globalThis.dnd5e?.canvas?.Token5e?.prototype?._drawHPBar
     ? "dnd5e.canvas.Token5e.prototype._drawHPBar"
     : (globalThis.CONFIG?.Token?.objectClass?.prototype?._drawHPBar ? "CONFIG.Token.objectClass.prototype._drawHPBar" : null);
   if (!targetPath) return false;
-  _hpBarsPatched = true;
-  globalThis.libWrapper.register(MODULE_ID, targetPath, function (wrapped, number, bar, data, ...rest) {
+  const reg = wrapPathMethod(targetPath, function (wrapped, number, bar, data, ...rest) {
     const hp = this.actor?.system?.attributes?.hp;
     const rawMax = Number(hp?.max) || 0;
     const effMax = Number(hp?.effectiveMax ?? hp?.max) || 0;
@@ -954,42 +959,46 @@ function patchDnd5eHpBars() {
       hideBar3SliceSprites(bar);
       return wrapped(number, bar, data, ...rest);
     }
-  }, "MIXED");
+  }, { key: "gpu:dnd5eHpBar", type: "MIXED" });
+  if (!reg) return false;
+  _hpBarsPatched = true;
   return true;
 }
 
 function patchTokenUiSprites() {
-  const okDrawBar = wrapFoundryMethod("Token", "_drawBar", function (wrapped, number, bar, data, ...rest) {
-    if (
-      !PERF_CONFIG.perfEnabled ||
-      !PERF_CONFIG.perfTokenUiBatching ||
-      isPrimePerfActive() ||
-      isBarbrawlActive() ||
-      !bar || bar.destroyed ||
-      (bar !== this.bars?.bar1 && bar !== this.bars?.bar2) ||
-      !data || !Number.isFinite(Number(data.max)) || Number(data.max) <= 0
-    ) {
-      hideBar3SliceSprites(bar);
-      return wrapped(number, bar, data, ...rest);
-    }
-    if (data.attribute === "attributes.hp" && typeof this._drawHPBar === "function") {
-      hideBar3SliceSprites(bar);
-      return wrapped(number, bar, data, ...rest);
-    }
-    const max = Number(data.max);
-    const val = Math.max(0, Math.min(max, Number(data.value) || 0));
-    const pct = val / max;
-    const colors = typeof this._getBarColors === "function" ? this._getBarColors(number, data) : null;
-    const ColorCls = globalThis.foundry?.utils?.Color;
-    let colorVal = number === 0 ? 0x00ff00 : 0x80b3ff;
-    if (colors?.empty !== undefined && colors?.full !== undefined && ColorCls?.mix) {
-      colorVal = ColorCls.mix(colors.empty, colors.full, pct).valueOf();
-    }
-    if (!drawBatched3SliceBar(this, number, bar, pct, colorVal)) {
-      hideBar3SliceSprites(bar);
-      return wrapped(number, bar, data, ...rest);
-    }
-  }, { type: "MIXED" });
+  const okDrawBar = isBarbrawlActive()
+    ? false
+    : wrapFoundryMethod("Token", "_drawBar", function (wrapped, number, bar, data, ...rest) {
+        if (
+          !PERF_CONFIG.perfEnabled ||
+          !PERF_CONFIG.perfTokenUiBatching ||
+          isPrimePerfActive() ||
+          isBarbrawlActive() ||
+          !bar || bar.destroyed ||
+          (bar !== this.bars?.bar1 && bar !== this.bars?.bar2) ||
+          !data || !Number.isFinite(Number(data.max)) || Number(data.max) <= 0
+        ) {
+          hideBar3SliceSprites(bar);
+          return wrapped(number, bar, data, ...rest);
+        }
+        if (data.attribute === "attributes.hp" && typeof this._drawHPBar === "function") {
+          hideBar3SliceSprites(bar);
+          return wrapped(number, bar, data, ...rest);
+        }
+        const max = Number(data.max);
+        const val = Math.max(0, Math.min(max, Number(data.value) || 0));
+        const pct = val / max;
+        const colors = typeof this._getBarColors === "function" ? this._getBarColors(number, data) : null;
+        const ColorCls = globalThis.foundry?.utils?.Color;
+        let colorVal = number === 0 ? 0x00ff00 : 0x80b3ff;
+        if (colors?.empty !== undefined && colors?.full !== undefined && ColorCls?.mix) {
+          colorVal = ColorCls.mix(colors.empty, colors.full, pct).valueOf();
+        }
+        if (!drawBatched3SliceBar(this, number, bar, pct, colorVal)) {
+          hideBar3SliceSprites(bar);
+          return wrapped(number, bar, data, ...rest);
+        }
+      }, { key: "gpu:tokenDrawBar", type: "MIXED" });
 
   patchDnd5eHpBars();
 
@@ -999,10 +1008,9 @@ function patchTokenUiSprites() {
     for (let i = 0; i < arr.length; i++) arr[i].visible = false;
   };
 
-  const okDrawFx = wrapFoundryMethod("Token", "_drawEffects", function (wrapped, ...args) {
+  const okDrawFx = wrapFoundryMethod("Token", "_drawEffects", function () {
     if (this.effects) hideFxBgSprites(this.effects.bg);
-    return wrapped(...args);
-  }, { type: "WRAPPER" });
+  }, { key: "gpu:tokenDrawEffects", type: "LISTENER" });
 
   const okRefFx = wrapFoundryMethod("Token", "_refreshEffects", function (wrapped, ...args) {
     if (this.effects) hideFxBgSprites(this.effects.bg);
@@ -1089,7 +1097,7 @@ function patchTokenUiSprites() {
       }
     }
     return res;
-  }, { type: "WRAPPER" });
+  }, { key: "gpu:tokenRefreshEffects", type: "WRAPPER" });
 
   return [Boolean(okDrawBar), Boolean(okDrawFx), Boolean(okRefFx)];
 }
@@ -1295,6 +1303,10 @@ export function installGpuPerfEngine() {
     applyDisableUiBlur();
   });
 
+  Hooks.on("canvasTearDown", () => {
+    detachTokenUiBatcher();
+  });
+
   Hooks.on("lightingRefresh", () => {
     if (!isPrimePerfActive()) applyLightingRenderScale();
   });
@@ -1334,7 +1346,8 @@ export function refreshGpuPerfSettings() {
       }
     }
   }
-  const templates = globalThis.canvas?.templates?.placeables;
+  // Avoid touching `canvas.templates.placeables` which triggers Foundry v14's `Scene#templates` deprecation warning.
+  const templates = globalThis.canvas?.templates?.objects?.children;
   if (templates?.length) {
     for (const tpl of templates) {
       if (tpl.controlIcon && !tpl.controlIcon.destroyed) {

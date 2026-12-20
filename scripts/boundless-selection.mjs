@@ -1,4 +1,5 @@
-import { MODULE_ID, getEffectiveScale, smoothstep } from "./utils.mjs";
+import { getEffectiveScale, smoothstep } from "./utils.mjs";
+import { registerWrapper } from "./wrapper.mjs";
 
 const DOUBLE_PRESS_WINDOW_MS = 2500;
 const LARGE_SCENE_THRESHOLD = 80;
@@ -192,15 +193,13 @@ export class MacroSelectionOverlay {
  */
 export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
   if (patchesInstalled) return;
-  if (typeof globalThis.libWrapper?.register !== "function") return;
   const PlaceablesLayerCls = foundry.canvas?.layers?.PlaceablesLayer;
   const TokenLayerCls = foundry.canvas?.layers?.TokenLayer;
   const TokenCls = foundry.canvas?.placeables?.Token;
   const PerceptionCls = foundry.canvas?.perception?.PerceptionManager;
   if (!TokenLayerCls?.prototype || !TokenCls?.prototype?.initializeVisionSource) return;
 
-  globalThis.libWrapper.register(
-    MODULE_ID,
+  const regVision = registerWrapper(
     "foundry.canvas.placeables.Token.prototype.initializeVisionSource",
     function (wrapped, ...args) {
       if (_bulkSelectDepth > 0 && !args[0]?.deleted && globalThis.canvas?.ready && (controller?.active || PERF_CONFIG?.perfEnabled)) {
@@ -209,12 +208,12 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
       }
       return wrapped(...args);
     },
-    "MIXED"
+    { key: "selection:initVision", type: "MIXED", ignoreConflictsWith: ["ag-perf-core"] }
   );
+  if (!regVision) return;
 
   if (PerceptionCls?.prototype?.update) {
-    globalThis.libWrapper.register(
-      MODULE_ID,
+    registerWrapper(
       "foundry.canvas.perception.PerceptionManager.prototype.update",
       function (wrapped, flags = {}, ...rest) {
         if (_bulkSelectDepth > 0 && (controller?.active || PERF_CONFIG?.perfEnabled) && flags && typeof flags === "object") {
@@ -226,7 +225,7 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
         }
         return wrapped(flags, ...rest);
       },
-      "MIXED"
+      { key: "selection:bulkPerception", type: "MIXED", priority: 20, perfMode: "FAST", ignoreConflictsWith: ["ag-perf-core"] }
     );
   }
 
@@ -273,8 +272,7 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
 
   const wrapBulkMethod = (methodName, extraHooks = null) => {
     if (typeof TokenLayerCls.prototype[methodName] !== "function") return;
-    globalThis.libWrapper.register(
-      MODULE_ID,
+    registerWrapper(
       `foundry.canvas.layers.TokenLayer.prototype.${methodName}`,
       function (wrapped, ...args) {
         if (!controller?.active && !PERF_CONFIG?.perfEnabled) return wrapped(...args);
@@ -283,14 +281,13 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
         if (extraHooks?.after) extraHooks.after.call(this, args, res);
         return res;
       },
-      "WRAPPER"
+      { key: `selection:${methodName}`, type: "WRAPPER" }
     );
   };
 
   // 1. Marquee `selectObjects`: support impostors & unmounted TokenDocuments seamlessly at ANY zoom!
   if (typeof TokenLayerCls.prototype.selectObjects === "function") {
-    globalThis.libWrapper.register(
-      MODULE_ID,
+    registerWrapper(
       "foundry.canvas.layers.TokenLayer.prototype.selectObjects",
       function (wrapped, ...args) {
         if (!controller?.active && !PERF_CONFIG?.perfEnabled) return wrapped(...args);
@@ -364,7 +361,7 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
         }
         return res;
       },
-      "WRAPPER"
+      { key: "selection:selectObjects", type: "WRAPPER" }
     );
   }
 
@@ -411,8 +408,7 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
     globalThis.Hooks.on("canvasTearDown", () => { lastSelectAllState = null; });
   }
   if (PlaceablesLayerCls?.prototype?._onSelectAllKey) {
-    globalThis.libWrapper.register(
-      MODULE_ID,
+    registerWrapper(
       "foundry.canvas.layers.PlaceablesLayer.prototype._onSelectAllKey",
       function (wrapped, event) {
         if (isEditableFocused()) return false;
@@ -554,20 +550,19 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
           return true;
         }
         if (plan.action === "level") {
-          return origSelectAllKey.call(this, event);
+          return wrapped(event);
         }
       }
 
       return wrapped(event);
       },
-      "MIXED"
+      { key: "selection:selectAllKey", type: "MIXED" }
     );
   }
 
   // 5. Click & double-click directly on GPU Token Impostors at macro/orbital zoom
   if (typeof TokenLayerCls.prototype._onClickLeft === "function") {
-    globalThis.libWrapper.register(
-      MODULE_ID,
+    registerWrapper(
       "foundry.canvas.layers.TokenLayer.prototype._onClickLeft",
       function (wrapped, event) {
       const streamer = controller?.tokenStreamer;
@@ -631,13 +626,12 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
       }
       return wrapped(event);
       },
-      "MIXED"
+      { key: "selection:impostorClickLeft", type: "MIXED" }
     );
   }
 
   if (typeof TokenLayerCls.prototype._onClickLeft2 === "function") {
-    globalThis.libWrapper.register(
-      MODULE_ID,
+    registerWrapper(
       "foundry.canvas.layers.TokenLayer.prototype._onClickLeft2",
       function (wrapped, event) {
       const streamer = controller?.tokenStreamer;
@@ -697,14 +691,13 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
       }
       return wrapped(event);
       },
-      "MIXED"
+      { key: "selection:impostorClickLeft2", type: "MIXED" }
     );
   }
 
   // Right-click on macro-zoom impostor opens native Token HUD cleanly
   if (typeof TokenLayerCls.prototype._onClickRight === "function") {
-    globalThis.libWrapper.register(
-      MODULE_ID,
+    registerWrapper(
       "foundry.canvas.layers.TokenLayer.prototype._onClickRight",
       function (wrapped, event) {
       const streamer = controller?.tokenStreamer;
@@ -747,7 +740,7 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
       }
       return wrapped(event);
       },
-      "MIXED"
+      { key: "selection:impostorClickRight", type: "MIXED" }
     );
   }
 

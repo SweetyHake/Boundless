@@ -245,9 +245,10 @@ export function resolveWallItem(sk, kind, idx, raw, wallEditsObj, doorStatesObj,
     const legacyDKey = `${levelId}:${sk}:${kind === "w" ? "w:" : ""}${idx}`;
     const dKeyShort = kind === "d" ? `${sk}_${idx}` : `${sk}_w${idx}`;
     let rawLive;
-    if (dKeyFull in doorStatesObj) rawLive = doorStatesObj[dKeyFull];
-    else if (legacyDKey in doorStatesObj) rawLive = doorStatesObj[legacyDKey];
-    else if (dKeyShort in doorStatesObj) rawLive = doorStatesObj[dKeyShort];
+    const hasOwn = Object.prototype.hasOwnProperty;
+    if (hasOwn.call(doorStatesObj, dKeyFull)) rawLive = doorStatesObj[dKeyFull];
+    else if (hasOwn.call(doorStatesObj, legacyDKey)) rawLive = doorStatesObj[legacyDKey];
+    else if (hasOwn.call(doorStatesObj, dKeyShort)) rawLive = doorStatesObj[dKeyShort];
     const liveDs = normalizePersistedDoorState(rawLive);
     if (liveDs !== undefined) seg.ds = liveDs;
   }

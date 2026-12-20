@@ -45,3 +45,76 @@ body.boundless-ui-perf .directory .directory-list .directory-item:not(.folder) {
 body.boundless-ui-perf .directory .directory-list .directory-item.scene {
   contain-intrinsic-size: auto 100px;
 }
+
+/* Hidden oldest-message anchor for Boundless Lazy Chat DOM limiter */
+.chat-scroll > .chat-log > li.message[hidden] {
+  display: none !important;
+}
+
+/* Lightweight window drag and resize */
+.boundless-dragging,
+.boundless-resizing {
+  will-change: transform;
+}
+
+.boundless-dragging .window-content,
+.boundless-resizing .window-content {
+  pointer-events: none;
+}
+
+.boundless-hide-content.boundless-dragging .window-content,
+.boundless-hide-content.boundless-resizing .window-content {
+  content-visibility: hidden;
+  contain: strict;
+  contain-intrinsic-size: auto 500px;
+}
+
+/* Reduced UI effects mode (0.01ms preserves transitionend/animationend events; spinners stay active) */
+body.boundless-reduce-ui-effects *,
+body.boundless-reduce-ui-effects *::before,
+body.boundless-reduce-ui-effects *::after {
+  animation-duration: 0.01ms !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+}
+
+body.boundless-reduce-ui-effects :is(.fa-spin, .fa-spin-pulse, .fa-spinner) {
+  animation-duration: revert !important;
+  animation-delay: revert !important;
+  animation-iteration-count: revert !important;
+}
+
+/* Lightweight Tidy 5e card/field shadows and transitions under reduced UI effects */
+body.boundless-reduce-ui-effects :is(.tidy5e-sheet, .tidy5e-sheet .theme-dark) {
+  --t5e-drop-shadow-sheet: none;
+  --t5e-drop-shadow-card: none;
+  --t5e-drop-shadow-pill: none;
+  --t5e-drop-shadow-field: none;
+  --t5e-drop-shadow-field-hover: none;
+  --t5e-filter-drop-shadow-token: none;
+  --t5e-transition-default: none;
+}
+
+/* Opaque dark backgrounds when backdrop blur is disabled */
+body.boundless-no-blur .application.theme-dark,
+body.boundless-no-blur.theme-dark .application:not(.theme-light),
+body.boundless-no-blur .themed.theme-dark .application:not(.theme-light) {
+  --background: var(--color-cool-5);
+}
+
+body.boundless-no-blur.theme-dark,
+body.boundless-no-blur .themed.theme-dark {
+  --sidebar-background: var(--color-cool-5);
+}
+
+/* Wall Optimizer preview summary */
+.boundless-wall-opt-summary {
+  margin: 0.5rem 0 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--color-border-light-tertiary, rgba(255, 255, 255, 0.15));
+  border-radius: 4px;
+  font-size: 0.9rem;
+}

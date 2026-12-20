@@ -1,12 +1,33 @@
 import { MODULE_ID } from "./utils.mjs";
+import {
+  activePatches,
+  resolveFoundryClass,
+  resolveTargetPath,
+  registerWrapper,
+  registerFoundryWrapper,
+  unregisterWrapper,
+  ignoreWrapperConflicts,
+  hasActiveWrapper
+} from "./wrapper.mjs";
 
 /**
- * Shared safe method-patching utility and live diagnostics registry
+ * Shared performance configuration, live stats registry, and wrapper helpers
  * for the Boundless Performance Engine (Foundry VTT v14+).
  *
- * Uses `libWrapper` when installed and active; falls back cleanly to direct
- * prototype/static wrapping with original-reference tracking when absent.
+ * All Foundry/system/module method wrapping delegates strictly to `./wrapper.mjs`
+ * (`libWrapper.register`) without monkey-patch fallbacks.
  */
+
+export {
+  activePatches,
+  resolveFoundryClass,
+  resolveTargetPath,
+  registerWrapper,
+  registerFoundryWrapper,
+  unregisterWrapper,
+  ignoreWrapperConflicts,
+  hasActiveWrapper
+};
 
 const DIRECT_WRAPPED = new WeakMap();
 
@@ -26,6 +47,29 @@ export const PERF_CONFIG = {
   perfDragCoalesce: true,
   perfFogOcclusionThrottle: true,
   perfEnrichCache: true,
+  perfPanDeferHover: true,
+
+  // Adaptive FPS
+  perfAdaptiveFps: true,
+  perfMaxFps: 0,
+  perfUnfocusedFps: 10,
+  perfIdleFps: 15,
+  perfIdleDelaySec: 5,
+
+  // Sheet & Chat & UI Engine
+  perfSheetRenderMerge: true,
+  perfSheetDeferMinimized: true,
+  perfLazyChat: true,
+  perfLazyChatKeep: 30,
+  perfLazyChatLoadOnScroll: true,
+  perfDragResize: true,
+  perfReduceUiEffects: false,
+
+  // Asset Upload Optimizer
+  perfWebpUpload: false,
+  perfWebpQuality: 90,
+  perfWebpMinSizeKb: 100,
+  perfWebpMaxDimension: 0,
 
   // Standard Scene Auto-Optimizer
   perfAutoCulling: true,
@@ -63,6 +107,16 @@ export const perfStats = {
   dragDestFlushed: 0,
   measureHits: 0,
   measureRuns: 0,
+  panHoverDeferred: 0,
+
+  // Adaptive FPS & UI & Sheets & Chat & Uploads
+  fpsThrottleTransitions: 0,
+  sheetRendersMerged: 0,
+  sheetRendersDeferred: 0,
+  chatMessagesUnloaded: 0,
+  chatMessagesRestored: 0,
+  webpUploadsConverted: 0,
+  webpBytesSaved: 0,
 
   // Auto-optimizer (standard scenes)
   autoCulledTiles: 0,
@@ -74,8 +128,6 @@ export const perfStats = {
   vramBytesFreed: 0,
   standardLevelsPrewarmed: 0
 };
-
-export const activePatches = new Map();
 
 export function resetPerfStats() {
   for (const k of Object.keys(perfStats)) perfStats[k] = 0;
@@ -89,32 +141,22 @@ export function isAgPerfCoreActive() {
   return Boolean(globalThis.game?.modules?.get?.("ag-perf-core")?.active);
 }
 
-export function resolveFoundryClass(className) {
-  const roots = [];
-  if (globalThis.foundry) {
-    if (foundry.documents && typeof foundry.documents === "object") {
-      roots.push(["foundry.documents", foundry.documents]);
-    }
-    if (foundry.dice && typeof foundry.dice === "object") {
-      roots.push(["foundry.dice", foundry.dice]);
-    }
-    for (const [topName, top] of [["canvas", foundry.canvas], ["applications", foundry.applications]]) {
-      if (!top || typeof top !== "object") continue;
-      for (const ns of Object.keys(top)) {
-        // Skip deprecated Foundry v14 proxy `foundry.canvas.tokens` BEFORE reading its getter to avoid compatibility warnings
-        if (topName === "canvas" && ns === "tokens") continue;
-        const mod = top[ns];
-        if (mod && typeof mod === "object") roots.push([`foundry.${topName}.${ns}`, mod]);
-      }
-    }
+export function isAgPerfCoreIdleFpsActive() {
+  if (!isAgPerfCoreActive()) return false;
+  try {
+    return Boolean(globalThis.game?.settings?.get?.("ag-perf-core", "idleFpsLimiter"));
+  } catch {
+    return false;
   }
-  roots.push(["", globalThis]);
-  for (const [prefix, mod] of roots) {
-    if (!mod?.[className]) continue;
-    const base = prefix ? `${prefix}.${className}` : className;
-    return { cls: mod[className], path: base };
+}
+
+export function isChatlogPruneActive() {
+  if (!globalThis.game?.modules?.get?.("chatlog-prune")?.active) return false;
+  try {
+    return globalThis.game?.settings?.get?.("chatlog-prune", "enabled") !== false;
+  } catch {
+    return true;
   }
-  return { cls: null, path: null };
 }
 
 function makeDirectWrapper(prev, wrapperFn) {
@@ -159,48 +201,20 @@ function makeDirectWrapper(prev, wrapperFn) {
 }
 
 /**
- * Safely wrap a prototype or static method on a Foundry class.
+ * Safely wrap a prototype or static method on a Foundry class strictly via `libWrapper`.
  * @param {string} className
  * @param {string} method
  * @param {Function} wrapperFn  Receives `(wrapped, ...args)` with `this` bound.
- * @param {{ type?: "MIXED"|"WRAPPER"|"OVERRIDE", staticOnly?: boolean, protoOnly?: boolean }} [opts]
- * @returns {{ original: Function, fullPath: string, viaLibWrapper: boolean } | null}
+ * @param {{ type?: "MIXED"|"WRAPPER"|"LISTENER", key?: string, priority?: number, perfMode?: "AUTO"|"FAST"|"NORMAL", staticOnly?: boolean, protoOnly?: boolean, ignoreConflictsWith?: string|string[] }} [opts]
+ * @returns {{ original: Function, fullPath: string, key: string, type: string, viaLibWrapper: true, unregister: () => boolean } | null}
  */
 export function wrapFoundryMethod(className, method, wrapperFn, opts = {}) {
-  const { cls, path } = resolveFoundryClass(className);
-  if (!cls) return null;
-
-  const isProto = !opts.staticOnly && cls.prototype && typeof cls.prototype[method] === "function";
-  const isStatic = !isProto && !opts.protoOnly && typeof cls[method] === "function";
-  if (!isProto && !isStatic) return null;
-
-  const targetObj = isProto ? cls.prototype : cls;
-  const fullPath = isProto ? `${path}.prototype.${method}` : `${path}.${method}`;
-  const original = targetObj[method];
-
-  const existing = activePatches.get(fullPath);
-  if (existing?.active) {
-    return { original, fullPath, viaLibWrapper: existing.via === "libWrapper" };
-  }
-
-  if (typeof globalThis.libWrapper?.register !== "function") {
-    console.error(`${MODULE_ID} | libWrapper is required for ${fullPath}`);
-    return null;
-  }
-  try {
-    globalThis.libWrapper.register(MODULE_ID, fullPath, wrapperFn, opts.type || "MIXED");
-    activePatches.set(fullPath, { via: "libWrapper", active: true });
-    return { original, fullPath, viaLibWrapper: true };
-  } catch (err) {
-    console.warn(`${MODULE_ID} | libWrapper.register failed for ${fullPath}; skipping patch to preserve module compatibility:`, err);
-    return null;
-  }
+  return registerFoundryWrapper(className, method, wrapperFn, opts);
 }
 
 /**
- * Wrap a method directly on an object/prototype (for classes not in `foundry.canvas.*` namespaces).
- * Deduplicates strictly by `(targetObj, dedupKey)` so distinct Boundless patches can safely chain on the same method
- * without blocking `wrapFoundryMethod` deduplication.
+ * @deprecated Retained only for legacy unit-test compatibility. Production code
+ * must use `registerWrapper` / `registerFoundryWrapper` (`libWrapper`) exclusively.
  */
 export function wrapTargetMethod(targetObj, method, label, wrapperFn) {
   if (!targetObj || typeof targetObj[method] !== "function") return null;
@@ -219,12 +233,28 @@ export function wrapTargetMethod(targetObj, method, label, wrapperFn) {
   return { original: prev, fullPath: label };
 }
 
+/**
+ * Safely wrap any globally reachable Foundry/system/module method path strictly via `libWrapper`.
+ * @param {string} fullPath
+ * @param {Function} wrapperFn
+ * @param {{ type?: "MIXED"|"WRAPPER"|"LISTENER", key?: string, priority?: number, perfMode?: "AUTO"|"FAST"|"NORMAL", ignoreConflictsWith?: string|string[] }} [opts]
+ * @returns {{ fullPath: string, key: string, type: string, viaLibWrapper: true, unregister: () => boolean } | null}
+ */
+export function wrapPathMethod(fullPath, wrapperFn, opts = {}) {
+  return registerWrapper(fullPath, wrapperFn, opts);
+}
+
+export function unregisterPathMethod(fullPath, slotKey) {
+  return unregisterWrapper(fullPath, slotKey);
+}
+
 export function getPerfStatus() {
   return {
     enabled: PERF_CONFIG.perfEnabled,
     conflicts: {
       primePerformance: isPrimePerfActive(),
-      agPerfCore: isAgPerfCoreActive()
+      agPerfCore: isAgPerfCoreActive(),
+      chatlogPrune: isChatlogPruneActive()
     },
     config: { ...PERF_CONFIG },
     patches: Object.fromEntries(activePatches.entries()),

@@ -958,7 +958,7 @@ export const lightingMethods = {
   _ensureSocket() {
     if (this._socketRegistered || !game.socket) return;
     this._socketRegistered = true;
-    game.socket.on(SOCKET_NAME, (payload) => this._onSocketMessage(payload));
+    game.socket.on(SOCKET_NAME, (payload, senderId) => this._onSocketMessage(payload, senderId));
   },
 
   _clearClosingDoorTimer(dKey) {
@@ -1259,11 +1259,11 @@ export const lightingMethods = {
     return true;
   },
 
-  _isAuthorizedDoorRequester(payload, targetScene) {
+  _isAuthorizedDoorRequester(payload, targetScene, authenticatedSenderId = undefined) {
     if (!targetScene) return false;
-    const senderId = payload?.senderId;
+    const senderId = authenticatedSenderId !== undefined ? authenticatedSenderId : payload?.senderId;
     if (game.users?.get) {
-      if (!senderId) return false;
+      if (typeof senderId !== "string" || !senderId) return false;
       const sender = game.users.get(senderId);
       if (!sender || sender.active === false) return false;
       if (sender.isGM) return true;
@@ -1280,16 +1280,22 @@ export const lightingMethods = {
     return !game.paused;
   },
 
-  async _handleRemoteDoorRequest(payload) {
+  async _handleRemoteDoorRequest(payload, authenticatedSenderId = undefined) {
     const dKey = payload?.dKey;
     const sceneId = payload?.sceneId;
     if (typeof dKey !== "string" || !dKey.includes("::") || !sceneId) return;
     const targetScene = game.scenes?.get?.(sceneId);
-    if (!this._isAuthorizedDoorRequester(payload, targetScene)) return;
+    if (!this._isAuthorizedDoorRequester(payload, targetScene, authenticatedSenderId)) return;
 
     const sep = dKey.indexOf("::");
     const levelId = dKey.slice(0, sep);
     const rest = dKey.slice(sep + 2);
+    if (
+      typeof levelId !== "string" ||
+      !levelId ||
+      levelId.startsWith("-=") ||
+      !/^[A-Za-z0-9_-]+$/.test(levelId)
+    ) return;
     if (!/^\d+_\d+_w?\d+$/.test(rest)) return;
     const parts = rest.split("_");
     const sx = Number(parts[0]), sy = Number(parts[1]);
@@ -1359,12 +1365,13 @@ export const lightingMethods = {
     }
   },
 
-  async _onSocketMessage(payload) {
+  async _onSocketMessage(payload, socketSenderId) {
     if (!payload || typeof payload !== "object") return;
-    if (payload.senderId === game.user?.id) return;
+    if (typeof socketSenderId !== "string" || !socketSenderId) return;
+    if (socketSenderId === game.user?.id) return;
 
     // Delegate fog first so activeGM can persist cross-scene / cross-level SHARED fog reveals even on other scenes
-    if (this.fogManager?.handleSocketMessage?.(payload)) return;
+    if (this.fogManager?.handleSocketMessage?.(payload, socketSenderId)) return;
 
     // Never mutate door state / level.edges from unauthenticated client `doorState` socket messages
     // (authoritative GM->client state propagates strictly via server-validated Scene flags in `onSceneUpdate`).
@@ -1374,7 +1381,7 @@ export const lightingMethods = {
     if (game.users?.activeGM?.id !== game.user?.id) return;
 
     if (this.active && payload.sceneId === canvas.scene?.id) {
-      if (!this._isAuthorizedDoorRequester(payload, canvas.scene)) return;
+      if (!this._isAuthorizedDoorRequester(payload, canvas.scene, socketSenderId)) return;
       const info = this._resolveDoorByKey(payload.dKey);
       if (info) {
         const targetDs = payload.ds !== undefined
@@ -1388,7 +1395,7 @@ export const lightingMethods = {
     }
 
     // Cross-scene, cross-level, or unloaded-chunk door request fallback for activeGM
-    await this._handleRemoteDoorRequest(payload);
+    await this._handleRemoteDoorRequest(payload, socketSenderId);
   },
 
   requestDoorState(dKey, targetDs, { playSound = true } = {}) {

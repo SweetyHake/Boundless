@@ -5,6 +5,7 @@ import {
   isSceneBoundlessEditable,
   getUnbakedSceneLevels
 } from "./scene-baker.mjs";
+import { openWallOptimizerDialog } from "./wall-optimizer.mjs";
 import { MODULE_ID, loc, escapeHtml } from "./utils.mjs";
 
 const activeBakeScenes = new Set();
@@ -338,11 +339,25 @@ export function registerConfigUI(controller) {
       return Boolean(scene && !activeBakeScenes.has(scene.id) && !openBakeDialogs.has(scene.id) && isSceneBoundlessEditable(scene) && !isChunkedScene(scene));
     };
 
+    const canOptimizeWalls = (li) => {
+      if (!game.user?.isGM) return false;
+      const scene = resolveSceneFromContextEl(li);
+      const wallCount = scene?.walls?.size ?? scene?.walls?.length ?? 0;
+      return Boolean(scene && wallCount >= 2);
+    };
+
     pushOption(
       loc("BOUNDLESS.Optimize.ContextMenu"),
       '<i class="fa-solid fa-bolt"></i>',
       canOptimize,
       (scene) => openOptimizeSceneDialog(controller, scene)
+    );
+
+    pushOption(
+      loc("BOUNDLESS.WallOpt.ContextMenu"),
+      '<i class="fa-solid fa-wand-magic-sparkles"></i>',
+      canOptimizeWalls,
+      (scene) => openWallOptimizerDialog(scene)
     );
 
     pushOption(

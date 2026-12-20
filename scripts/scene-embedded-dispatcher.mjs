@@ -1,93 +1,125 @@
+import { registerWrapper } from "./wrapper.mjs";
+
 /**
- * Unified reversible dispatcher for `scene.updateEmbeddedDocuments` and
- * `scene.deleteEmbeddedDocuments`.
+ * Unified reversible `libWrapper` dispatcher for `Scene#updateEmbeddedDocuments`
+ * and `Scene#deleteEmbeddedDocuments`.
  *
- * Replaces duplicate independent monkey-patches in `wall-editor.mjs` and
- * `layer-editors.mjs` so unmount order never corrupts the scene prototype chain.
+ * Wraps the Scene document prototype strictly via `libWrapper` (zero instance
+ * monkey-patching), routes virtual Boundless documents to active editor handlers,
+ * and chains remaining native documents through `wrapped(...)` so all third-party
+ * `libWrapper` modules continue to run in order.
  */
 
-const SCENE_STATES = new WeakMap();
+const SCENE_HANDLERS = new WeakMap();
+const ACTIVE_SCENES = new Set();
 
-function getOrInstallState(scene) {
-  let st = SCENE_STATES.get(scene);
-  if (st) return st;
+let _updateHandle = null;
+let _deleteHandle = null;
 
-  const origUpdate = scene.updateEmbeddedDocuments.bind(scene);
-  const origDelete = scene.deleteEmbeddedDocuments.bind(scene);
-  const ownUpdate = Object.prototype.hasOwnProperty.call(scene, "updateEmbeddedDocuments");
-  const ownDelete = Object.prototype.hasOwnProperty.call(scene, "deleteEmbeddedDocuments");
-  const rawOwnUpdate = ownUpdate ? scene.updateEmbeddedDocuments : null;
-  const rawOwnDelete = ownDelete ? scene.deleteEmbeddedDocuments : null;
+function resolveSceneProtoPath(scene, methodName) {
+  const cfgScene = globalThis.CONFIG?.Scene?.documentClass;
+  const coreScene = globalThis.foundry?.documents?.Scene;
 
-  st = {
-    handlers: new Map(), // docName -> Set<{ onUpdate?, onDelete? }>
-    origUpdate,
-    origDelete,
-    ownUpdate,
-    ownDelete,
-    rawOwnUpdate,
-    rawOwnDelete,
-    wrappedUpdate: null,
-    wrappedDelete: null
-  };
-
-  st.wrappedUpdate = async function (embeddedName, updates = [], operation = {}) {
-    const set = st.handlers.get(embeddedName);
-    if (!set || set.size === 0 || !Array.isArray(updates) || !updates.length) {
-      return st.origUpdate(embeddedName, updates, operation);
-    }
-    let remaining = updates;
-    const handledDocs = [];
-    for (const h of set) {
-      if (typeof h.onUpdate !== "function" || !remaining.length) continue;
-      const res = await h.onUpdate(remaining, operation);
-      if (!res) continue;
-      if (Array.isArray(res.handled) && res.handled.length) handledDocs.push(...res.handled);
-      if (Array.isArray(res.remaining)) remaining = res.remaining;
-    }
-    if (!remaining.length) return handledDocs;
-    const nativeRes = await st.origUpdate(embeddedName, remaining, operation);
-    return handledDocs.length ? [...handledDocs, ...(nativeRes || [])] : nativeRes;
-  };
-
-  st.wrappedDelete = async function (embeddedName, ids = [], operation = {}) {
-    const set = st.handlers.get(embeddedName);
-    if (!set || set.size === 0 || !Array.isArray(ids) || !ids.length) {
-      return st.origDelete(embeddedName, ids, operation);
-    }
-    let remaining = ids;
-    const handledDocs = [];
-    for (const h of set) {
-      if (typeof h.onDelete !== "function" || !remaining.length) continue;
-      const res = await h.onDelete(remaining, operation);
-      if (!res) continue;
-      if (Array.isArray(res.handled) && res.handled.length) handledDocs.push(...res.handled);
-      if (Array.isArray(res.remaining)) remaining = res.remaining;
-    }
-    if (!remaining.length) return handledDocs;
-    const nativeRes = await st.origDelete(embeddedName, remaining, operation);
-    return handledDocs.length ? [...handledDocs, ...(nativeRes || [])] : nativeRes;
-  };
-
-  scene.updateEmbeddedDocuments = st.wrappedUpdate;
-  scene.deleteEmbeddedDocuments = st.wrappedDelete;
-  SCENE_STATES.set(scene, st);
-  return st;
+  // Prefer CONFIG.Scene.documentClass.prototype when it defines its own override
+  // of `methodName` so system subclasses cannot bypass or pre-validate virtual IDs.
+  if (
+    cfgScene?.prototype &&
+    (!scene || scene instanceof cfgScene) &&
+    Object.prototype.hasOwnProperty.call(cfgScene.prototype, methodName)
+  ) {
+    return "CONFIG.Scene.documentClass.prototype";
+  }
+  if (coreScene?.prototype && (!scene || scene instanceof coreScene)) {
+    return "foundry.documents.Scene.prototype";
+  }
+  if (cfgScene?.prototype && (!scene || scene instanceof cfgScene)) {
+    return "CONFIG.Scene.documentClass.prototype";
+  }
+  if (coreScene?.prototype) return "foundry.documents.Scene.prototype";
+  if (cfgScene?.prototype) return "CONFIG.Scene.documentClass.prototype";
+  if (globalThis.Scene?.prototype) return "Scene.prototype";
+  return null;
 }
 
-function maybeUninstallState(scene, st) {
-  for (const set of st.handlers.values()) {
-    if (set.size > 0) return;
+function ensureSceneWrappers(scene) {
+  const updateAlive = Boolean(_updateHandle?.isActive?.());
+  const deleteAlive = Boolean(_deleteHandle?.isActive?.());
+  if (updateAlive && deleteAlive) return true;
+  if (!updateAlive) _updateHandle = null;
+  if (!deleteAlive) _deleteHandle = null;
+
+  const updateProtoPath = resolveSceneProtoPath(scene, "updateEmbeddedDocuments");
+  const deleteProtoPath = resolveSceneProtoPath(scene, "deleteEmbeddedDocuments");
+  if (!updateProtoPath || !deleteProtoPath) return false;
+
+  if (!_updateHandle) {
+    _updateHandle = registerWrapper(
+      `${updateProtoPath}.updateEmbeddedDocuments`,
+      async function (wrapped, embeddedName, updates = [], operation = {}) {
+        const handlersByDoc = SCENE_HANDLERS.get(this);
+        const set = handlersByDoc?.get(embeddedName);
+        if (!set || set.size === 0 || !Array.isArray(updates) || !updates.length) {
+          return wrapped(embeddedName, updates, operation);
+        }
+        let remaining = updates;
+        const handledDocs = [];
+        for (const h of set) {
+          if (typeof h.onUpdate !== "function" || !remaining.length) continue;
+          const res = await h.onUpdate(remaining, operation);
+          if (!res) continue;
+          if (Array.isArray(res.handled) && res.handled.length) handledDocs.push(...res.handled);
+          if (Array.isArray(res.remaining)) remaining = res.remaining;
+        }
+        if (!remaining.length) return handledDocs;
+        const nativeRes = await wrapped(embeddedName, remaining, operation);
+        return handledDocs.length ? [...handledDocs, ...(nativeRes || [])] : nativeRes;
+      },
+      { key: "virtualEditors:updateEmbeddedDocuments", type: "MIXED" }
+    );
   }
-  if (scene.updateEmbeddedDocuments === st.wrappedUpdate) {
-    if (st.ownUpdate) scene.updateEmbeddedDocuments = st.rawOwnUpdate;
-    else delete scene.updateEmbeddedDocuments;
+
+  if (!_deleteHandle) {
+    _deleteHandle = registerWrapper(
+      `${deleteProtoPath}.deleteEmbeddedDocuments`,
+      async function (wrapped, embeddedName, ids = [], operation = {}) {
+        const handlersByDoc = SCENE_HANDLERS.get(this);
+        const set = handlersByDoc?.get(embeddedName);
+        if (!set || set.size === 0 || !Array.isArray(ids) || !ids.length) {
+          return wrapped(embeddedName, ids, operation);
+        }
+        let remaining = ids;
+        const handledDocs = [];
+        for (const h of set) {
+          if (typeof h.onDelete !== "function" || !remaining.length) continue;
+          const res = await h.onDelete(remaining, operation);
+          if (!res) continue;
+          if (Array.isArray(res.handled) && res.handled.length) handledDocs.push(...res.handled);
+          if (Array.isArray(res.remaining)) remaining = res.remaining;
+        }
+        if (!remaining.length) return handledDocs;
+        const nativeRes = await wrapped(embeddedName, remaining, operation);
+        return handledDocs.length ? [...handledDocs, ...(nativeRes || [])] : nativeRes;
+      },
+      { key: "virtualEditors:deleteEmbeddedDocuments", type: "MIXED" }
+    );
   }
-  if (scene.deleteEmbeddedDocuments === st.wrappedDelete) {
-    if (st.ownDelete) scene.deleteEmbeddedDocuments = st.rawOwnDelete;
-    else delete scene.deleteEmbeddedDocuments;
+
+  if (!_updateHandle || !_deleteHandle) {
+    _updateHandle?.unregister?.();
+    _deleteHandle?.unregister?.();
+    _updateHandle = null;
+    _deleteHandle = null;
+    return false;
   }
-  SCENE_STATES.delete(scene);
+  return true;
+}
+
+function maybeReleaseSceneWrappers() {
+  if (ACTIVE_SCENES.size > 0) return;
+  _updateHandle?.unregister?.();
+  _deleteHandle?.unregister?.();
+  _updateHandle = null;
+  _deleteHandle = null;
 }
 
 /**
@@ -98,20 +130,33 @@ export function registerSceneEmbeddedHandler(scene, docName, handler) {
   if (!scene || typeof scene.updateEmbeddedDocuments !== "function" || !docName || !handler) {
     return () => {};
   }
-  const st = getOrInstallState(scene);
-  let set = st.handlers.get(docName);
+  if (!ensureSceneWrappers(scene)) {
+    return () => {};
+  }
+
+  let handlersByDoc = SCENE_HANDLERS.get(scene);
+  if (!handlersByDoc) {
+    handlersByDoc = new Map();
+    SCENE_HANDLERS.set(scene, handlersByDoc);
+  }
+  let set = handlersByDoc.get(docName);
   if (!set) {
     set = new Set();
-    st.handlers.set(docName, set);
+    handlersByDoc.set(docName, set);
   }
   set.add(handler);
+  ACTIVE_SCENES.add(scene);
 
   let active = true;
   return () => {
     if (!active) return;
     active = false;
     set.delete(handler);
-    if (set.size === 0) st.handlers.delete(docName);
-    maybeUninstallState(scene, st);
+    if (set.size === 0) handlersByDoc.delete(docName);
+    if (handlersByDoc.size === 0) {
+      SCENE_HANDLERS.delete(scene);
+      ACTIVE_SCENES.delete(scene);
+    }
+    maybeReleaseSceneWrappers();
   };
 }

@@ -1,0 +1,1200 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+import { installFoundryMocks } from "./helpers/foundry-mock.mjs";
+import {
+  PERF_CONFIG,
+  activePatches,
+  isChatlogPruneActive,
+  isAgPerfCoreIdleFpsActive,
+  getPerfStatus
+} from "../scripts/perf-patcher.mjs";
+import { createPanHoverDeferrer, setEnrichObserver } from "../scripts/perf-cpu.mjs";
+import {
+  computeAdaptiveFpsTarget,
+  createHighFpsScheduler,
+  installAdaptiveFpsEngine,
+  applyAdaptiveFps,
+  teardownAdaptiveFps
+} from "../scripts/perf-fps.mjs";
+import {
+  normalizeRenderOptions,
+  isMergeableRenderOptions,
+  selectRootSheetTargets,
+  collectDnd5eAndTidySheetTargets,
+  createSheetRenderMerger
+} from "../scripts/perf-sheets.mjs";
+import { ChatLogLimiterState } from "../scripts/perf-chat.mjs";
+import { createWindowDragOptimizer } from "../scripts/perf-ui.mjs";
+import {
+  isAnimatedPngBuffer,
+  detectConvertibleFormat,
+  toWebpFileName,
+  convertImageFileToWebp
+} from "../scripts/perf-webp-upload.mjs";
+import {
+  planWallSimplification,
+  planWallGapRepair,
+  planCombinedWallOptimization,
+  optimizeSceneWalls,
+  undoWallOptimization
+} from "../scripts/wall-optimizer.mjs";
+import {
+  unionIntervalLength,
+  medianMs,
+  withRulesDisabled,
+  styleSheetLabel,
+  BoundlessRenderProfiler
+} from "../scripts/perf-diagnostics.mjs";
+
+installFoundryMocks();
+
+// ---------------------------------------------------------------------------
+// 1. Smooth Pan/Zoom deferHover
+// ---------------------------------------------------------------------------
+
+test("panHoverDeferrer suppresses emulateMoveEvent during pan and fires once after settle", async () => {
+  let triggered = 0;
+  let deferred = 0;
+  const view = { id: "view1" };
+  const deferrer = createPanHoverDeferrer({
+    isEnabled: () => true,
+    restoreDelayMs: 25,
+    getView: () => view,
+    isCanvasReady: () => true,
+    triggerEmulateMove: () => { triggered++; },
+    onDefer: () => { deferred++; }
+  });
+
+  assert.equal(deferrer.shouldDefer(), false);
+  deferrer.onPan();
+  assert.equal(deferrer.isMoving(), true);
+  assert.equal(deferrer.shouldDefer(), true);
+  assert.equal(deferrer.shouldDefer(), true);
+  assert.equal(deferred, 2);
+  assert.equal(triggered, 0);
+
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(deferrer.isMoving(), false);
+  assert.equal(triggered, 1);
+});
+
+test("panHoverDeferrer does not defer while LMB is held and suppresses stale canvasTearDown", () => {
+  let triggered = 0;
+  let currentView = { id: "v1" };
+  const deferrer = createPanHoverDeferrer({
+    isEnabled: () => true,
+    restoreDelayMs: 100,
+    getView: () => currentView,
+    isCanvasReady: () => true,
+    triggerEmulateMove: () => { triggered++; }
+  });
+
+  // LMB held: pan should not engage defer
+  deferrer.onPointerDown({ button: 0 });
+  deferrer.onPan();
+  assert.equal(deferrer.shouldDefer(), false);
+  deferrer.onPointerUp({ button: 0 });
+
+  // Pan without LMB, then teardown before settle -> no emulateMoveEvent
+  deferrer.onPan();
+  assert.equal(deferrer.shouldDefer(), true);
+  deferrer.onTearDown();
+  assert.equal(deferrer.isMoving(), false);
+  assert.equal(triggered, 0);
+
+  // Pan, then view replaced before pointerdown -> no emulateMoveEvent to stale canvas
+  deferrer.onPan();
+  currentView = { id: "v2" };
+  deferrer.onPointerDown({ button: 2 });
+  assert.equal(triggered, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 2. Adaptive FPS & High-FPS Scheduler & AG Perf Core yield
+// ---------------------------------------------------------------------------
+
+test("computeAdaptiveFpsTarget respects core ceiling, focus, idle, and uncapped mode", () => {
+  // Active and focused with core 60 FPS
+  assert.deepEqual(
+    computeAdaptiveFpsTarget({ baseFps: 60, maxFps: 0, unfocusedFps: 10, idleFps: 15, idleDelayMs: 5000, focused: true, idleForMs: 100 }),
+    { ceiling: 60, target: 60, limited: false }
+  );
+
+  // Never exceeds core baseFps even when custom maxFps is higher
+  assert.deepEqual(
+    computeAdaptiveFpsTarget({ baseFps: 60, maxFps: 144, focused: true, idleForMs: 0 }),
+    { ceiling: 60, target: 60, limited: false }
+  );
+
+  // Uncapped core (baseFps = 0) + custom 144 FPS cap
+  assert.deepEqual(
+    computeAdaptiveFpsTarget({ baseFps: 0, maxFps: 144, focused: true, idleForMs: 0 }),
+    { ceiling: 144, target: 144, limited: false }
+  );
+
+  // Unfocused drops to unfocusedFps
+  assert.deepEqual(
+    computeAdaptiveFpsTarget({ baseFps: 0, maxFps: 144, unfocusedFps: 10, idleFps: 15, focused: false, idleForMs: 100 }),
+    { ceiling: 144, target: 10, limited: true }
+  );
+
+  // Idle drops to idleFps
+  assert.deepEqual(
+    computeAdaptiveFpsTarget({ baseFps: 60, maxFps: 0, unfocusedFps: 10, idleFps: 15, idleDelayMs: 5000, focused: true, idleForMs: 6000 }),
+    { ceiling: 60, target: 15, limited: true }
+  );
+});
+
+test("createHighFpsScheduler paces >60 FPS fractionally and nudges PIXI _lastFrame", () => {
+  const sched = createHighFpsScheduler();
+  const ticker = { maxFPS: 120, lastTime: 1000, _lastFrame: 1000, _minElapsedMS: 8.333 };
+  let runs = 0;
+  const wrapped = function (now) {
+    runs++;
+    this.lastTime = now;
+    this._lastFrame = now;
+    return now;
+  };
+
+  // Too early (4ms after 1000ms at 120Hz = 8.333ms interval) -> skipped
+  sched.step(ticker, wrapped, 1004);
+  assert.equal(runs, 0);
+
+  // At 1008.4ms -> due! Even though (1008.4 - 1000) | 0 === 8 < 8.333, scheduler nudges _lastFrame before calling wrapped
+  let seenLastFrame = null;
+  const wrappedInspect = function (now) {
+    seenLastFrame = this._lastFrame;
+    return wrapped.call(this, now);
+  };
+  sched.step(ticker, wrappedInspect, 1008.4);
+  assert.equal(runs, 1);
+  assert.ok(seenLastFrame <= 1008.4 - 9);
+});
+
+test("isAgPerfCoreIdleFpsActive and isChatlogPruneActive detect active conflicting modules accurately", () => {
+  const savedModules = game.modules;
+  const savedSettings = game.settings;
+  try {
+    const modMap = new Map();
+    const settingVals = new Map();
+    game.modules = modMap;
+    game.settings = {
+      get: (mod, key) => settingVals.get(`${mod}.${key}`)
+    };
+
+    assert.equal(isAgPerfCoreIdleFpsActive(), false);
+    assert.equal(isChatlogPruneActive(), false);
+
+    modMap.set("ag-perf-core", { active: true });
+    settingVals.set("ag-perf-core.idleFpsLimiter", false);
+    assert.equal(isAgPerfCoreIdleFpsActive(), false);
+
+    settingVals.set("ag-perf-core.idleFpsLimiter", true);
+    assert.equal(isAgPerfCoreIdleFpsActive(), true);
+
+    modMap.set("chatlog-prune", { active: true });
+    settingVals.set("chatlog-prune.enabled", false);
+    assert.equal(isChatlogPruneActive(), false);
+
+    settingVals.set("chatlog-prune.enabled", true);
+    assert.equal(isChatlogPruneActive(), true);
+    assert.equal(getPerfStatus().conflicts.chatlogPrune, true);
+  } finally {
+    game.modules = savedModules;
+    game.settings = savedSettings;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. Sheet Render Coalescing & Minimized Defer
+// ---------------------------------------------------------------------------
+
+test("selectRootSheetTargets deduplicates and excludes subclasses without touching ApplicationV2", () => {
+  class AppV2 { render() {} }
+  class BaseActorSheet extends AppV2 {}
+  class CharacterActorSheet extends BaseActorSheet {}
+  class ItemSheet5e extends AppV2 {}
+  class ContainerSheet extends ItemSheet5e {}
+  class TidyCharSheet extends AppV2 {}
+
+  const root = {
+    dnd5e: {
+      applications: {
+        actor: { BaseActorSheet, MultiActorSheet: CharacterActorSheet },
+        item: { ItemSheet5e, ContainerSheet }
+      }
+    },
+    CONFIG: {
+      TIDY5E: {
+        applications: {
+          actor: { TidyCharSheet, DupChar: TidyCharSheet },
+          item: {}
+        }
+      }
+    }
+  };
+
+  const targets = collectDnd5eAndTidySheetTargets(root);
+  const paths = targets.map((t) => t.path);
+  assert.deepEqual(paths, [
+    "dnd5e.applications.actor.BaseActorSheet",
+    "dnd5e.applications.item.ItemSheet5e",
+    "CONFIG.TIDY5E.applications.actor.TidyCharSheet"
+  ]);
+  assert.equal(targets.some((t) => t.cls === AppV2), false);
+
+  // Explicit check with selectRootSheetTargets
+  const direct = selectRootSheetTargets([
+    { path: "child", cls: CharacterActorSheet },
+    { path: "parent", cls: BaseActorSheet }
+  ]);
+  assert.deepEqual(direct.map((t) => t.path), ["parent"]);
+});
+
+test("isMergeableRenderOptions filters force, parts, position, unknown keys, and non-tidy updateUser", () => {
+  assert.equal(isMergeableRenderOptions(normalizeRenderOptions({}, {})), true);
+  assert.equal(isMergeableRenderOptions(normalizeRenderOptions({ renderContext: "updateItem" })), true);
+  assert.equal(isMergeableRenderOptions(normalizeRenderOptions({ tidy: { soft: true } })), true);
+  assert.equal(isMergeableRenderOptions(normalizeRenderOptions(true, {})), false);
+  assert.equal(isMergeableRenderOptions(normalizeRenderOptions({ force: true })), false);
+  assert.equal(isMergeableRenderOptions(normalizeRenderOptions({ parts: ["inventory"] })), false);
+  assert.equal(isMergeableRenderOptions(normalizeRenderOptions({ position: { left: 10 } })), false);
+  assert.equal(isMergeableRenderOptions(normalizeRenderOptions({ tidy: { soft: true, other: 1 } })), false);
+  assert.equal(isMergeableRenderOptions(normalizeRenderOptions({ renderContext: "updateUser", renderData: {} })), false);
+  assert.equal(
+    isMergeableRenderOptions(normalizeRenderOptions({ renderContext: "updateUser", renderData: { flags: { "tidy5e-sheet": {} } } })),
+    true
+  );
+});
+
+test("createSheetRenderMerger coalesces in-flight bursts, preserves soft iff all soft, and defers minimized sheets", async () => {
+  let mergedCount = 0;
+  let deferredCount = 0;
+  const merger = createSheetRenderMerger({
+    isEnabled: () => true,
+    shouldDeferMinimized: () => true,
+    onMerged: () => { mergedCount++; },
+    onDeferred: () => { deferredCount++; }
+  });
+
+  const calls = [];
+  const resolvers = [];
+  const sheet = {
+    rendered: true,
+    minimized: false,
+    render(options = {}, extra = {}) {
+      return merger.render(this, (o, e) => {
+        calls.push([o, e]);
+        return new Promise((resolve) => resolvers.push(() => resolve(this)));
+      }, options, extra);
+    }
+  };
+
+  // Start first render
+  const p1 = sheet.render({ renderContext: "updateActor" });
+  // Burst of 3 renders while #1 is in flight: 2 soft + 1 non-soft -> final merged must NOT be soft
+  const p2 = sheet.render({ renderContext: "updateItem", tidy: { soft: true } });
+  const p3 = sheet.render({ renderContext: "updateActiveEffect", tidy: { soft: true } });
+  const p4 = sheet.render({ renderContext: "updateActor" });
+
+  assert.equal(calls.length, 1);
+  assert.equal(mergedCount, 3);
+  assert.equal(p2, p3);
+  assert.equal(p3, p4);
+
+  // Finish #1 -> triggers exactly 1 merged trailing render
+  resolvers.shift()();
+  await p1;
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1][0].renderContext, "boundlessMergedRender");
+  assert.equal(calls[1][0].tidy, undefined);
+
+  // Finish merged render -> resolves p2/p3/p4
+  resolvers.shift()();
+  const res = await Promise.all([p2, p3, p4]);
+  assert.deepEqual(res, [sheet, sheet, sheet]);
+
+  // All-soft burst preserves tidy.soft = true
+  const ps1 = sheet.render({ tidy: { soft: true } });
+  const ps2 = sheet.render({ tidy: { soft: true } });
+  const ps3 = sheet.render({ tidy: { soft: true } });
+  resolvers.shift()();
+  await ps1;
+  assert.deepEqual(calls[3][0], { renderContext: "boundlessMergedRender", tidy: { soft: true } });
+  resolvers.shift()();
+  await Promise.all([ps2, ps3]);
+
+  // Minimized sheet defers until maximize
+  sheet.minimized = true;
+  const pm = await sheet.render({ renderContext: "updateActor" });
+  assert.equal(pm, sheet);
+  assert.equal(deferredCount, 1);
+  assert.equal(calls.length, 4);
+
+  sheet.minimized = false;
+  merger.onMaximize(sheet);
+  assert.equal(calls.length, 5);
+  resolvers.shift()();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // Minimizing while a render is in flight turns pending into dirty instead of rendering minimized
+  const pm1 = sheet.render({ renderContext: "updateActor" });
+  const pm2 = sheet.render({ renderContext: "updateItem" });
+  sheet.minimized = true;
+  resolvers.shift()();
+  await Promise.all([pm1, pm2]);
+  assert.equal(calls.length, 6);
+
+  // settleAll renders deferred open sheets when feature is disabled
+  sheet.minimized = false;
+  merger.settleAll();
+  assert.equal(calls.length, 7);
+  resolvers.shift()();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // Closing with pending render resolves pending cleanly instead of hanging
+  const pc1 = sheet.render();
+  const pc2 = sheet.render();
+  merger.onClose(sheet);
+  sheet.rendered = false;
+  resolvers.shift()();
+  const [rc1, rc2] = await Promise.all([pc1, pc2]);
+  assert.equal(rc1, sheet);
+  assert.equal(rc2, sheet);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Lazy Chat DOM Limiter
+// ---------------------------------------------------------------------------
+
+function createMockChatDom(messageIds) {
+  const children = [];
+  const log = {
+    children,
+    prepend(...els) {
+      for (let i = els.length - 1; i >= 0; i--) {
+        els[i].parent = log;
+        els[i].isConnected = true;
+        children.unshift(els[i]);
+      }
+    }
+  };
+  const makeEl = (id, idx) => {
+    const el = {
+      dataset: { messageId: id },
+      hidden: false,
+      isConnected: true,
+      parent: log,
+      _top: idx * 50,
+      toggleAttribute(attr, force) {
+        if (attr === "hidden") this.hidden = force === undefined ? !this.hidden : Boolean(force);
+      },
+      removeAttribute(attr) {
+        if (attr === "hidden") this.hidden = false;
+      },
+      remove() {
+        const i = children.indexOf(this);
+        if (i >= 0) children.splice(i, 1);
+        this.isConnected = false;
+      },
+      after(...els) {
+        const i = children.indexOf(this);
+        if (i < 0) return;
+        for (const e of els) {
+          e.parent = log;
+          e.isConnected = true;
+        }
+        children.splice(i + 1, 0, ...els);
+      },
+      get nextElementSibling() {
+        const i = children.indexOf(this);
+        return i >= 0 ? (children[i + 1] ?? null) : null;
+      },
+      getBoundingClientRect() {
+        const i = children.indexOf(this);
+        const top = (i >= 0 ? i : 0) * 50 - scroller.scrollTop;
+        return { top, bottom: top + 50 };
+      }
+    };
+    return el;
+  };
+
+  for (let i = 0; i < messageIds.length; i++) {
+    children.push(makeEl(messageIds[i], i));
+  }
+
+  const scroller = {
+    scrollTop: 5000,
+    clientHeight: 200,
+    querySelector: (sel) => (sel === ".chat-log" ? log : null),
+    getBoundingClientRect: () => ({ top: 0, bottom: 200 }),
+    addEventListener() {},
+    removeEventListener() {}
+  };
+
+  return { scroller, log, makeEl };
+}
+
+test("ChatLogLimiterState trims excess DOM messages with hidden anchor and restores on scroll/disable", async () => {
+  const ids = Array.from({ length: 12 }, (_, i) => `m${i + 1}`);
+  const msgMap = new Map(ids.map((id) => [id, { id, visible: true, logged: true }]));
+  const messages = {
+    get: (id) => msgMap.get(id),
+    contents: [...msgMap.values()]
+  };
+
+  const { scroller, log, makeEl } = createMockChatDom(ids);
+  class FakeChatLog {
+    rendered = true;
+    isAtBottom = true;
+    isPopout = false;
+    element = { querySelector: (sel) => (sel === ".chat-scroll" ? scroller : null) };
+    static async renderMessage(msg) {
+      return makeEl(msg.id, 0);
+    }
+  }
+  const app = new FakeChatLog();
+
+  let unloadedStat = 0;
+  let restoredStat = 0;
+  const state = new ChatLogLimiterState(
+    app,
+    scroller,
+    () => ({ enabled: true, keepMessages: 5, loadOnScroll: true }),
+    {
+      getMessages: () => messages,
+      onUnloaded: (n) => { unloadedStat += n; },
+      onRestored: (n) => { restoredStat += n; }
+    }
+  );
+
+  // Not at bottom -> should NOT trim when loadOnScroll is true
+  app.isAtBottom = false;
+  assert.equal(state.trim(), 0);
+
+  // At bottom -> keeps anchor (m1, hidden) + 5 newest (m8..m12), unloads m2..m7 (6 messages)
+  app.isAtBottom = true;
+  const trimmed = state.trim();
+  assert.equal(trimmed, 6);
+  assert.equal(unloadedStat, 6);
+  assert.equal(state.anchorId, "m1");
+  assert.equal(log.children[0].dataset.messageId, "m1");
+  assert.equal(log.children[0].hidden, true);
+  assert.deepEqual(state.unloaded, ["m2", "m3", "m4", "m5", "m6", "m7"]);
+  assert.equal(msgMap.get("m2").logged, false);
+  assert.equal(msgMap.get("m12").logged, true);
+
+  // Scrolling up triggers renderBatch(3) -> restores m5, m6, m7 without calling core wrapped
+  let coreBatchCalled = 0;
+  await state.handleRenderBatch(() => { coreBatchCalled++; }, 3);
+  assert.equal(coreBatchCalled, 0);
+  assert.equal(restoredStat, 3);
+  assert.deepEqual(state.unloaded, ["m2", "m3", "m4"]);
+  assert.equal(log.children[0].hidden, true);
+  assert.equal(msgMap.get("m7").logged, true);
+
+  // Deleting an unloaded message forgets it without calling core wrapped
+  let coreDeleteCalled = 0;
+  await state.handleDeleteMessage(() => { coreDeleteCalled++; }, "m3", {});
+  assert.equal(coreDeleteCalled, 0);
+  assert.deepEqual(state.unloaded, ["m2", "m4"]);
+
+  // Deleting anchor promotes m2 to new anchor before delegating to core wrapped
+  await state.handleDeleteMessage((id) => {
+    coreDeleteCalled++;
+    const idx = log.children.findIndex((c) => c.dataset.messageId === id);
+    if (idx >= 0) log.children.splice(idx, 1);
+  }, "m1", {});
+  assert.equal(coreDeleteCalled, 1);
+  assert.equal(state.anchorId, "m2");
+  assert.deepEqual(state.unloaded, ["m4"]);
+
+  // Disabling with restore=true restores remaining unloaded messages and unhides anchor
+  await state.destroy({ restore: true });
+  assert.deepEqual(state.unloaded, []);
+  assert.equal(log.children[0].dataset.messageId, "m2");
+  assert.equal(log.children[0].hidden, false);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Window Drag & Resize Optimizer
+// ---------------------------------------------------------------------------
+
+test("createWindowDragOptimizer toggles drag/resize classes and ignores header buttons", () => {
+  const listeners = new Map();
+  const makeTarget = (matches) => ({
+    closest: (sel) => matches[sel] ?? null
+  });
+  const classSet = new Set();
+  const appEl = {
+    classList: {
+      add: (...c) => c.forEach((x) => classSet.add(x)),
+      remove: (...c) => c.forEach((x) => classSet.delete(x))
+    }
+  };
+  const doc = {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    querySelectorAll: () => []
+  };
+  const win = { addEventListener() {}, removeEventListener() {} };
+
+  let hideContent = true;
+  const opt = createWindowDragOptimizer({
+    doc,
+    win,
+    isEnabled: () => true,
+    shouldHideContent: () => hideContent,
+    safetyTimeoutMs: 5000
+  });
+  opt.attach();
+
+  // Click on header button -> ignored
+  const btnTarget = makeTarget({
+    ".window-header": { closest: () => appEl },
+    "button, a, [data-action], input, select": {}
+  });
+  opt.onPointerDown({ target: btnTarget });
+  assert.equal(classSet.size, 0);
+
+  // Drag on header -> adds dragging + hide-content
+  const headerTarget = makeTarget({
+    ".window-header": { closest: () => appEl }
+  });
+  opt.onPointerDown({ target: headerTarget });
+  assert.equal(classSet.has("boundless-dragging"), true);
+  assert.equal(classSet.has("boundless-hide-content"), true);
+  assert.equal(opt.activeCount(), 1);
+
+  // Pointer up -> clears classes
+  for (const fn of [...(listeners.get("pointerup") ?? [])]) fn();
+  assert.equal(classSet.size, 0);
+  assert.equal(opt.activeCount(), 0);
+
+  // Resize handle with hideContent=false -> only resizing class
+  hideContent = false;
+  const resizeTarget = makeTarget({
+    ".window-resize-handle, .window-resizable-handle, .resize-handle": { closest: () => appEl }
+  });
+  opt.onPointerDown({ target: resizeTarget });
+  assert.equal(classSet.has("boundless-resizing"), true);
+  assert.equal(classSet.has("boundless-hide-content"), false);
+
+  opt.detach();
+  assert.equal(classSet.size, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 6. WebP Upload & APNG Detection
+// ---------------------------------------------------------------------------
+
+function makePngBuffer(chunks) {
+  const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  let total = sig.length;
+  for (const c of chunks) total += 12 + c.dataLen;
+  const buf = new ArrayBuffer(total);
+  const bytes = new Uint8Array(buf);
+  const view = new DataView(buf);
+  bytes.set(sig, 0);
+  let off = 8;
+  for (const c of chunks) {
+    view.setUint32(off, c.lengthOverride ?? c.dataLen);
+    for (let i = 0; i < 4; i++) view.setUint8(off + 4 + i, c.type.charCodeAt(i));
+    off += 12 + c.dataLen;
+  }
+  return buf;
+}
+
+test("isAnimatedPngBuffer detects APNG acTL and safely handles static/corrupt PNGs", () => {
+  const staticPng = makePngBuffer([{ type: "IHDR", dataLen: 13 }, { type: "IDAT", dataLen: 8 }]);
+  const apng = makePngBuffer([{ type: "IHDR", dataLen: 13 }, { type: "acTL", dataLen: 8 }, { type: "IDAT", dataLen: 8 }]);
+  const corruptOverflow = makePngBuffer([{ type: "IHDR", dataLen: 13, lengthOverride: 0xffffffff }]);
+
+  assert.equal(isAnimatedPngBuffer(staticPng), false);
+  assert.equal(isAnimatedPngBuffer(apng), true);
+  assert.equal(isAnimatedPngBuffer(corruptOverflow), false);
+  assert.equal(isAnimatedPngBuffer(new Uint8Array([1, 2, 3])), false);
+});
+
+test("convertImageFileToWebp converts eligible files and skips APNG, small, webp, or larger outputs", async () => {
+  assert.equal(detectConvertibleFormat({ name: "map.png", type: "image/png" }), "png");
+  assert.equal(detectConvertibleFormat({ name: "map.jpg", type: "image/jpeg" }), "jpeg");
+  assert.equal(detectConvertibleFormat({ name: "map.webp", type: "image/webp" }), null);
+  assert.equal(toWebpFileName("castle.room.PNG"), "castle.room.webp");
+
+  const staticPngBuf = makePngBuffer([{ type: "IHDR", dataLen: 13 }, { type: "IDAT", dataLen: 8 }]);
+  const apngBuf = makePngBuffer([{ type: "IHDR", dataLen: 13 }, { type: "acTL", dataLen: 8 }, { type: "IDAT", dataLen: 8 }]);
+
+  const makeFakeFile = (name, type, size, buf) => ({
+    name,
+    type,
+    size,
+    lastModified: 12345,
+    arrayBuffer: async () => buf
+  });
+
+  // Too small -> null
+  const small = await convertImageFileToWebp(
+    makeFakeFile("tiny.png", "image/png", 50 * 1024, staticPngBuf),
+    { _allowFileLike: true, minSizeKb: 100, encode: async () => ({ type: "image/webp", size: 1000 }) }
+  );
+  assert.equal(small, null);
+
+  // APNG -> null
+  const anim = await convertImageFileToWebp(
+    makeFakeFile("anim.png", "image/png", 200 * 1024, apngBuf),
+    { _allowFileLike: true, minSizeKb: 100, encode: async () => ({ type: "image/webp", size: 1000 }) }
+  );
+  assert.equal(anim, null);
+
+  // Output not smaller -> null
+  const notSmaller = await convertImageFileToWebp(
+    makeFakeFile("big.jpg", "image/jpeg", 150 * 1024, new ArrayBuffer(10)),
+    { _allowFileLike: true, minSizeKb: 100, encode: async () => ({ type: "image/webp", size: 160 * 1024 }) }
+  );
+  assert.equal(notSmaller, null);
+
+  // Valid smaller WebP -> converted
+  const converted = await convertImageFileToWebp(
+    makeFakeFile("photo.jpeg", "image/jpeg", 300 * 1024, new ArrayBuffer(10)),
+    { _allowFileLike: true, minSizeKb: 100, encode: async () => new Blob([new Uint8Array(90 * 1024)], { type: "image/webp" }) }
+  );
+  assert.ok(converted);
+  assert.equal(converted.name, "photo.webp");
+  assert.equal(converted.type, "image/webp");
+  assert.equal(converted.size, 90 * 1024);
+});
+
+// ---------------------------------------------------------------------------
+// 7. Wall Optimizer & Gap Repair
+// ---------------------------------------------------------------------------
+
+function wallDoc(id, c, extra = {}) {
+  return {
+    _id: id,
+    c,
+    move: 20,
+    sight: 20,
+    light: 20,
+    sound: 20,
+    door: 0,
+    dir: 0,
+    animation: null,
+    flags: {},
+    levels: [],
+    ...extra
+  };
+}
+
+test("planWallSimplification collapses near-collinear chains, preserves corners, doors, flags, and levels", () => {
+  const snap = new Map([
+    // 4-segment near-straight chain (0,0)->(100,1)->(200,0)->(300,2)->(400,0) -> simplifies to 1 segment!
+    ["w1", wallDoc("w1", [0, 0, 100, 1])],
+    ["w2", wallDoc("w2", [100, 1, 200, 0])],
+    ["w3", wallDoc("w3", [200, 0, 300, 2])],
+    ["w4", wallDoc("w4", [300, 2, 400, 0])],
+    // Corner at (400,0)->(400,200) must be preserved
+    ["w5", wallDoc("w5", [400, 0, 400, 200])],
+    // Protected door & flagged wall on separate chain must NOT be merged
+    ["d1", wallDoc("d1", [0, 500, 100, 500], { door: 1 })],
+    ["f1", wallDoc("f1", [100, 500, 200, 500], { flags: { "some-mod": { key: 1 } } })],
+    // Two collinear segments on DIFFERENT v14 levels must NOT be merged
+    ["l1", wallDoc("l1", [0, 800, 100, 800], { levels: ["lvlA"] })],
+    ["l2", wallDoc("l2", [100, 800, 200, 800], { levels: ["lvlB"] })]
+  ]);
+
+  const plan = planWallSimplification(snap, { epsilon: 4 });
+  assert.equal(plan.deleteIds.length, 3);
+  assert.deepEqual(plan.updates, [{ _id: "w1", c: [0, 0, 400, 0] }]);
+  assert.equal(plan.deleteIds.includes("d1"), false);
+  assert.equal(plan.deleteIds.includes("f1"), false);
+  assert.equal(plan.deleteIds.includes("l1"), false);
+  assert.equal(plan.deleteIds.includes("l2"), false);
+});
+
+test("planWallGapRepair snaps endpoint micro-gaps and T-junctions without moving doors", () => {
+  const snap = new Map([
+    // Micro-gap of 2px between (100,0) and (102,0); w1 is a door (fixed), so w2 must snap to (100,0)
+    ["w1", wallDoc("w1", [0, 0, 100, 0], { door: 1 })],
+    ["w2", wallDoc("w2", [102, 0, 200, 0])],
+    // T-junction: vertical wall ends at (50, 3), 3px shy of horizontal wall (0,0)-(100,0)
+    ["w3", wallDoc("w3", [50, 3, 50, 100])]
+  ]);
+
+  const plan = planWallGapRepair(snap, { endpointRadius: 4, teeRadius: 4 });
+  assert.equal(plan.endpoints, 1);
+  assert.equal(plan.tees, 1);
+  const byId = new Map(plan.updates.map((u) => [u._id, u.c]));
+  assert.deepEqual(byId.get("w2"), [100, 0, 200, 0]);
+  assert.deepEqual(byId.get("w3"), [50, 0, 50, 100]);
+  assert.equal(byId.has("w1"), false);
+});
+
+test("planCombinedWallOptimization repairs micro-gap then simplifies chain, and undoWallOptimization restores", async () => {
+  const initialWalls = [
+    wallDoc("a", [0, 0, 100, 0]),
+    wallDoc("b", [102, 0, 200, 0]),
+    wallDoc("c", [200, 0, 300, 0])
+  ];
+
+  // Combined plan closes the 2px gap between a & b, then collapses a+b+c into 1 wall [0,0,300,0]!
+  const snap = new Map(initialWalls.map((w) => [w._id, w]));
+  const combined = planCombinedWallOptimization(snap, { endpointRadius: 4, teeRadius: 4, epsilon: 4 });
+  assert.equal(combined.stats.endpointsFixed, 1);
+  assert.equal(combined.stats.removed, 2);
+  assert.equal(combined.updates.length, 1);
+  assert.deepEqual(combined.updates[0], { _id: "a", c: [0, 0, 300, 0] });
+
+  // Verify optimizeSceneWalls + undoWallOptimization roundtrip
+  const docs = initialWalls.map((w) => ({
+    id: w._id,
+    ...w,
+    toObject() { return structuredClone({ _id: this.id, c: this.c, move: this.move, sight: this.sight, light: this.light, sound: this.sound, door: this.door, dir: this.dir, animation: this.animation, flags: this.flags, levels: this.levels }); }
+  }));
+  const mockScene = {
+    id: "scene-wall-opt",
+    name: "Wall Opt Scene",
+    walls: docs,
+    async updateEmbeddedDocuments(_type, updates) {
+      for (const u of updates) {
+        const d = docs.find((x) => x.id === u._id);
+        if (d) d.c = [...u.c];
+      }
+    },
+    async deleteEmbeddedDocuments(_type, ids) {
+      for (const id of ids) {
+        const i = docs.findIndex((x) => x.id === id);
+        if (i >= 0) docs.splice(i, 1);
+      }
+    },
+    async createEmbeddedDocuments(_type, items) {
+      for (const item of items) {
+        docs.push({ id: item._id, ...structuredClone(item), toObject() { return structuredClone(this); } });
+      }
+    }
+  };
+
+  await optimizeSceneWalls(mockScene, { endpointRadius: 4, teeRadius: 4, epsilon: 4 });
+  assert.equal(docs.length, 1);
+  assert.deepEqual(docs[0].c, [0, 0, 300, 0]);
+
+  const undone = await undoWallOptimization(mockScene);
+  assert.equal(undone, true);
+  assert.equal(docs.length, 3);
+  assert.deepEqual(docs.map((d) => d.c), [
+    [0, 0, 100, 0],
+    [102, 0, 200, 0],
+    [200, 0, 300, 0]
+  ]);
+});
+
+// ---------------------------------------------------------------------------
+// 8. Diagnostics Suite (unionIntervalLength, withRulesDisabled, Profiler)
+// ---------------------------------------------------------------------------
+
+test("diagnostics helpers compute unionIntervalLength, medianMs, styleSheetLabel, and restore CSS rules on throw", () => {
+  assert.equal(unionIntervalLength([]), 0);
+  assert.equal(unionIntervalLength([[10, 20], [15, 30], [12, 18], [40, 50]]), 30);
+  assert.equal(medianMs([10, 2, 5]), 5);
+  assert.equal(styleSheetLabel("https://host/modules/boundless/styles/boundless.css?v=1"), "modules/boundless/.../boundless.css");
+  assert.equal(styleSheetLabel(null, "custom-id"), "<style>#custom-id");
+
+  const rules = [{ selectorText: ".a" }, { selectorText: ".b > span" }];
+  assert.throws(() => {
+    withRulesDisabled(rules, () => {
+      assert.equal(rules[0].selectorText, ":not(*)");
+      assert.equal(rules[1].selectorText, ":not(*)");
+      throw new Error("boom");
+    });
+  }, /boom/);
+  assert.equal(rules[0].selectorText, ".a");
+  assert.equal(rules[1].selectorText, ".b > span");
+});
+
+test("BoundlessRenderProfiler reuses setEnrichObserver when TextEditor.enrichHTML is already wrapped", () => {
+  const registered = [];
+  const unregistered = [];
+  const prevLibWrapper = globalThis.libWrapper;
+  globalThis.libWrapper = {
+    register(_mod, target) { registered.push(target); },
+    unregister(_mod, target) { unregistered.push(target); }
+  };
+
+  activePatches.set("foundry.applications.ux.TextEditor.enrichHTML", { via: "libWrapper", active: true });
+  const profiler = new BoundlessRenderProfiler();
+  try {
+    profiler.start({ threshold: 9999 });
+    assert.equal(registered.includes("foundry.applications.ux.TextEditor.enrichHTML"), false);
+    assert.equal(registered.includes("Hooks.callAll"), true);
+
+    profiler.stop();
+    assert.equal(profiler.active, false);
+    assert.equal(unregistered.includes("Hooks.callAll"), true);
+  } finally {
+    setEnrichObserver(null);
+    activePatches.delete("foundry.applications.ux.TextEditor.enrichHTML");
+    globalThis.libWrapper = prevLibWrapper;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Localization Parity & UI Typography Rules
+// ---------------------------------------------------------------------------
+
+test("lang/en.json and lang/ru.json have identical keys and new strings follow UI typography rules", () => {
+  const en = JSON.parse(fs.readFileSync(path.resolve("lang/en.json"), "utf8"));
+  const ru = JSON.parse(fs.readFileSync(path.resolve("lang/ru.json"), "utf8"));
+
+  const flatten = (obj, prefix = "") => {
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+      const key = prefix ? `${prefix}.${k}` : k;
+      if (v && typeof v === "object") Object.assign(out, flatten(v, key));
+      else out[key] = v;
+    }
+    return out;
+  };
+
+  const enFlat = flatten(en);
+  const ruFlat = flatten(ru);
+  assert.deepEqual(Object.keys(enFlat).sort(), Object.keys(ruFlat).sort());
+
+  const newKeyPrefixes = [
+    "BOUNDLESS.Perf.AdaptiveFps",
+    "BOUNDLESS.Perf.MaxFps",
+    "BOUNDLESS.Perf.SheetRenderMerge",
+    "BOUNDLESS.Perf.LazyChat",
+    "BOUNDLESS.Perf.DragResize",
+    "BOUNDLESS.Perf.ReduceUiEffects",
+    "BOUNDLESS.Perf.Webp",
+    "BOUNDLESS.WallOpt."
+  ];
+
+  const forbidden = /[—–:()]/;
+  for (const [lang, flat] of [["en", enFlat], ["ru", ruFlat]]) {
+    for (const [key, val] of Object.entries(flat)) {
+      if (newKeyPrefixes.some((p) => key.startsWith(p))) {
+        assert.equal(
+          forbidden.test(val),
+          false,
+          `Forbidden UI punctuation in ${lang} ${key}: "${val}"`
+        );
+      }
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 10. Regression Tests for Edge Cases & Contracts
+// ---------------------------------------------------------------------------
+
+test("ChatLogLimiterState resets anchor when deleted with empty unloaded, skips invisible on promote, and catches single-unloaded range", async () => {
+  const ids = Array.from({ length: 8 }, (_, i) => `m${i + 1}`);
+  const msgMap = new Map(ids.map((id) => [id, { id, visible: true, logged: true }]));
+  const messages = {
+    get: (id) => msgMap.get(id),
+    contents: [...msgMap.values()]
+  };
+  const { scroller, log, makeEl } = createMockChatDom(ids);
+  class FakeChatLog {
+    rendered = true;
+    isAtBottom = true;
+    isPopout = false;
+    element = { querySelector: (sel) => (sel === ".chat-scroll" ? scroller : null) };
+    static async renderMessage(msg) { return makeEl(msg.id, 0); }
+  }
+  const app = new FakeChatLog();
+  const state = new ChatLogLimiterState(
+    app,
+    scroller,
+    () => ({ enabled: true, keepMessages: 5, loadOnScroll: true }),
+    { getMessages: () => messages, onUnloaded() {}, onRestored() {} }
+  );
+
+  // Trim -> anchor=m1, unloaded=[m2, m3], visible=[m4..m8]
+  assert.equal(state.trim(), 2);
+  assert.equal(state.anchorId, "m1");
+  assert.deepEqual(state.unloaded, ["m2", "m3"]);
+
+  // Make m2 invisible, then delete anchor m1 -> must skip invisible m2 and promote m3!
+  msgMap.get("m2").visible = false;
+  await state.handleDeleteMessage((id) => {
+    const idx = log.children.findIndex((c) => c.dataset.messageId === id);
+    if (idx >= 0) log.children.splice(idx, 1);
+  }, "m1", {});
+  assert.equal(state.anchorId, "m3");
+  assert.deepEqual(state.unloaded, []);
+  assert.equal(log.children[0].dataset.messageId, "m3");
+  assert.equal(log.children[0].hidden, false);
+
+  // Now delete anchor m3 while unloaded is empty -> anchorId resets to null, next trim selects m4 as new anchor
+  await state.handleDeleteMessage((id) => {
+    const idx = log.children.findIndex((c) => c.dataset.messageId === id);
+    if (idx >= 0) log.children.splice(idx, 1);
+  }, "m3", {});
+  assert.equal(state.anchorId, null);
+
+  // Push two more messages so trim runs -> m4 must become the hidden anchor, NOT be removed
+  for (const id of ["m9", "m10"]) {
+    const msg = { id, visible: true, logged: true };
+    msgMap.set(id, msg);
+    messages.contents.push(msg);
+    log.children.push(makeEl(id, log.children.length));
+  }
+  assert.equal(state.trim(), 1); // m4 anchor (hidden), m5 unloaded, m6..m10 kept
+  assert.equal(state.anchorId, "m4");
+  assert.equal(log.children[0].dataset.messageId, "m4");
+  assert.equal(log.children[0].hidden, true);
+  assert.deepEqual(state.unloaded, ["m5"]);
+
+  // A previously hidden message between anchor m4 and single unloaded m5 becomes visible (cloned object with same id)
+  const hiddenBetween = { id: "m4b", visible: true, logged: false };
+  msgMap.set("m4b", hiddenBetween);
+  const m5Idx = messages.contents.findIndex((m) => m.id === "m5");
+  messages.contents.splice(m5Idx, 0, hiddenBetween);
+
+  let coreUpdateCalled = 0;
+  await state.handleUpdateMessage(() => { coreUpdateCalled++; }, { id: "m4b", visible: true }, {});
+  assert.equal(coreUpdateCalled, 0);
+  assert.deepEqual(state.unloaded, ["m4b", "m5"]);
+});
+
+test("normalizeRenderOptions merges object options with extra (_options) for Tidy5e updateUser and parts", () => {
+  const nonTidyUpdateUser = normalizeRenderOptions({}, { renderContext: "updateUser", renderData: {} });
+  assert.equal(nonTidyUpdateUser.renderContext, "updateUser");
+  assert.equal(isMergeableRenderOptions(nonTidyUpdateUser), false);
+
+  const tidyUpdateUser = normalizeRenderOptions({}, { renderContext: "updateUser", renderData: { flags: { "tidy5e-sheet": { x: 1 } } } });
+  assert.equal(isMergeableRenderOptions(tidyUpdateUser), true);
+
+  const extraParts = normalizeRenderOptions({}, { parts: ["header"] });
+  assert.equal(isMergeableRenderOptions(extraParts), false);
+});
+
+test("perf-fps applies custom perfMaxFps even when perfAdaptiveFps is false and cleans up window listeners on teardown", () => {
+  const savedAdaptive = PERF_CONFIG.perfAdaptiveFps;
+  const savedMax = PERF_CONFIG.perfMaxFps;
+  const savedEnabled = PERF_CONFIG.perfEnabled;
+  const savedCanvas = globalThis.canvas;
+  const savedWindow = globalThis.window;
+  const added = [];
+  const removed = [];
+
+  try {
+    globalThis.window = {
+      addEventListener: (t, fn) => added.push([t, fn]),
+      removeEventListener: (t, fn) => removed.push([t, fn])
+    };
+    const ticker = {
+      maxFPS: 0,
+      lastTime: 1000,
+      _lastFrame: 980,
+      _minElapsedMS: 8.333,
+      add() {},
+      remove() {}
+    };
+    globalThis.canvas = {
+      app: { ticker },
+      performance: { fps: 0 }
+    };
+
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfAdaptiveFps = false;
+    PERF_CONFIG.perfMaxFps = 144;
+
+    installAdaptiveFpsEngine();
+    assert.equal(ticker.maxFPS, 144);
+
+    // Lowering perfMaxFps to 60 resets _lastFrame to lastTime
+    PERF_CONFIG.perfMaxFps = 60;
+    applyAdaptiveFps();
+    assert.equal(ticker.maxFPS, 60);
+
+    teardownAdaptiveFps();
+    assert.equal(ticker.maxFPS, 0);
+    assert.equal(removed.length, added.length);
+    assert.ok(added.length >= 6);
+  } finally {
+    teardownAdaptiveFps();
+    PERF_CONFIG.perfAdaptiveFps = savedAdaptive;
+    PERF_CONFIG.perfMaxFps = savedMax;
+    PERF_CONFIG.perfEnabled = savedEnabled;
+    globalThis.canvas = savedCanvas;
+    globalThis.window = savedWindow;
+  }
+});
+
+test("createWindowDragOptimizer ignores non-primary mouse buttons (RMB/MMB)", () => {
+  const classSet = new Set();
+  const appEl = {
+    classList: {
+      add: (...c) => c.forEach((x) => classSet.add(x)),
+      remove: (...c) => c.forEach((x) => classSet.delete(x))
+    }
+  };
+  const headerTarget = { closest: (sel) => (sel === ".window-header" ? { closest: () => appEl } : null) };
+  const opt = createWindowDragOptimizer({
+    doc: { addEventListener() {}, removeEventListener() {}, querySelectorAll: () => [] },
+    win: { addEventListener() {}, removeEventListener() {} },
+    isEnabled: () => true,
+    shouldHideContent: () => true
+  });
+
+  opt.onPointerDown({ button: 2, target: headerTarget });
+  opt.onPointerDown({ button: 1, target: headerTarget });
+  assert.equal(classSet.size, 0);
+  assert.equal(opt.activeCount(), 0);
+
+  opt.onPointerDown({ button: 0, target: headerTarget });
+  assert.equal(classSet.has("boundless-dragging"), true);
+  opt.clearAll();
+});
+
+test("detectConvertibleFormat skips renamed WebP, toWebpFileName handles dotfile, and APNG scan uses header slice", async () => {
+  assert.equal(detectConvertibleFormat({ name: "renamed.png", type: "image/webp" }), null);
+  assert.equal(toWebpFileName(".png"), "image.webp");
+
+  const staticPngBuf = makePngBuffer([{ type: "IHDR", dataLen: 13 }, { type: "IDAT", dataLen: 8 }]);
+  let fullReadCalls = 0;
+  let sliceCalls = 0;
+  const bigPng = {
+    name: "huge-map.png",
+    type: "image/png",
+    size: 5 * 1024 * 1024,
+    lastModified: 1,
+    slice(start, end) {
+      sliceCalls++;
+      return { arrayBuffer: async () => staticPngBuf.slice(start, end) };
+    },
+    async arrayBuffer() {
+      fullReadCalls++;
+      return staticPngBuf;
+    }
+  };
+  const converted = await convertImageFileToWebp(bigPng, {
+    _allowFileLike: true,
+    minSizeKb: 100,
+    encode: async () => new Blob([new Uint8Array(50 * 1024)], { type: "image/webp" })
+  });
+  assert.ok(converted);
+  assert.equal(sliceCalls, 1);
+  assert.equal(fullReadCalls, 0);
+});
+
+test("wall-optimizer treats empty flag namespaces as non-protected and delta-undo preserves newly added walls", async () => {
+  const initialWalls = [
+    wallDoc("a", [0, 0, 100, 0], { flags: { core: {}, "wall-height": {} } }),
+    wallDoc("b", [100, 0, 200, 0], { flags: { core: {} } }),
+    wallDoc("door1", [500, 500, 600, 500], { door: 1 })
+  ];
+  const docs = initialWalls.map((w) => ({
+    id: w._id,
+    ...w,
+    toObject() { return structuredClone({ _id: this.id, c: this.c, move: this.move, sight: this.sight, light: this.light, sound: this.sound, door: this.door, dir: this.dir, animation: this.animation, flags: this.flags, levels: this.levels }); }
+  }));
+  let deleteCalls = 0;
+  const mockScene = {
+    id: "scene-delta-undo",
+    name: "Delta Undo Scene",
+    walls: docs,
+    async updateEmbeddedDocuments(_type, updates) {
+      for (const u of updates) {
+        const d = docs.find((x) => x.id === u._id);
+        if (d) d.c = [...u.c];
+      }
+    },
+    async deleteEmbeddedDocuments(_type, ids) {
+      deleteCalls++;
+      for (const id of ids) {
+        const i = docs.findIndex((x) => x.id === id);
+        if (i >= 0) docs.splice(i, 1);
+      }
+    },
+    async createEmbeddedDocuments(_type, items) {
+      for (const item of items) {
+        docs.push({ id: item._id, ...structuredClone(item), toObject() { return structuredClone(this); } });
+      }
+    }
+  };
+
+  const plan = await optimizeSceneWalls(mockScene, { epsilon: 4, repairGaps: false });
+  assert.equal(plan.stats.removed, 1);
+  assert.equal(docs.length, 2); // a (0..200) + door1
+
+  // GM draws a new wall after optimization
+  docs.push({
+    id: "newWall",
+    ...wallDoc("newWall", [0, 300, 100, 300]),
+    toObject() { return structuredClone(this); }
+  });
+
+  const deleteCallsBeforeUndo = deleteCalls;
+  const undone = await undoWallOptimization(mockScene);
+  assert.equal(undone, true);
+  // Delta undo must NOT call deleteEmbeddedDocuments and must preserve door1 + newWall!
+  assert.equal(deleteCalls, deleteCallsBeforeUndo);
+  assert.equal(docs.length, 4);
+  assert.ok(docs.some((d) => d.id === "newWall"));
+  assert.ok(docs.some((d) => d.id === "door1"));
+  assert.deepEqual(docs.find((d) => d.id === "a").c, [0, 0, 100, 0]);
+  assert.deepEqual(docs.find((d) => d.id === "b").c, [100, 0, 200, 0]);
+});
+
+test("BoundlessRenderProfiler Hooks.callAll wrapper returns true like Foundry core", async () => {
+  const prevLibWrapper = globalThis.libWrapper;
+  const prevCallAll = Hooks.callAll;
+  const prevEvents = Hooks.events;
+  const prevApps = foundry.applications;
+  const wrappers = new Map();
+
+  globalThis.libWrapper = {
+    register(_mod, target, fn) { wrappers.set(target, fn); },
+    unregister(_mod, target) { wrappers.delete(target); }
+  };
+  Hooks.events = { testHook: [{ hook: "testHook", id: 1, fn: () => {}, once: false }] };
+  class MockAppV2 {
+    static RENDER_STATES = { NONE: -1 };
+    render() { return Promise.resolve(this); }
+  }
+  foundry.applications = { ...(prevApps ?? {}), api: { ...(prevApps?.api ?? {}), ApplicationV2: MockAppV2 } };
+
+  const profiler = new BoundlessRenderProfiler();
+  try {
+    profiler.start({ threshold: 9999 });
+    const callAllWrapper = wrappers.get("Hooks.callAll");
+    assert.equal(typeof callAllWrapper, "function");
+
+    // No in-flight render -> delegates to wrapped
+    assert.equal(callAllWrapper(() => true, "testHook", {}), true);
+
+    // Simulate active ApplicationV2 render so #recordForHook matches
+    const renderWrapper = wrappers.get("foundry.applications.api.ApplicationV2.prototype.render");
+    assert.equal(typeof renderWrapper, "function");
+    const fakeApp = { state: 2, constructor: { name: "FakeSheet" } };
+    let resolveRender;
+    const p = renderWrapper.call(fakeApp, () => new Promise((r) => { resolveRender = () => r(fakeApp); }), {}, {});
+
+    // Hooks.callAll during in-flight render must return true for both registered and empty hooks
+    assert.equal(callAllWrapper(() => true, "testHook", fakeApp), true);
+    assert.equal(callAllWrapper(() => true, "nonExistentHook", fakeApp), true);
+
+    resolveRender();
+    await p;
+  } finally {
+    profiler.stop();
+    foundry.applications = prevApps;
+    Hooks.callAll = prevCallAll;
+    Hooks.events = prevEvents;
+    globalThis.libWrapper = prevLibWrapper;
+  }
+});

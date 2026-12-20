@@ -1062,7 +1062,6 @@ class MegaWorld1000 {
     this._lastRoofOccH2 = 0;
     this._lastRoofOccCount = -1;
     this._vpAnimLightsActive = false;
-    if (this._vpLightSyncTimer) { clearTimeout(this._vpLightSyncTimer); this._vpLightSyncTimer = null; }
     if (this._lightRefreshAudioTimer) { clearTimeout(this._lightRefreshAudioTimer); this._lightRefreshAudioTimer = null; }
     this._lastLightRefreshAudioMs = 0;
     if (this._sightBubbleTimer) { clearTimeout(this._sightBubbleTimer); this._sightBubbleTimer = null; }
@@ -1075,11 +1074,13 @@ class MegaWorld1000 {
     this.tickerFn = null;
 
     for (const [filter, origDesc] of this._patchedFilters) {
-      if (origDesc) {
-        Object.defineProperty(filter, "resolution", origDesc);
-      } else {
-        delete filter.resolution;
-      }
+      try {
+        if (origDesc) {
+          Object.defineProperty(filter, "resolution", origDesc);
+        } else {
+          delete filter.resolution;
+        }
+      } catch {}
     }
     this._patchedFilters.clear();
     if (!this.active && canvas?.ready) {
@@ -1271,6 +1272,48 @@ controller.perf = {
   benchmark: async (...args) => {
     const { runPerfBenchmark } = await import("./perf-benchmark.mjs");
     return runPerfBenchmark(...args);
+  },
+  optimizeWalls: async (scene = globalThis.canvas?.scene, opts = {}) => {
+    const { optimizeSceneWalls } = await import("./wall-optimizer.mjs");
+    return optimizeSceneWalls(scene, opts);
+  },
+  undoWallOptimization: async (scene = globalThis.canvas?.scene) => {
+    const { undoWallOptimization } = await import("./wall-optimizer.mjs");
+    return undoWallOptimization(scene);
+  },
+  cssBisect: async (opts) => {
+    const { cssBisect } = await import("./perf-diagnostics.mjs");
+    return cssBisect(opts);
+  },
+  insertTest: async (opts) => {
+    const { insertTest } = await import("./perf-diagnostics.mjs");
+    return insertTest(opts);
+  },
+  quickCheck: async (opts) => {
+    const { quickCheck } = await import("./perf-diagnostics.mjs");
+    return quickCheck(opts);
+  },
+  profiler: {
+    start: async (opts) => {
+      const { renderProfiler } = await import("./perf-diagnostics.mjs");
+      return renderProfiler.start(opts);
+    },
+    stop: async () => {
+      const { renderProfiler } = await import("./perf-diagnostics.mjs");
+      return renderProfiler.stop();
+    },
+    report: async () => {
+      const { renderProfiler } = await import("./perf-diagnostics.mjs");
+      return renderProfiler.report();
+    },
+    copy: async () => {
+      const { renderProfiler } = await import("./perf-diagnostics.mjs");
+      return renderProfiler.copy();
+    },
+    clear: async () => {
+      const { renderProfiler } = await import("./perf-diagnostics.mjs");
+      return renderProfiler.clear();
+    }
   }
 };
 registerConfigUI(controller);

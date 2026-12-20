@@ -675,8 +675,10 @@ export class ChunkedFogManager {
     return out;
   }
 
-  handleSocketMessage(payload) {
-    if (!payload) return false;
+  handleSocketMessage(payload, socketSenderId) {
+    if (!payload || typeof payload !== "object") return false;
+    if (typeof socketSenderId !== "string" || !socketSenderId) return false;
+    if (socketSenderId === game.user?.id) return false;
 
     // On activeGM, persist SHARED-mode exploration sent from players on a different scene/level
     // even while the GM is currently viewing another level or scene.
@@ -687,7 +689,7 @@ export class ChunkedFogManager {
       (payload.sceneId !== this.sceneId || (payload.levelId && payload.levelId !== this.levelId))
     ) {
       if (game.users?.activeGM?.id === game.user?.id) {
-        this._persistRemoteSharedReveal(payload).catch(() => {});
+        this._persistRemoteSharedReveal(payload, socketSenderId).catch(() => {});
         return true;
       }
       return false;
@@ -700,7 +702,7 @@ export class ChunkedFogManager {
     if (payload.type === "fogReveal") {
       if (!this.isSharedMode || !Array.isArray(payload.polygons)) return true;
       const curScene = game.scenes?.get?.(this.sceneId) ?? canvas?.scene;
-      if (!this._isAuthorizedFogSender(payload.senderId, curScene, this.levelId)) return true;
+      if (!this._isAuthorizedFogSender(socketSenderId, curScene, this.levelId)) return true;
       const safePolys = this._filterReasonablePolygons(payload.polygons, curScene);
       if (!safePolys.length) return true;
       // Only activeGM needs to mark shared chunks dirty for DB persistence
@@ -718,9 +720,10 @@ export class ChunkedFogManager {
     return false;
   }
 
-  _persistRemoteSharedReveal(payload) {
+  _persistRemoteSharedReveal(payload, socketSenderId) {
     const sceneId = payload?.sceneId;
     if (!sceneId || !Array.isArray(payload.polygons) || !payload.polygons.length) return Promise.resolve();
+    if (typeof socketSenderId !== "string" || !socketSenderId) return Promise.resolve();
     const targetScene = game.scenes?.get?.(sceneId);
     if (
       !targetScene ||
@@ -747,7 +750,7 @@ export class ChunkedFogManager {
         || targetScene.firstLevel?.id
         || "default";
     }
-    if (!this._isAuthorizedFogSender(payload.senderId, targetScene, targetLevelId)) return Promise.resolve();
+    if (!this._isAuthorizedFogSender(socketSenderId, targetScene, targetLevelId)) return Promise.resolve();
     const safePolys = this._filterReasonablePolygons(payload.polygons, targetScene);
     if (!safePolys.length) return Promise.resolve();
     const queueKey = `${sceneId}::${targetLevelId}`;

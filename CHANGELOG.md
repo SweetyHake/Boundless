@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.0
+
+- Add performance suite with adaptive and custom max FPS limiter, lazy chat DOM history, D&D 5e and Tidy 5e sheet render coalescing, lightweight window drag and resize, low-spec UI mode, automatic WebP upload conversion, wall optimizer, and centralized wrapper/diagnostics
+- Apply audit fixes across CPU, GPU, selection, lighting, chunked fog, scene dispatcher, and token streaming
+
 ## 1.2.1
 
 - Migrate all core, GPU, selection, and token streaming patches to `libWrapper` and declare `lib-wrapper` as a required dependency
