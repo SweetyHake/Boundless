@@ -2015,6 +2015,8 @@ const _seenCompatWarnings = new Set();
 export function patchCompatibilityWarningDedup() {
   if (_compatWarnPatched) return true;
   if (typeof globalThis.foundry?.utils?.logCompatibilityWarning !== "function") return false;
+  const desc = Object.getOwnPropertyDescriptor(globalThis.foundry.utils, "logCompatibilityWarning");
+  if (desc && !desc.configurable) return false;
   const h = wrapPathMethod(
     "foundry.utils.logCompatibilityWarning",
     function (wrapped, message, options = {}) {
