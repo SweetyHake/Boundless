@@ -43,6 +43,162 @@ const UPLOAD_CONCURRENCY = 4;
 const DOC_CREATE_BATCH_SIZE = 250;
 const UNBAKE_MAX_IMAGE_PX = 8192;
 const VIDEO_EXT_RE = /\.(webm|mp4|m4v|ogv)([?#]|$)/i;
+const INTERACTIVE_TILE_FLAG_MODULES = [
+  "multiface-tiles",
+  "monks-active-tiles",
+  "gridventory",
+  "tagger",
+  "levels",
+  "token-attacher",
+  "tile-scroll",
+  "parallaxia",
+  "baileywiki"
+];
+
+function isDefaultWhiteTint(raw) {
+  if (raw === undefined || raw === null || raw === "") return true;
+  if (typeof raw === "number") return raw === 0xffffff;
+  const s = String(raw).trim().toLowerCase();
+  return !s || s === "#ffffff" || s === "#fff" || s === "ffffff" || s === "white";
+}
+
+/**
+ * Determine whether a Foundry v14 TileDocument is a static ground/floor visual
+ * safe to rasterize into the level's WebP background pyramid without breaking
+ * Y-sorting, occlusion, drop shadows, animations, or third-party interactive modules.
+ */
+export function isStaticBackgroundBakeableTile(tile, levelId, {
+  baseElev = 0,
+  isMultiLevelScene = false,
+  sceneBounds = null
+} = {}) {
+  if (!tile || tile.hidden) return false;
+  const src = tile.texture?.src;
+  if (!src || isVideoPath(src)) return false;
+
+  const w = Number(tile.width) || 0;
+  const h = Number(tile.height) || 0;
+  if (!(w > 0 && h > 0)) return false;
+
+  const tileLevels = tile.levels ? Array.from(tile.levels) : [];
+  if (tileLevels.length) {
+    if (levelId && !tileLevels.includes(levelId)) return false;
+    if (isMultiLevelScene && tileLevels.length > 1) return false;
+  } else if (isMultiLevelScene) {
+    return false;
+  }
+
+  const occModes = tile.occlusion?.modes ? Array.from(tile.occlusion.modes) : [];
+  if (occModes.length > 0) return false;
+  if (tile.restrictions?.light || tile.restrictions?.weather) return false;
+
+  const elev = Number.isFinite(tile.elevation) ? tile.elevation : baseElev;
+  if (elev > baseElev) return false;
+
+  if (!isDefaultWhiteTint(tile.texture?.tint)) return false;
+
+  const flags = tile.flags || {};
+  const emp = flags["empyrea-api"];
+  if (emp?.ySortTier || emp?.dropShadow) return false;
+  if (flags["multi-token-edit"]?.links?.length) return false;
+  for (const modId of INTERACTIVE_TILE_FLAG_MODULES) {
+    if (flags[modId] && Object.keys(flags[modId]).length > 0) return false;
+  }
+
+  if (sceneBounds) {
+    const scaleX = Math.abs(Number(tile.texture?.scaleX) || 1);
+    const scaleY = Math.abs(Number(tile.texture?.scaleY) || 1);
+    const halfDiag = Math.hypot(w * scaleX, h * scaleY) * 0.5;
+    const cx = Number(tile.x) || 0;
+    const cy = Number(tile.y) || 0;
+    if (
+      cx + halfDiag <= sceneBounds.x ||
+      cx - halfDiag >= sceneBounds.x + sceneBounds.w ||
+      cy + halfDiag <= sceneBounds.y ||
+      cy - halfDiag >= sceneBounds.y + sceneBounds.h
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function prepareBakeTileRenderEntry(tile, loaded, sceneBounds) {
+  const tex = tile.texture || {};
+  const w = Number(tile.width) || 0;
+  const h = Number(tile.height) || 0;
+  const fit = tex.fit || "fill";
+  const fitted = computeFitDrawDimensions(fit, w, h, loaded.width, loaded.height);
+  const scaleX = Number.isFinite(Number(tex.scaleX)) && Number(tex.scaleX) !== 0 ? Number(tex.scaleX) : 1;
+  const scaleY = Number.isFinite(Number(tex.scaleY)) && Number(tex.scaleY) !== 0 ? Number(tex.scaleY) : 1;
+  const ax = Number.isFinite(Number(tex.anchorX)) ? Number(tex.anchorX) : 0.5;
+  const ay = Number.isFinite(Number(tex.anchorY)) ? Number(tex.anchorY) : 0.5;
+  const offX = Number(tex.offsetX) || 0;
+  const offY = Number(tex.offsetY) || 0;
+  const rotRad = ((Number(tile.rotation) || 0) * Math.PI) / 180;
+  const alpha = Number.isFinite(Number(tile.alpha)) ? Math.max(0, Math.min(1, Number(tile.alpha))) : 1;
+
+  // Center/anchor in pyramid-local coordinates (where 0,0 is sceneBounds top-left)
+  const cx = (Number(tile.x) || 0) - sceneBounds.x;
+  const cy = (Number(tile.y) || 0) - sceneBounds.y;
+
+  // Conservative AABB in pyramid-local coordinates for fast per-chunk overlap culling
+  const localLeft = (-fitted.drawW * ax + offX) * scaleX;
+  const localRight = (fitted.drawW * (1 - ax) + offX) * scaleX;
+  const localTop = (-fitted.drawH * ay + offY) * scaleY;
+  const localBottom = (fitted.drawH * (1 - ay) + offY) * scaleY;
+  const rx0 = Math.min(localLeft, localRight);
+  const rx1 = Math.max(localLeft, localRight);
+  const ry0 = Math.min(localTop, localBottom);
+  const ry1 = Math.max(localTop, localBottom);
+
+  let minX, maxX, minY, maxY;
+  if (!rotRad) {
+    minX = cx + rx0;
+    maxX = cx + rx1;
+    minY = cy + ry0;
+    maxY = cy + ry1;
+  } else {
+    const cos = Math.cos(rotRad);
+    const sin = Math.sin(rotRad);
+    const corners = [
+      [rx0, ry0], [rx1, ry0], [rx0, ry1], [rx1, ry1]
+    ];
+    minX = Infinity; maxX = -Infinity; minY = Infinity; maxY = -Infinity;
+    for (const [px, py] of corners) {
+      const wx = cx + px * cos - py * sin;
+      const wy = cy + px * sin + py * cos;
+      if (wx < minX) minX = wx;
+      if (wx > maxX) maxX = wx;
+      if (wy < minY) minY = wy;
+      if (wy > maxY) maxY = wy;
+    }
+  }
+
+  const mipProxy = buildMipProxy(loaded.source, loaded.width, loaded.height, 2048);
+  return {
+    tile,
+    loaded,
+    mipProxy,
+    cx,
+    cy,
+    drawW: fitted.drawW,
+    drawH: fitted.drawH,
+    ax,
+    ay,
+    offX,
+    offY,
+    scaleX,
+    scaleY,
+    rotRad,
+    alpha,
+    minX,
+    maxX,
+    minY,
+    maxY
+  };
+}
 
 function isVideoPath(src) {
   if (!src) return false;
@@ -333,7 +489,8 @@ function isCanvasEmptyAlpha(work) {
 
 async function sliceAndUploadPyramid({
   level,
-  loadedImg,
+  loadedImg = null,
+  bgTiles = [],
   plan,
   pyramidDir,
   sceneBounds,
@@ -356,7 +513,8 @@ async function sliceAndUploadPyramid({
   const hasTransform = bgOffX !== 0 || bgOffY !== 0 || bgScaleX !== 1 || bgScaleY !== 1 || bgRotRad !== 0 || bgAnchorX !== 0.5 || bgAnchorY !== 0.5 || bgFit !== "fill";
 
   // Build clean <= 4096px mip proxy for lower zoom levels so z=0..2 stay sharp without aliasing
-  const mipProxy = buildMipProxy(loadedImg.source, loadedImg.width, loadedImg.height, 4096);
+  const mipProxy = loadedImg ? buildMipProxy(loadedImg.source, loadedImg.width, loadedImg.height, 4096) : null;
+  const tileEntries = bgTiles.map(item => prepareBakeTileRenderEntry(item.tile, item.loaded, sceneBounds));
   const work = createWorkCanvas(TILE_PX, TILE_PX, { willReadFrequently: skipEmptyAlpha });
   const sparseTiles = skipEmptyAlpha ? {} : null;
   let uploadedBaseUrl = null;
@@ -371,10 +529,10 @@ async function sliceAndUploadPyramid({
 
       // Use anti-aliased mipProxy when downscaling > 2.5x from full source (respect max dimension for portrait maps)
       const useProxy = Boolean(mipProxy && (lvl.nTiles * TILE_PX) <= Math.max(mipProxy.width, mipProxy.height) * 1.15);
-      const drawSrc = useProxy ? mipProxy.source : loadedImg.source;
-      const srcW = useProxy ? mipProxy.width : loadedImg.width;
-      const srcH = useProxy ? mipProxy.height : loadedImg.height;
-      const fitted = computeFitDrawDimensions(bgFit, sceneBounds.w, sceneBounds.h, srcW, srcH);
+      const drawSrc = loadedImg ? (useProxy ? mipProxy.source : loadedImg.source) : null;
+      const srcW = loadedImg ? (useProxy ? mipProxy.width : loadedImg.width) : 0;
+      const srcH = loadedImg ? (useProxy ? mipProxy.height : loadedImg.height) : 0;
+      const fitted = loadedImg ? computeFitDrawDimensions(bgFit, sceneBounds.w, sceneBounds.h, srcW, srcH) : null;
 
       const coords = [];
       for (let ty = 0; ty <= lvl.maxTy; ty++) {
@@ -395,43 +553,80 @@ async function sliceAndUploadPyramid({
 
         const wx0 = tx * lvl.tileWorldSize;
         const wy0 = ty * lvl.tileWorldSize;
+        const wx1 = wx0 + lvl.tileWorldSize;
+        const wy1 = wy0 + lvl.tileWorldSize;
         const scaleToTile = TILE_PX / lvl.tileWorldSize;
 
         work.ctx.save();
         work.ctx.clearRect(0, 0, TILE_PX, TILE_PX);
 
-        if (!hasTransform) {
-          const ix0 = Math.max(0, wx0);
-          const iy0 = Math.max(0, wy0);
-          const ix1 = Math.min(sceneBounds.w, wx0 + lvl.tileWorldSize);
-          const iy1 = Math.min(sceneBounds.h, wy0 + lvl.tileWorldSize);
-          if (ix1 > ix0 && iy1 > iy0) {
-            const sx = (ix0 / sceneBounds.w) * srcW;
-            const sy = (iy0 / sceneBounds.h) * srcH;
-            const sw = ((ix1 - ix0) / sceneBounds.w) * srcW;
-            const sh = ((iy1 - iy0) / sceneBounds.h) * srcH;
-            const dx = (ix0 - wx0) * scaleToTile;
-            const dy = (iy0 - wy0) * scaleToTile;
-            const dw = (ix1 - ix0) * scaleToTile;
-            const dh = (iy1 - iy0) * scaleToTile;
-            work.ctx.drawImage(drawSrc, sx, sy, sw, sh, dx, dy, dw, dh);
+        if (drawSrc) {
+          if (!hasTransform) {
+            const ix0 = Math.max(0, wx0);
+            const iy0 = Math.max(0, wy0);
+            const ix1 = Math.min(sceneBounds.w, wx1);
+            const iy1 = Math.min(sceneBounds.h, wy1);
+            if (ix1 > ix0 && iy1 > iy0) {
+              const sx = (ix0 / sceneBounds.w) * srcW;
+              const sy = (iy0 / sceneBounds.h) * srcH;
+              const sw = ((ix1 - ix0) / sceneBounds.w) * srcW;
+              const sh = ((iy1 - iy0) / sceneBounds.h) * srcH;
+              const dx = (ix0 - wx0) * scaleToTile;
+              const dy = (iy0 - wy0) * scaleToTile;
+              const dw = (ix1 - ix0) * scaleToTile;
+              const dh = (iy1 - iy0) * scaleToTile;
+              work.ctx.drawImage(drawSrc, sx, sy, sw, sh, dx, dy, dw, dh);
+            }
+          } else {
+            work.ctx.save();
+            work.ctx.scale(scaleToTile, scaleToTile);
+            work.ctx.translate(-wx0, -wy0);
+            work.ctx.beginPath();
+            work.ctx.rect(0, 0, sceneBounds.w, sceneBounds.h);
+            work.ctx.clip();
+            work.ctx.translate(sceneBounds.w * 0.5 + bgOffX, sceneBounds.h * 0.5 + bgOffY);
+            if (bgRotRad) work.ctx.rotate(bgRotRad);
+            work.ctx.scale(bgScaleX, bgScaleY);
+            work.ctx.drawImage(
+              drawSrc,
+              -fitted.drawW * bgAnchorX,
+              -fitted.drawH * bgAnchorY,
+              fitted.drawW,
+              fitted.drawH
+            );
+            work.ctx.restore();
           }
-        } else {
+        }
+
+        if (tileEntries.length) {
+          work.ctx.save();
           work.ctx.scale(scaleToTile, scaleToTile);
           work.ctx.translate(-wx0, -wy0);
           work.ctx.beginPath();
           work.ctx.rect(0, 0, sceneBounds.w, sceneBounds.h);
           work.ctx.clip();
-          work.ctx.translate(sceneBounds.w * 0.5 + bgOffX, sceneBounds.h * 0.5 + bgOffY);
-          if (bgRotRad) work.ctx.rotate(bgRotRad);
-          work.ctx.scale(bgScaleX, bgScaleY);
-          work.ctx.drawImage(
-            drawSrc,
-            -fitted.drawW * bgAnchorX,
-            -fitted.drawH * bgAnchorY,
-            fitted.drawW,
-            fitted.drawH
-          );
+          for (let ti = 0; ti < tileEntries.length; ti++) {
+            const te = tileEntries[ti];
+            if (te.maxX <= wx0 || te.minX >= wx1 || te.maxY <= wy0 || te.minY >= wy1) continue;
+            const renderedW = te.drawW * Math.abs(te.scaleX) * scaleToTile;
+            const renderedH = te.drawH * Math.abs(te.scaleY) * scaleToTile;
+            const useTeProxy = Boolean(te.mipProxy && Math.max(renderedW, renderedH) <= Math.max(te.mipProxy.width, te.mipProxy.height) * 1.15);
+            const teSrc = useTeProxy ? te.mipProxy.source : te.loaded.source;
+            work.ctx.save();
+            if (te.alpha < 1) work.ctx.globalAlpha = te.alpha;
+            work.ctx.translate(te.cx, te.cy);
+            if (te.rotRad) work.ctx.rotate(te.rotRad);
+            if (te.scaleX !== 1 || te.scaleY !== 1) work.ctx.scale(te.scaleX, te.scaleY);
+            work.ctx.drawImage(
+              teSrc,
+              -te.drawW * te.ax + te.offX,
+              -te.drawH * te.ay + te.offY,
+              te.drawW,
+              te.drawH
+            );
+            work.ctx.restore();
+          }
+          work.ctx.restore();
         }
         work.ctx.restore();
 
@@ -478,6 +673,11 @@ async function sliceAndUploadPyramid({
     if (mipProxy?.source && "width" in mipProxy.source) {
       try { mipProxy.source.width = 0; mipProxy.source.height = 0; } catch {}
     }
+    for (const te of tileEntries) {
+      if (te.mipProxy?.source && "width" in te.mipProxy.source) {
+        try { te.mipProxy.source.width = 0; te.mipProxy.source.height = 0; } catch {}
+      }
+    }
   }
 }
 
@@ -491,6 +691,7 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
   createCopy = false,
   removeOriginals = true,
   clearBackground = true,
+  bakeStaticBgTiles = true,
   quality = 0.85,
   activateCopy = true,
   signal = null,
@@ -513,6 +714,7 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
 
   // Guard against direct API re-baking of an already-baked scene (which would overwrite the manifest with empty geometry)
   const sceneHasBoundless = Boolean(sourceScene.flags?.[MODULE_ID]?.enabled || sourceScene.flags?.[MODULE_ID]?.manifestUrl);
+  const origMultiLevel = origLevels.length > 1;
   const allSelectedAlreadyBaked = selectedOrigIndices.every((idx) => {
     const lvl = origLevels[idx];
     const lFlags = lvl?.flags?.[MODULE_ID];
@@ -520,7 +722,12 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
     const fgSrc = typeof lvl?.foreground === "string" ? lvl.foreground : lvl?.foreground?.src;
     const hasBg = Boolean(lvl?.background?.src && !VIDEO_EXT_RE.test(lvl.background.src));
     const hasFg = Boolean(fgSrc && !VIDEO_EXT_RE.test(fgSrc));
-    return hasManifest && !hasBg && !hasFg;
+    const baseElev = getLevelBaseElevation(lvl);
+    const hasBgTiles = Boolean(
+      bakeStaticBgTiles &&
+      Array.from(sourceScene.tiles || []).some(t => isStaticBackgroundBakeableTile(t, lvl.id, { baseElev, isMultiLevelScene: origMultiLevel }))
+    );
+    return hasManifest && !hasBg && !hasFg && !hasBgTiles;
   });
   if (allSelectedAlreadyBaked) {
     throw new Error("Scene is already baked for Boundless. Use bakeSceneEditsToManifest() to update edits or unbakeSceneFromBoundless() to restore.");
@@ -603,7 +810,63 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
       if (hasRasterBg) {
         report(5, game.i18n.format("BOUNDLESS.Baker.StepLoadingBg", { level: level.name || level.id }));
         loadedImg = await loadImageSource(bgSrc, signal, { fallbackW: sceneBounds.w, fallbackH: sceneBounds.h });
-        plan = computePyramidPlan(sceneBounds.w, sceneBounds.h, loadedImg.width, loadedImg.height, TILE_PX);
+      }
+
+      // Collect and load static floor/ground tiles eligible for rasterization into the background pyramid
+      const loadedBgTiles = [];
+      if (bakeStaticBgTiles) {
+        const baseElev = getLevelBaseElevation(level);
+        const isMultiLevelScene = targetLevels.length > 1;
+        const candidateTiles = Array.from(targetScene.tiles || [])
+          .filter(t => isStaticBackgroundBakeableTile(t, level.id, { baseElev, isMultiLevelScene, sceneBounds }))
+          .sort((a, b) => {
+            const ea = Number.isFinite(a.elevation) ? a.elevation : baseElev;
+            const eb = Number.isFinite(b.elevation) ? b.elevation : baseElev;
+            if (ea !== eb) return ea - eb;
+            return (a.sort || 0) - (b.sort || 0);
+          });
+        if (candidateTiles.length) {
+          report(6, game.i18n.format("BOUNDLESS.Baker.StepLoadingBg", { level: level.name || level.id }));
+          const results = new Array(candidateTiles.length);
+          await runPool(
+            candidateTiles.map((tile, i) => ({ tile, i })),
+            UPLOAD_CONCURRENCY,
+            async ({ tile, i }) => {
+              try {
+                const loaded = await loadImageSource(tile.texture.src, signal, {
+                  fallbackW: Number(tile.width) || 0,
+                  fallbackH: Number(tile.height) || 0
+                });
+                results[i] = { tile, loaded };
+              } catch (err) {
+                if (err?.name === "AbortError" || signal?.aborted) throw err;
+                console.warn(`${MODULE_ID} | Could not rasterize static tile ${tile.id} (${tile.texture?.src}); keeping as virtual tile:`, err);
+              }
+            },
+            signal
+          );
+          for (const entry of results) {
+            if (entry) loadedBgTiles.push(entry);
+          }
+        }
+      }
+
+      if (loadedImg || loadedBgTiles.length) {
+        let effW = loadedImg ? loadedImg.width : sceneBounds.w;
+        let effH = loadedImg ? loadedImg.height : sceneBounds.h;
+        if (!loadedImg && loadedBgTiles.length) {
+          let maxDensity = 1;
+          for (const { tile, loaded } of loadedBgTiles) {
+            const tw = Number(tile.width) || 0;
+            const th = Number(tile.height) || 0;
+            if (tw > 0 && loaded.width > 0) maxDensity = Math.max(maxDensity, loaded.width / tw);
+            if (th > 0 && loaded.height > 0) maxDensity = Math.max(maxDensity, loaded.height / th);
+          }
+          const clampedDensity = Math.min(2, Math.max(0.5, maxDensity));
+          effW = Math.min(16384, Math.max(TILE_PX, Math.round(sceneBounds.w * clampedDensity)));
+          effH = Math.min(16384, Math.max(TILE_PX, Math.round(sceneBounds.h * clampedDensity)));
+        }
+        plan = computePyramidPlan(sceneBounds.w, sceneBounds.h, effW, effH, TILE_PX);
         grandTotalTiles += plan.totalTiles;
       }
 
@@ -615,6 +878,7 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
           loadedFgImg = await loadImageSource(fgSrc, signal, { fallbackW: sceneBounds.w, fallbackH: sceneBounds.h });
         } catch (err) {
           loadedImg?.close?.();
+          for (const entry of loadedBgTiles) entry.loaded?.close?.();
           throw err;
         }
         fgPlan = computePyramidPlan(sceneBounds.w, sceneBounds.h, loadedFgImg.width, loadedFgImg.height, TILE_PX);
@@ -631,6 +895,7 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
         levelPyramidDir,
         levelFgPyramidDir,
         loadedImg,
+        loadedBgTiles,
         plan,
         loadedFgImg,
         fgPlan
@@ -650,16 +915,18 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
     // 3. Slice and upload WebP pyramid tiles + collect spatial data per level
     for (const job of levelJobs) {
       if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      const { level, loadedImg, plan, levelPyramidDir, loadedFgImg, fgPlan, levelFgPyramidDir } = job;
+      const { level, loadedImg, loadedBgTiles = [], plan, levelPyramidDir, loadedFgImg, fgPlan, levelFgPyramidDir } = job;
 
-      const hasBg = Boolean(loadedImg && plan);
+      const hasBg = Boolean((loadedImg || loadedBgTiles.length) && plan);
       const hasFg = Boolean(loadedFgImg && fgPlan);
+      const bakedBgTileIds = new Set(loadedBgTiles.map(entry => entry.tile.id).filter(Boolean));
 
       let bgBaseUrl = null;
       if (hasBg) {
         const bgRes = await sliceAndUploadPyramid({
           level,
           loadedImg,
+          bgTiles: loadedBgTiles,
           plan,
           pyramidDir: levelPyramidDir,
           sceneBounds,
@@ -672,7 +939,9 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
         bgBaseUrl = bgRes?.baseUrl || encodePathSegments(levelPyramidDir);
         job.loadedImg?.close?.();
         job.loadedImg = null;
-        if (clearBackground) levelsToClearBg.push(level);
+        for (const entry of loadedBgTiles) entry.loaded?.close?.();
+        job.loadedBgTiles = [];
+        if (clearBackground && job.hasRasterBg) levelsToClearBg.push(level);
       }
 
       let fgSparseTiles = null;
@@ -697,13 +966,13 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
         if (clearBackground) levelsToClearFg.push(level);
       }
 
-      // 4. Collect spatial walls, doors, lights (excluding negative darkness), sounds, and tiles for this level
-      const spatial = controller.collectLevelSpatialData(targetScene, level);
-      allTileIdsToDelete.push(...spatial.tileIdsToDelete);
+      // 4. Collect spatial walls, doors, lights (excluding negative darkness), sounds, and remaining tiles for this level
+      const spatial = controller.collectLevelSpatialData(targetScene, level, { excludeTileIds: bakedBgTileIds });
+      allTileIdsToDelete.push(...bakedBgTileIds, ...spatial.tileIdsToDelete);
       allWallIdsToDelete.push(...spatial.wallIdsToDelete);
       allLightIdsToDelete.push(...spatial.lightIdsToDelete);
       allSoundIdsToDelete.push(...spatial.soundIdsToDelete);
-      totalBakedTiles += spatial.tiles.length;
+      totalBakedTiles += bakedBgTileIds.size + spatial.tiles.length;
       totalBakedWalls += spatial.wallIdsToDelete.length;
       totalBakedLights += spatial.lightIdsToDelete.length;
       totalBakedSounds += spatial.soundIdsToDelete.length;
@@ -951,6 +1220,7 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
     for (const job of levelJobs) {
       job.loadedImg?.close?.();
       job.loadedFgImg?.close?.();
+      for (const entry of (job.loadedBgTiles || [])) entry.loaded?.close?.();
     }
   }
 }

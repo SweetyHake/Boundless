@@ -22,8 +22,111 @@ export const CAMERA_STORAGE_PREFIX = "boundless.camera";
 export const CAMERA_SAVE_DEBOUNCE_MS = 250;
 export const NOOP_TRANSFORM = () => {};
 export const EMPTY_ARRAY = Object.freeze([]);
+export const COMPACT_MAP_MAX_SPAN = 16384;
+export const COMPACT_RESIDENT_MAX_TILES = 64;
+export const COMPACT_VRAM_SHARE = 0.35;
+
+/**
+ * Determine whether a pyramid layer qualifies for Compact Resident Mode (medium/tactical maps <= 16k px):
+ * skips intermediate LODs (`z=1..residentZ-1`), keeps `residentZ` tiles GPU-resident with zero-churn
+ * frustum visibility toggling instead of `retireMesh`/`acquireMesh` thrashing, and still streams `maxZoomZ`
+ * on deep zoom when `residentZ < maxZoomZ`.
+ */
+export function resolveCompactResidentZ(layer, { maxVramBytes = 1536 * 1024 * 1024, effectiveProfile = "high", visibleLayerCount = 1 } = {}) {
+  if (!layer?.hasPyramid) return null;
+  if (effectiveProfile === "low") return null;
+  const maxZ = Number(layer.maxZoomZ) || 0;
+  if (maxZ < 1 || maxZ > 4) return null;
+  const bw = Math.max(1, Number(layer.bounds?.w) || Number(layer.worldPx) || 0);
+  const bh = Math.max(1, Number(layer.bounds?.h) || Number(layer.worldPx) || 0);
+  const span = Math.max(bw, bh);
+  if (!Number.isFinite(span) || span <= 0 || span > COMPACT_MAP_MAX_SPAN) return null;
+
+  const tilePx = Number(layer.tilePx) || 1024;
+  const bytesPerTile = Math.round(tilePx * tilePx * 4 * 1.34);
+  const layerBudget = (Math.max(0, Number(maxVramBytes) || 0) * COMPACT_VRAM_SHARE) / Math.max(1, Number(visibleLayerCount) || 1);
+  const candidates = maxZ >= 2 ? [maxZ, maxZ - 1] : [maxZ];
+
+  for (const z of candidates) {
+    if (z < 1) continue;
+    const gridN = 1 << z;
+    const tileWorld = span / gridN;
+    const cols = Math.min(gridN, Math.max(1, Math.ceil(bw / tileWorld)));
+    const rows = Math.min(gridN, Math.max(1, Math.ceil(bh / tileWorld)));
+    const tileCount = cols * rows;
+    const estBytes = tileCount * bytesPerTile;
+    if (tileCount <= COMPACT_RESIDENT_MAX_TILES && estBytes <= layerBudget) {
+      return { z, cols, rows, tileCount, estBytes };
+    }
+  }
+  return null;
+}
 
 export const pyramidMethods = {
+  _getCompactResidentInfo(layer) {
+    if (!layer?.hasPyramid || !this.texMgr) return null;
+    const profile = this.texMgr.effectiveProfile || "high";
+    const maxVramBytes = this.texMgr.maxVramBytes || (1536 * 1024 * 1024);
+    const layerCount = Math.max(1, this.visibleLevelLayers?.length || 1);
+    const cacheKey = `${profile}|${maxVramBytes}|${layerCount}|${layer.maxZoomZ}`;
+    if (layer._compactResidentCacheKey === cacheKey) return layer._compactResidentInfo;
+    const info = resolveCompactResidentZ(layer, { maxVramBytes, effectiveProfile: profile, visibleLayerCount: layerCount });
+    layer._compactResidentCacheKey = cacheKey;
+    layer._compactResidentInfo = info;
+    return info;
+  },
+
+  _getCompactResidentZ(layer) {
+    return this._getCompactResidentInfo(layer)?.z || 0;
+  },
+
+  _cancelCompactResidentPrewarm() {
+    if (this._compactPrewarmTimer) {
+      clearTimeout(this._compactPrewarmTimer);
+      this._compactPrewarmTimer = null;
+    }
+    this._compactPrewarmGen = (this._compactPrewarmGen || 0) + 1;
+  },
+
+  _scheduleCompactResidentPrewarm(mountGen) {
+    this._cancelCompactResidentPrewarm();
+    const layers = this.visibleLevelLayers || [];
+    const queue = [];
+    for (const layer of layers) {
+      const info = this._getCompactResidentInfo(layer);
+      if (!info || info.z < 1) continue;
+      for (let ty = 0; ty < info.rows; ty++) {
+        for (let tx = 0; tx < info.cols; tx++) {
+          const spec = this.resolvePyramidTile(layer, info.z, tx, ty);
+          if (!spec || this.tilesByKey.has(spec.key)) continue;
+          queue.push({ layer, spec });
+        }
+      }
+    }
+    if (!queue.length) return;
+    const prewarmGen = this._compactPrewarmGen;
+    let idx = 0;
+    const step = () => {
+      this._compactPrewarmTimer = null;
+      if (!this.active || this._mountGen !== mountGen || this._compactPrewarmGen !== prewarmGen || idx >= queue.length) return;
+      if (this.isActivelyMoving() || this.pendingTileMounts.length > 0 || this.pendingVirtualTileMounts.length > 0) {
+        this._compactPrewarmTimer = setTimeout(step, 250);
+        return;
+      }
+      let dispatched = 0;
+      while (idx < queue.length && dispatched < 2) {
+        const { layer, spec } = queue[idx++];
+        if (this.tilesByKey.has(spec.key)) continue;
+        this.ensureTile(layer, spec, false, { residentPrewarm: true });
+        dispatched++;
+      }
+      if (idx < queue.length) {
+        this._compactPrewarmTimer = setTimeout(step, 80);
+      }
+    };
+    this._compactPrewarmTimer = setTimeout(step, 500);
+  },
+
   applyVramProfile(profile = null) {
     let chosen = profile;
     if (chosen === null || chosen === undefined) {
@@ -34,6 +137,21 @@ export const pyramidMethods = {
       }
     }
     const resolved = this.texMgr.setVramProfile(chosen);
+    if (this.levelLayers) {
+      for (const layer of this.levelLayers.values()) {
+        layer._compactResidentCacheKey = "";
+        layer._compactResidentInfo = null;
+        layer.lastPyramidKey = "";
+      }
+    }
+    if (this.tilesByKey) {
+      for (const e of this.tilesByKey.values()) {
+        if (e.isResident && e.z !== this._getCompactResidentZ(e.layer)) {
+          e.isResident = false;
+          this.texMgr.pinned?.delete?.(e.src);
+        }
+      }
+    }
     if (this.active && this.texMgr.needsPrune()) {
       this._pruneNeeded = true;
     }
@@ -296,7 +414,12 @@ export const pyramidMethods = {
       if (z === prevZ + 1 && exactZ < prevZ + 0.08) z = prevZ;
       else if (z === prevZ - 1 && exactZ > prevZ - 1 - 0.08) z = prevZ;
     }
-    return Math.max(0, Math.min(effMaxZ, z));
+    const clamped = Math.max(0, Math.min(effMaxZ, z));
+    if (maxZoomZ === null) {
+      const residentZ = this._getCompactResidentZ?.(layer) || 0;
+      if (residentZ > 0 && clamped < residentZ) return Math.min(effMaxZ, residentZ);
+    }
+    return clamped;
   },
 
   /**
@@ -749,7 +872,18 @@ export const pyramidMethods = {
 
     const desiredSrcs = new Set();
     for (const spec of desiredMap.values()) desiredSrcs.add(spec.src);
+    const isTranslucentBg = !isFg && this._isTranslucentBgLayer(layer);
+    const hasCoveringOtherZ = (e) => {
+      for (const [, other] of this.tilesByKey) {
+        if (other.levelId === lid && (other.channel || "bg") === channel && other.ready && !other.awaitingSwap && other.z > e.z && other.mesh?.visible && other.alpha >= 0.9 &&
+            this.rectsOverlap(e.x0, e.y0, e.sizePx, other.x0, other.y0, other.sizePx)) {
+          return true;
+        }
+      }
+      return false;
+    };
 
+    let needSwapStep = false;
     for (const [k, entry] of this.tilesByKey) {
       if (entry.levelId !== lid || (entry.channel || "bg") !== channel) continue;
       const inDesired = desiredMap.has(k);
@@ -762,10 +896,36 @@ export const pyramidMethods = {
       if (entry.desired) {
         entry.fadingOut = false;
         desiredSrcs.add(entry.src);
+        if (entry.isResident && entry.ready && entry.mesh) {
+          if (!entry.mesh.visible) {
+            if (isTranslucentBg && hasCoveringOtherZ(entry)) {
+              entry.awaitingSwap = true;
+              needSwapStep = true;
+            } else {
+              entry.awaitingSwap = false;
+              entry.alpha = 1.0;
+              entry.mesh.unoccludedAlpha = 1.0;
+              entry.mesh.visible = true;
+            }
+          }
+        } else if (!entry.ready || entry.awaitingSwap || entry.alpha < 1.0) {
+          needSwapStep = true;
+        }
       } else {
-        if (!entry.ready && entry.z > 2) {
-          this.tilesByKey.delete(k);
-          if (!desiredSrcs.has(entry.src)) this.texMgr.cancel(entry.src);
+        if (entry.isResident && entry.ready && entry.mesh) {
+          const onScreen = !(entry.x0 + entry.sizePx < vp.x0 || entry.x0 > vp.x1 || entry.y0 + entry.sizePx < vp.y0 || entry.y0 > vp.y1);
+          if (!onScreen) {
+            if (entry.mesh.visible) entry.mesh.visible = false;
+          } else if (entry.mesh.visible) {
+            needSwapStep = true;
+          }
+        } else {
+          if (!entry.ready && entry.z > 2 && !entry.isResident) {
+            this.tilesByKey.delete(k);
+            if (!desiredSrcs.has(entry.src)) this.texMgr.cancel(entry.src);
+          } else if (entry.z > 0) {
+            needSwapStep = true;
+          }
         }
       }
     }
@@ -773,9 +933,10 @@ export const pyramidMethods = {
     for (const [k, spec] of desiredMap) {
       if (!this.tilesByKey.has(k)) {
         this.ensureTile(layer, spec, spec.z === 0);
+        needSwapStep = true;
       }
     }
-    this._tilesDirty = true;
+    if (needSwapStep) this._tilesDirty = true;
     return true;
   },
 
@@ -917,7 +1078,7 @@ export const pyramidMethods = {
     return inUse;
   },
 
-  ensureTile(layer, spec, instant = false) {
+  ensureTile(layer, spec, instant = false, { residentPrewarm = false } = {}) {
     const { bounds } = layer;
     const sizePx = this._getPyramidTileSize(layer, spec.z);
     const x0 = bounds.x + spec.x * sizePx;
@@ -926,10 +1087,12 @@ export const pyramidMethods = {
     const prevEntry = this.tilesByKey.get(spec.key);
     if (prevEntry?.mesh) this.retireMesh(prevEntry.mesh);
 
+    const ch = spec.channel || "bg";
+    const isResident = ch === "bg" && spec.z > 0 && spec.z === (this._getCompactResidentZ?.(layer) || 0);
     const entry = {
       key: spec.key,
       levelId: layer.level.id,
-      channel: spec.channel || "bg",
+      channel: ch,
       layer,
       z: spec.z,
       x: spec.x,
@@ -941,19 +1104,21 @@ export const pyramidMethods = {
       sizePx,
       ready: false,
       mesh: null,
-      alpha: instant ? 1.0 : 0.0,
+      alpha: (instant || isResident) ? 1.0 : 0.0,
       fadingOut: false,
-      desired: true
+      desired: !residentPrewarm,
+      isResident
     };
     this.tilesByKey.set(spec.key, entry);
-    this._tilesDirty = true;
+    if (!residentPrewarm) this._tilesDirty = true;
 
-    const isPinned = spec.z <= 1;
+    const isPinned = spec.z <= 1 || isResident;
     const isViewedLayer = Boolean(layer.level?.isView);
     const visVp = this.getViewportWorldRect(0.0);
     const onVisScreen = !(x0 + sizePx < visVp.x0 || x0 > visVp.x1 || y0 + sizePx < visVp.y0 || y0 > visVp.y1);
-    const loadPriority = (isPinned || (isViewedLayer && onVisScreen)) ? 0 : 1;
-    this.texMgr.load(spec.src, { mipmap: true, isPinned, priority: loadPriority }).then(tex => {
+    const loadPriority = residentPrewarm ? 2 : ((isPinned || (isViewedLayer && onVisScreen)) ? 0 : 1);
+
+    const handleLoaded = (tex) => {
       if (!this.active) return;
       const e = this.tilesByKey.get(spec.key);
       if (e !== entry) return;
@@ -964,23 +1129,32 @@ export const pyramidMethods = {
             if (e.channel === "fg") e.layer.lastForegroundPyramidKey = "";
             else e.layer.lastPyramidKey = "";
           }
-          this._tilesDirty = true;
+          if (e.desired) this._tilesDirty = true;
         }
         return;
       }
-      if (e.fadingOut || (!e.desired && e.z > 0)) {
+      if (e.fadingOut || (!e.desired && e.z > 0 && !e.isResident)) {
         if (!e.ready) this.tilesByKey.delete(spec.key);
         return;
       }
       if (instant || e.z === 0) {
         this._mountTileMesh(e, tex, instant);
       } else {
-        const qItem = { key: spec.key, entry, tex, instant: instant || e.z === 1 };
-        if (e.z <= 1 || (isViewedLayer && onVisScreen)) this.pendingTileMounts.unshift(qItem);
+        const qItem = { key: spec.key, entry, tex, instant: instant || e.z === 1 || e.isResident };
+        if (!residentPrewarm && (e.z <= 1 || (isViewedLayer && onVisScreen))) this.pendingTileMounts.unshift(qItem);
         else this.pendingTileMounts.push(qItem);
-        this._tilesDirty = true;
+        if (e.desired) this._tilesDirty = true;
       }
-    });
+    };
+
+    const syncTex = this.texMgr.getSync?.(spec.src);
+    if (syncTex && isTextureUsable(syncTex)) {
+      if (isPinned) this.texMgr.pin?.(spec.src);
+      handleLoaded(syncTex);
+      return;
+    }
+
+    this.texMgr.load(spec.src, { mipmap: true, isPinned, priority: loadPriority }).then(handleLoaded);
   },
 
   _hasDefineSurfaceRegions() {
@@ -1037,7 +1211,7 @@ export const pyramidMethods = {
   },
 
   _mountTileMesh(e, tex, instant) {
-    if (!e || e.ready || e.fadingOut || (!e.desired && e.z > 0)) return false;
+    if (!e || e.ready || e.fadingOut || (!e.desired && e.z > 0 && !e.isResident)) return false;
     const isFg = e.channel === "fg";
     if (!isTextureUsable(tex)) {
       if (this.tilesByKey.get(e.key) === e) {
@@ -1126,11 +1300,12 @@ export const pyramidMethods = {
     }
     // Keep replacement LOD tiles hidden at alpha=1.0 until all visible tiles of the new LOD are ready,
     // then swap atomically in 1 frame so semi-transparent floors/shadows never double-blend or flicker CanvasDepthMask!
+    const prewarmHidden = Boolean(e.isResident && !e.desired);
     e.alpha = 1.0;
-    e.awaitingSwap = hasOtherZCovering;
+    e.awaitingSwap = prewarmHidden ? false : hasOtherZCovering;
     m.alpha = 1.0;
     m.unoccludedAlpha = 1.0;
-    m.visible = !hasOtherZCovering;
+    m.visible = prewarmHidden ? false : !hasOtherZCovering;
     e.mesh = m;
     e.ready = true;
     canvas.primary.addChild(m);
@@ -1144,7 +1319,7 @@ export const pyramidMethods = {
     }
     if (m.visible) this._syncShowstopperMeshDof(m);
     canvas.primary.sortDirty = true;
-    this._tilesDirty = true;
+    if (!prewarmHidden) this._tilesDirty = true;
     if (m.visible && !isFg) {
       this._markDepthDirty({ elev: true });
     }
@@ -1611,11 +1786,11 @@ export const pyramidMethods = {
       return this.texMgr._estimateBytes(tex);
     };
     const tFrameStart = performance.now();
-    const stepBudgetMs = isMoving ? 1.8 : 3.0;
+    const stepBudgetMs = isMoving ? 1.1 : 3.0;
     const HEAVY_UPLOAD_BYTES = 2 * 1024 * 1024;
     const gpuUploadBudget = isMoving ? (5 * 1024 * 1024) : Math.min(9 * 1024 * 1024, MAX_GPU_UPLOAD_BYTES_PER_FRAME);
     const maxHeavyUploads = isMoving ? 1 : 2;
-    const maxSmallUploads = isMoving ? 6 : 14;
+    const maxSmallUploads = isMoving ? 3 : 14;
     let frameGpuUploadBytes = 0;
     let frameHeavyUploads = 0;
     let frameSmallUploads = 0;
@@ -1662,7 +1837,7 @@ export const pyramidMethods = {
         }
         const item = this.pendingTileMounts.shift();
         const e = this.tilesByKey.get(item.key);
-        if (!e || e !== item.entry || e.ready || e.fadingOut || (!e.desired && e.z > 0)) continue;
+        if (!e || e !== item.entry || e.ready || e.fadingOut || (!e.desired && e.z > 0 && !e.isResident)) continue;
         const tex = isTextureUsable(item.tex) ? item.tex : this.texMgr.getSync(e.src);
         if (!isTextureUsable(tex)) {
           this.tilesByKey.delete(item.key);
@@ -1682,6 +1857,13 @@ export const pyramidMethods = {
         }
       }
       if (this.pendingTileMounts.length > 0) this._tilesDirty = true;
+      // Avoid stacking overlay/virtual-tile mounts on the same moving frame as a heavy 1024x1024 GPU upload
+      if (isMoving && frameHeavyUploads > 0) {
+        if (this.pendingOverlayMounts.length > 0 || this.pendingVirtualTileMounts.length > 0) {
+          this._tilesDirty = true;
+        }
+        return;
+      }
     }
 
     // 2. Frame-budgeted overlay mounting
@@ -1727,7 +1909,7 @@ export const pyramidMethods = {
 
     // 3. Frame-budgeted virtual tile mounting
     if (this.pendingVirtualTileMounts.length > 0 && (performance.now() - tFrameStart) < stepBudgetMs) {
-      const maxVtMounts = isMoving ? 14 : 32;
+      const maxVtMounts = isMoving ? 6 : 32;
       let mountedVt = 0;
       let anyVtLight = false;
       let anyVtOcc = false;
@@ -2029,6 +2211,7 @@ export const pyramidMethods = {
     // Pass 2 (retire): drop old undesired tiles in the SAME frame once promoted desired tiles fully cover them.
     for (const [k, e] of this.tilesByKey) {
       if (e.z === 0 || e.desired) continue;
+      if (e.isResident && e.ready && e.mesh && !e.mesh.visible) continue;
       const isFg = e.channel === "fg";
       const st = isFg ? fgReadyState.get(e.levelId) : levelReadyState.get(e.levelId);
       const bk = `${e.levelId}::${e.channel || "bg"}`;
@@ -2036,7 +2219,11 @@ export const pyramidMethods = {
       stillActive = true;
       const onScreen = !(e.x0 + e.sizePx < vp.x0 || e.x0 > vp.x1 || e.y0 + e.sizePx < vp.y0 || e.y0 > vp.y1);
       if (!onScreen || !e.ready) {
-        toDelete.push(k);
+        if (e.isResident && e.ready && e.mesh) {
+          e.mesh.visible = false;
+        } else if (!e.isResident) {
+          toDelete.push(k);
+        }
         continue;
       }
       const curTargetZ = isFg ? e.layer.lastForegroundTargetZ : e.layer.lastTargetZ;
@@ -2050,24 +2237,29 @@ export const pyramidMethods = {
         || (isFg
             ? Boolean(st?.visDesiredReady && curTargetZ > 0)
             : Boolean(st?.visDesiredReady && st?.hasVisDesiredNonZero && replacedByDesired));
+      const hideOrDrop = () => {
+        if (e.isResident && e.ready && e.mesh) {
+          e.mesh.visible = false;
+        } else {
+          toDelete.push(k);
+        }
+        anyPyramidSwapped = true;
+        if (!isFg) anyBgPyramidSwapped = true;
+      };
       if (
         canDropOld ||
         !inVis ||
         (st?.visDesiredReady && !st.hasVisDesiredNonZero && (e.z > curTargetZ || (!isFg && !e.layer?.level?.isView && !e.layer?.isUpper && replacedByDesired)))
       ) {
-        toDelete.push(k);
-        anyPyramidSwapped = true;
-        if (!isFg) anyBgPyramidSwapped = true;
+        hideOrDrop();
       } else if (e.z < curTargetZ) {
         if (this.isTileFullyReplacedByDesired(e, vp, readyDesBuckets.get(bk) || EMPTY_ARRAY)) {
-          toDelete.push(k);
-          anyPyramidSwapped = true;
-          if (!isFg) anyBgPyramidSwapped = true;
+          hideOrDrop();
         }
       } else if (e.fadingOut) {
         e.alpha = Math.max(0.0, e.alpha - step);
         if (e.mesh) e.mesh.unoccludedAlpha = e.alpha;
-        if (e.alpha <= 0.01) toDelete.push(k);
+        if (e.alpha <= 0.01) hideOrDrop();
       }
     }
 
@@ -2082,8 +2274,12 @@ export const pyramidMethods = {
     if (this._syncBaseLayerVisibility(visVp, levelReadyState, fgReadyState)) {
       anyPyramidSwapped = true;
     }
-    if (anyPyramidSwapped) canvas.primary.sortDirty = true;
-    if (anyBgPyramidSwapped && canvas.masks?.depth) {
+    if (toDelete.length > 0) canvas.primary.sortDirty = true;
+    if (
+      anyBgPyramidSwapped &&
+      canvas.masks?.depth &&
+      (this.lightBatch?.useDepthTexture || (this.activeOverlays?.size || 0) > 0 || (this.visibleLevelLayers?.length || 0) > 1 || this._hasMultiElevationDepth?.() || this._macroRoofDepthActive)
+    ) {
       canvas.masks.depth._elevationDirty = true;
       canvas.masks.depth.renderDirty = true;
     }

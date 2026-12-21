@@ -856,7 +856,7 @@ class MegaWorld1000 {
       const z1TileSz = this._getPyramidTileSize(layer, 1);
       const maxX1 = Math.min(1, Math.floor((Math.max(1, layer.bounds?.w || layer.worldPx) - 0.001) / z1TileSz));
       const maxY1 = Math.min(1, Math.floor((Math.max(1, layer.bounds?.h || layer.worldPx) - 0.001) / z1TileSz));
-      if (layer.hasPyramid && layer.maxZoomZ >= 1) {
+      if (layer.hasPyramid && layer.maxZoomZ >= 1 && !(this._getCompactResidentZ?.(layer) > 1)) {
         for (let y = 0; y <= maxY1; y++) for (let x = 0; x <= maxX1; x++) {
           this.texMgr.load(`${layer.pyramidBaseUrl}/1/${x}_${y}.webp`, { mipmap: true, isPinned: true, priority: 2 });
         }
@@ -944,6 +944,7 @@ class MegaWorld1000 {
     this._emit("mount", { scene });
     Hooks.callAll("boundlessMount", this);
     this._scheduleIdleLevelPrewarm(scene, cfg || {}, sceneManifest, mountGen);
+    this._scheduleCompactResidentPrewarm?.(mountGen);
   }
 
   /**
@@ -1001,6 +1002,7 @@ class MegaWorld1000 {
     this._mountGen++;
     this._prewarmGen++;
     this._cancelIdleLevelPrewarm();
+    this._cancelCompactResidentPrewarm?.();
     if (this._vpLightSyncTimer) {
       clearTimeout(this._vpLightSyncTimer);
       this._vpLightSyncTimer = null;

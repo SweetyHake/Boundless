@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.2
+
+- Add Compact Resident Mode for medium maps (<= 16k px): skip intermediate LODs, keep resident tiles and compact virtual props GPU-resident with zero-churn visibility toggling, and prewarm resident tiles silently in background
+- Optimize token movement and perception pipeline: cache stationary `TokenDocument#getVisibilityTestPoints`, prune unchanged `refreshVisibility` flags before `refreshToken` hook storms, adaptively pace `Token#initializeSources` during movement animation, add cell visibility/fog caches and static light sweep deduplication
+- Add lossless off-screen and hidden video texture culling for animated WebM/MP4 tokens and tiles
+- Composite static ground-layer tiles directly into the baked WebP pyramid and filter already-deleted IDs during cascading Mass Edit deletions
+- Remove Adaptive FPS throttling while keeping optional custom Max FPS ceiling (`perfMaxFps`), skip unnecessary `Impostor Atlas` creation on tactical scenes (< 80 tokens, < 20k px), and tighten moving-frame GPU upload budgets
+
 ## 1.3.1
 
 - Short-circuit Health Estimate `refreshToken` overlay checks when tokens are not hovered, avoiding redundant visibility raycasts and combat list iterations during token movement

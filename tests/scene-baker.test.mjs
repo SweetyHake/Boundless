@@ -8,11 +8,13 @@ const {
   mergeEditsIntoLevelSpec,
   extractNativeDocsFromLevelSpec,
   bakeSceneEditsToManifest,
+  isStaticBackgroundBakeableTile,
   virtualWallToDocData,
   virtualLightToDocData,
   virtualSoundToDocData,
   virtualTileToDocData
 } = await import("../scripts/scene-baker.mjs");
+const { pruneOrDeleteLevelDocs } = await import("../scripts/spatial-codec.mjs");
 
 test("mergeEditsIntoLevelSpec applies edits, deletions, door conversions, re-bucketing, and native absorption", () => {
   const baseSpec = {
@@ -246,4 +248,68 @@ test("bakeSceneEditsToManifest handles per-level manifestUrl inheriting scene.fl
     globalThis.FilePicker = prevFP;
     globalThis.game.user = prevUser;
   }
+});
+
+test("pruneOrDeleteLevelDocs filters out IDs already cascade-deleted by third-party modules", async () => {
+  const deletedCalls = [];
+  const existingLights = new Map([["l1", { id: "l1" }], ["l3", { id: "l3" }]]);
+  const scene = {
+    getEmbeddedCollection: (name) => (name === "AmbientLight" ? existingLights : null),
+    deleteEmbeddedDocuments: async (name, ids) => { deletedCalls.push({ name, ids }); }
+  };
+
+  await pruneOrDeleteLevelDocs(scene, "AmbientLight", ["l1", "l2_cascade_gone", "l3", "l1"], { isPartial: false });
+  assert.deepEqual(deletedCalls, [{ name: "AmbientLight", ids: ["l1", "l3"] }]);
+
+  deletedCalls.length = 0;
+  await pruneOrDeleteLevelDocs(scene, "AmbientLight", ["l2_cascade_gone"], { isPartial: false });
+  assert.equal(deletedCalls.length, 0);
+});
+
+test("isStaticBackgroundBakeableTile selects static ground tiles and keeps ySort/interactive/linked tiles separate", () => {
+  const bounds = { x: 0, y: 0, w: 10220, h: 9240 };
+  const baseTile = {
+    id: "floor0",
+    x: 2555,
+    y: 2310,
+    width: 5110,
+    height: 4620,
+    elevation: 0,
+    hidden: false,
+    texture: { src: "https://ai.empyrea.fun/maps/floor1_bg_0_0.webp", tint: "#ffffff" },
+    occlusion: { modes: [] },
+    restrictions: { light: false, weather: false },
+    levels: ["lvl0"],
+    flags: { "empyrea-api": { ignoreYSort: true, floorTile: true } }
+  };
+  assert.equal(isStaticBackgroundBakeableTile(baseTile, "lvl0", { baseElev: 0, sceneBounds: bounds }), true);
+
+  // Y-sorted prop above floor -> must stay virtual tile
+  assert.equal(isStaticBackgroundBakeableTile({
+    ...baseTile,
+    id: "prop1",
+    elevation: 1,
+    flags: { "empyrea-api": { ySortTier: 1, dropShadow: true } }
+  }, "lvl0", { baseElev: 0, sceneBounds: bounds }), false);
+
+  // Multiface interactive tile -> must stay virtual tile
+  assert.equal(isStaticBackgroundBakeableTile({
+    ...baseTile,
+    id: "mf1",
+    flags: { "multiface-tiles": { originalImage: "a.webp" } }
+  }, "lvl0", { baseElev: 0, sceneBounds: bounds }), false);
+
+  // Mass Edit linked tile -> must stay virtual tile
+  assert.equal(isStaticBackgroundBakeableTile({
+    ...baseTile,
+    id: "lnk1",
+    flags: { "multi-token-edit": { links: [{ id: "abc", type: 2 }] } }
+  }, "lvl0", { baseElev: 0, sceneBounds: bounds }), false);
+
+  // Video tile -> must stay native/virtual
+  assert.equal(isStaticBackgroundBakeableTile({
+    ...baseTile,
+    id: "vid1",
+    texture: { src: "maps/water.webm" }
+  }, "lvl0", { baseElev: 0, sceneBounds: bounds }), false);
 });

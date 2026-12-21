@@ -738,14 +738,18 @@ export async function pruneOrDeleteLevelDocs(scene, docName, rawIds, {
 } = {}) {
   const unique = Array.from(new Set(rawIds));
   if (!unique.length) return;
+  const collection = scene.getEmbeddedCollection?.(docName);
+  const existing = collection
+    ? unique.filter(id => (typeof collection.has === "function" ? collection.has(id) : Boolean(collection.get?.(id))))
+    : unique;
+  if (!existing.length) return;
   if (!isPartial) {
-    await scene.deleteEmbeddedDocuments(docName, unique);
+    await scene.deleteEmbeddedDocuments(docName, existing);
     return;
   }
-  const collection = scene.getEmbeddedCollection?.(docName);
   const toDelete = [];
   const toUpdate = [];
-  for (const id of unique) {
+  for (const id of existing) {
     const doc = collection?.get?.(id);
     if (!doc) continue;
     const docLevels = doc.levels ? Array.from(doc.levels) : [];

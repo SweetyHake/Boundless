@@ -4,7 +4,7 @@ import { PERF_CONFIG } from "./perf-patcher.mjs";
 import { installGpuPerfEngine, refreshGpuPerfSettings } from "./perf-gpu.mjs";
 import { installCpuPerfEngine, resetCpuCaches } from "./perf-cpu.mjs";
 import { installAutoPerfEngine, updateStandardSceneCulling, restoreAllStandardCulling, cancelAutoPerfTimers } from "./perf-auto.mjs";
-import { installAdaptiveFpsEngine, refreshAdaptiveFps } from "./perf-fps.mjs";
+import { installMaxFpsEngine, refreshMaxFps } from "./perf-fps.mjs";
 import { installSheetPerfEngine, refreshSheetPerfSettings } from "./perf-sheets.mjs";
 import { installLazyChatEngine, refreshLazyChatSettings } from "./perf-chat.mjs";
 import { installUiPerfEngine, refreshUiPerfSettings } from "./perf-ui.mjs";
@@ -169,7 +169,6 @@ export function syncPerfConfigFromSettings() {
   PERF_CONFIG.perfFogOcclusionThrottle = cpu;
   PERF_CONFIG.perfEnrichCache = cpu;
   PERF_CONFIG.perfPanDeferHover = cpu;
-  PERF_CONFIG.perfAdaptiveFps = Boolean(read("perfAdaptiveFps", true));
   PERF_CONFIG.perfMaxFps = Math.max(0, Math.min(240, Math.round(Number(read("perfMaxFps", 0)) || 0)));
   PERF_CONFIG.perfSheetRenderMerge = Boolean(read("perfSheetRenderMerge", true));
   PERF_CONFIG.perfLazyChat = Boolean(read("perfLazyChat", true));
@@ -188,7 +187,7 @@ export function registerBoundlessHooks(controller) {
         syncPerfConfigFromSettings();
         resetCpuCaches({ flushPending: true });
         refreshGpuPerfSettings();
-        refreshAdaptiveFps();
+        refreshMaxFps();
         refreshSheetPerfSettings();
         refreshLazyChatSettings();
         refreshUiPerfSettings();
@@ -270,15 +269,6 @@ export function registerBoundlessHooks(controller) {
         config: true,
         type: Boolean,
         default: false,
-        onChange: onPerfChange
-      });
-      game.settings.register(MODULE_ID, "perfAdaptiveFps", {
-        name: "BOUNDLESS.Perf.AdaptiveFps",
-        hint: "BOUNDLESS.Perf.AdaptiveFpsHint",
-        scope: "client",
-        config: true,
-        type: Boolean,
-        default: true,
         onChange: onPerfChange
       });
       game.settings.register(MODULE_ID, "perfMaxFps", {
@@ -368,7 +358,7 @@ export function registerBoundlessHooks(controller) {
     installGpuPerfEngine();
     installCpuPerfEngine();
     installAutoPerfEngine(controller);
-    installAdaptiveFpsEngine();
+    installMaxFpsEngine();
     installSheetPerfEngine();
     installLazyChatEngine();
     installUiPerfEngine();

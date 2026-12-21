@@ -28,8 +28,6 @@
       "AutoSceneHint": "Skips rendering offscreen objects on dense standard scenes, frees stale scene VRAM, and pre-warms sibling levels while idle.",
       "DisableUiBlur": "Disable UI Backdrop Blur",
       "DisableUiBlurHint": "Disables backdrop-filter blur on interface windows and panels to help low-end GPUs and laptops.",
-      "AdaptiveFps": "Adaptive FPS Limiter",
-      "AdaptiveFpsHint": "Lowers canvas frame rate when the window loses focus or sits idle with no active animations, then restores full speed immediately on input.",
       "MaxFps": "Custom Max FPS Limit",
       "MaxFpsHint": "Optional upper frame rate cap up to 240 FPS with fractional frame pacing above 60 FPS. Set to 0 to follow the core Foundry setting.",
       "SheetRenderMerge": "Coalesce D&D 5e and Tidy 5e Sheet Renders",

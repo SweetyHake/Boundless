@@ -562,7 +562,7 @@ export const editsMethods = {
    * Collect and serialize native Foundry TileDocuments, WallDocuments, AmbientLightDocuments (non-negative),
    * and AmbientSoundDocuments belonging to a Level into Boundless spatial sectors via unified `spatial-codec.mjs`.
    */
-  collectLevelSpatialData(scene, level, { simGrid = null } = {}) {
+  collectLevelSpatialData(scene, level, { simGrid = null, excludeTileIds = null } = {}) {
     const levelId = level.id;
     const baseElev = getLevelBaseElevation(level);
     const dims = scene.getDimensions?.();
@@ -580,6 +580,7 @@ export const editsMethods = {
     const tiles = [];
     const tileIdsToDelete = [];
     for (const t of scene.tiles) {
+      if (excludeTileIds?.has(t.id)) continue;
       if (t.levels?.size && !t.levels.has(levelId)) continue;
       if (!t.texture?.src) continue;
       if (/\.(webm|mp4|m4v|ogv)([?#]|$)/i.test(t.texture.src) || globalThis.foundry?.helpers?.media?.VideoHelper?.hasVideoExtension?.(t.texture.src)) continue;

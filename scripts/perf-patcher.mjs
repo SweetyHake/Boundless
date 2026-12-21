@@ -41,6 +41,7 @@ export const PERF_CONFIG = {
   perfControlIconCache: true,
   perfLightingScale: "auto", // "auto" | "full" | "balanced" | "performance"
   perfDisableUiBlur: false,
+  perfVideoCulling: true,
 
   // CPU & Perception Engine
   perfCpuPerception: true,
@@ -49,12 +50,8 @@ export const PERF_CONFIG = {
   perfEnrichCache: true,
   perfPanDeferHover: true,
 
-  // Adaptive FPS
-  perfAdaptiveFps: true,
+  // Custom Max FPS Cap (0 = follow Foundry core)
   perfMaxFps: 0,
-  perfUnfocusedFps: 10,
-  perfIdleFps: 15,
-  perfIdleDelaySec: 5,
 
   // Sheet & Chat & UI Engine
   perfSheetRenderMerge: true,
@@ -85,6 +82,8 @@ export const perfStats = {
   tokenEffectsCached: 0,
   wallSpritesUpdated: 0,
   controlIconsBatched: 0,
+  videoPaused: 0,
+  videoResumed: 0,
 
   // CPU
   fogCommitted: 0,
@@ -99,6 +98,18 @@ export const perfStats = {
   occObjSkipped: 0,
   occObjTrailing: 0,
   occlusionGuardSkipped: 0,
+  flagsDeduped: 0,
+  visPointsHits: 0,
+  visPointsMisses: 0,
+  visibilityDiffSkipped: 0,
+  animSourcesRun: 0,
+  animSourcesSkipped: 0,
+  animSourcesFlushed: 0,
+  sweepSkipped: 0,
+  cellVisHits: 0,
+  cellVisMisses: 0,
+  cellFogHits: 0,
+  cellFogMisses: 0,
   geomCacheHits: 0,
   enrichHits: 0,
   enrichMisses: 0,
@@ -110,8 +121,7 @@ export const perfStats = {
   panHoverDeferred: 0,
   healthEstimateSkipped: 0,
 
-  // Adaptive FPS & UI & Sheets & Chat & Uploads
-  fpsThrottleTransitions: 0,
+  // UI & Sheets & Chat & Uploads
   sheetRendersMerged: 0,
   sheetRendersDeferred: 0,
   chatMessagesUnloaded: 0,

@@ -9,6 +9,8 @@ import {
 import { registerWrapper } from "./wrapper.mjs";
 
 const TOKEN_SECTOR_PX = 4000;       // 40x40 cells per spatial bucket
+const MIN_STREAMED_TOKENS = 80;     // Below 80 tokens on tactical scenes (<20k px), native TokenLayer + GPU batching avoids 16MB impostor atlas overhead
+const MEGA_SCENE_MIN_DIM = 20000;   // Always enable impostors on continental/mega maps >= 20,000 px for orbital zoom
 const MOUNT_ENTER_SCALE = 0.11;     // Start streaming native NPC placeables when descending past 0.11x (11px/token)
 const MOUNT_EXIT_SCALE = 0.085;     // Hysteresis exit: hand back to GPU Impostor Atlas below 0.085x
 const MOUNT_VP_PAD_PX = 1600;       // Pre-draw native tokens 16 cells outside viewport edge
@@ -89,6 +91,9 @@ function isLazyTokenLayerActiveForScene(scene) {
   if (!scene) return false;
   const cfg = scene.flags?.[MODULE_ID] || {};
   if (cfg.virtualizeTokens === false) return false;
+  const totalTokens = scene.tokens?.size ?? scene.tokens?.length ?? 0;
+  const maxDim = Math.max(Number(scene.width) || 0, Number(scene.height) || 0);
+  if (totalTokens < MIN_STREAMED_TOKENS && maxDim < MEGA_SCENE_MIN_DIM) return false;
   const visibleLevels = (scene.levels?.sorted || []).filter(l => l?.isVisible);
   if (!visibleLevels.length && canvas?.level && canvas.scene?.id === scene.id) {
     visibleLevels.push(canvas.level);

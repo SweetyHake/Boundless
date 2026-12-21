@@ -912,7 +912,8 @@ export const overlayMethods = {
     if (tileKey === layer.lastTileKey && !sharedVtSeen) return false;
     const canSkipSameKey = tileKey === layer.lastTileKey;
     layer.lastTileKey = tileKey;
-    if (isMoving) this._vtIdleCleanupNeeded = true;
+    const isCompactVt = Boolean((this._getCompactResidentZ?.(layer) || 0) > 0 && tiles.length <= 256);
+    if (isMoving && !isCompactVt) this._vtIdleCleanupNeeded = true;
 
     const secX0 = sx0 * simSectorPx;
     const secY0 = sy0 * simSectorPx;
@@ -969,16 +970,20 @@ export const overlayMethods = {
     for (const [fullId, vt] of this.activeVirtualTiles) {
       if (vt.levelId !== lid) continue;
       if (!needed.has(fullId)) {
+        const ts = vt.tSpec;
+        const stillValidByLod = Boolean(ts && (!ts.hidden || isGM)
+          && (ts.minZ === undefined || effectiveZ >= ts.minZ)
+          && (ts.maxZ === undefined || targetZ <= ts.maxZ)
+          && !(checkUpperOcc && this._isVirtualTileOccludedByUpper(layer, ts)));
+        // On compact/medium maps keep mounted virtual props GPU-resident with cheap visibility toggling
+        // instead of retiring/remounting them on every pan or idle settle.
+        if (isCompactVt && stillValidByLod) {
+          if (vt.mesh && vt.mesh.visible) vt.mesh.visible = false;
+          continue;
+        }
         // While actively zooming/panning, keep still-valid offscreen meshes mounted (only retire ones failing minZ/maxZ/hidden or covered by upper floor)
         // to avoid mount/retire thrashing and 3rd-party shadow rebuild storms (`burn-living-map`); `_vtIdleCleanupNeeded` trims offscreen once idle.
-        if (isMoving) {
-          const ts = vt.tSpec;
-          const stillValidByLod = Boolean(ts && (!ts.hidden || isGM)
-            && (ts.minZ === undefined || effectiveZ >= ts.minZ)
-            && (ts.maxZ === undefined || targetZ <= ts.maxZ)
-            && !(checkUpperOcc && this._isVirtualTileOccludedByUpper(layer, ts)));
-          if (stillValidByLod) continue;
-        }
+        if (isMoving && stillValidByLod) continue;
         if (vt.mesh?.restrictsLight || vt.mesh?.restrictsWeather) removedAnyLight = true;
         if (vt.mesh && vt.mesh.occlusionMode !== CONST.OCCLUSION_MODES.NONE) removedAnyOcc = true;
         this._emit("virtualTileRetire", { key: fullId, vt, mesh: vt.mesh });
@@ -987,6 +992,8 @@ export const overlayMethods = {
         this._trackedOccVirtualTiles?.delete(fullId);
         removedAny = true;
         changed = true;
+      } else if (vt.mesh && !vt.mesh.visible) {
+        vt.mesh.visible = true;
       }
     }
     if (removedAny) {

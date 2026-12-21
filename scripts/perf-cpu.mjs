@@ -113,9 +113,18 @@ function installPanDeferHover() {
 }
 
 let _exploredVer = 0;
+let _geometryVer = 1;
+let _edgeVer = 0;
+let _perceptionVer = 0;
 const _enrichCache = new Map();
 let _enrichGen = 0;
 const _fogGuardSnap = new Map();
+const _visPointsCache = new WeakMap();
+const _cellVisCache = new Map();
+const _cellFogCache = new Map();
+const _animSourceState = new WeakMap();
+const _animFlushTimers = new Set();
+let _animUpdateCtx = null;
 
 function clearEnrichCache() {
   _enrichGen++;
@@ -767,6 +776,401 @@ function patchGeometryAndEnrichCaches() {
 }
 
 // ---------------------------------------------------------------------------
+// 4. Movement & Visibility Perception Optimizers
+//    - TokenDocument#getVisibilityTestPoints geometry-versioned cache
+//    - RenderFlags#set dedup + CanvasVisibility#restrictVisibility exact diff
+//    - Token#_onAnimationUpdate adaptive initializeSources throttle (~30-45 Hz)
+//    - Cell visibility cache (O3) + static light sweep skip (P8)
+// ---------------------------------------------------------------------------
+
+export function buildVisTestPointsKey(doc, geomVer) {
+  if (!doc) return null;
+  const x = doc.x;
+  const y = doc.y;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const obj = doc.object;
+  const ox = (obj && Number.isFinite(obj.x)) ? obj.x : x;
+  const oy = (obj && Number.isFinite(obj.y)) ? obj.y : y;
+  return `${geomVer}|${x}|${y}|${ox}|${oy}|${doc.elevation ?? 0}|${doc.width ?? 1}|${doc.height ?? 1}|${doc.depth ?? 1}|${doc.shape ?? 0}|${doc.level ?? ""}`;
+}
+
+function isPlainEmptyData(data) {
+  if (data === undefined || data === null) return true;
+  if (typeof data !== "object") return false;
+  for (const _ in data) return false;
+  return true;
+}
+
+export function createVisTestPointsWrapper(getGeomVer = () => _geometryVer) {
+  return function (wrapped, data) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception || !isPlainEmptyData(data)) {
+      return wrapped(data);
+    }
+    const scene = globalThis.canvas?.scene;
+    if (scene && this.parent && this.parent !== scene) {
+      return wrapped(data);
+    }
+    const key = buildVisTestPointsKey(this, getGeomVer());
+    if (!key) return wrapped(data);
+    const cached = _visPointsCache.get(this);
+    if (cached && cached.key === key) {
+      perfStats.visPointsHits++;
+      const pts = cached.points;
+      const out = new Array(pts.length);
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        out[i] = { x: p.x, y: p.y, elevation: p.elevation };
+      }
+      return out;
+    }
+    perfStats.visPointsMisses++;
+    const res = wrapped(data);
+    if (Array.isArray(res)) {
+      const snap = new Array(res.length);
+      for (let i = 0; i < res.length; i++) {
+        const p = res[i];
+        snap[i] = { x: p.x, y: p.y, elevation: p.elevation };
+      }
+      _visPointsCache.set(this, { key, points: snap });
+    }
+    return res;
+  };
+}
+
+function patchVisTestPointsCache() {
+  return Boolean(wrapFoundryMethod("TokenDocument", "getVisibilityTestPoints", createVisTestPointsWrapper(), {
+    key: "cpu:visTestPointsCache",
+    type: "MIXED",
+    perfMode: "FAST"
+  }));
+}
+
+function rectInRange(b, s) {
+  if (!b) return true;
+  const nx = Math.max(b.x, Math.min(s.x, b.x + b.width));
+  const ny = Math.max(b.y, Math.min(s.y, b.y + b.height));
+  const dx = s.x - nx;
+  const dy = s.y - ny;
+  return (dx * dx + dy * dy) <= s.r * s.r;
+}
+
+function collectBroadPhaseRanges() {
+  if (globalThis.canvas?.environment?.globalLightSource?.active) return null;
+  const sources = [];
+  const lights = [];
+  let sawUnboundedLightPerception = false;
+  for (const vs of globalThis.canvas?.effects?.visionSources ?? []) {
+    if (!vs.active) continue;
+    let maxR = vs.data?.radius ?? vs.radius ?? 0;
+    const modes = vs.object?.document?.detectionModes;
+    if (modes) {
+      for (const [id, m] of Object.entries(modes)) {
+        const range = m?.range ?? 0;
+        if (range === Infinity) {
+          if (id === "lightPerception") { sawUnboundedLightPerception = true; continue; }
+          return null;
+        }
+        if (range > 0 && typeof vs.object?.getLightRadius === "function") {
+          const px = vs.object.getLightRadius(range);
+          if (px > maxR) maxR = px;
+        }
+      }
+    }
+    sources.push({ x: vs.data?.x ?? vs.x ?? 0, y: vs.data?.y ?? vs.y ?? 0, r: maxR });
+  }
+  for (const ls of globalThis.canvas?.effects?.lightSources ?? []) {
+    if (!ls.active) continue;
+    const r = ls.data?.radius ?? ls.radius ?? 0;
+    const x = ls.data?.x ?? ls.x ?? 0;
+    const y = ls.data?.y ?? ls.y ?? 0;
+    if (ls.data?.vision) sources.push({ x, y, r });
+    if (sawUnboundedLightPerception) lights.push({ x, y, r });
+  }
+  return { sources, lights };
+}
+
+export function pruneUnchangedTokenVisibility() {
+  const tokens = globalThis.canvas?.tokens?.placeables;
+  if (!tokens?.length) return 0;
+  const vis = globalThis.canvas?.visibility;
+  const useBroadPhase = Boolean(
+    vis?.tokenVision &&
+    (!globalThis.game?.user?.isGM || globalThis.canvas?.effects?.visionSources?.some?.((s) => s.active))
+  );
+  let ranges = null;
+  if (useBroadPhase) {
+    try { ranges = collectBroadPhaseRanges(); } catch { ranges = null; }
+  }
+  const anyIn = (b, list) => {
+    for (let i = 0; i < list.length; i++) if (rectInRange(b, list[i])) return true;
+    return false;
+  };
+
+  let skipped = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (!t || t.destroyed || !t.mesh || t.mesh.destroyed) continue;
+    const rf = t.renderFlags;
+    if (!rf || rf.size !== 1 || !rf.has("refreshVisibility")) continue;
+
+    // Fast path 1: already hidden token outside all vision & light ranges
+    if (
+      ranges &&
+      !t.visible &&
+      !t.controlled &&
+      !t.document?.hidden &&
+      !t.isPreview &&
+      t._preview?._previewType !== "config" &&
+      !t.vision?.active &&
+      !t.detectionFilter &&
+      !t.mesh.visible &&
+      !anyIn(t.bounds, ranges.sources) &&
+      (!ranges.lights.length || !anyIn(t.bounds, ranges.lights))
+    ) {
+      rf.delete("refreshVisibility");
+      skipped++;
+      continue;
+    }
+
+    // Fast path 2: exact diff check — skip full Token._applyRenderFlags + refreshToken hook storm when nothing changed
+    const prevVis = t.visible;
+    const prevFilter = t.detectionFilter;
+    let nextVis;
+    try {
+      nextVis = t.isVisible;
+    } catch {
+      continue;
+    }
+    if (
+      nextVis === prevVis &&
+      t.detectionFilter === prevFilter &&
+      t.mesh.visible === Boolean(nextVis && t.renderable)
+    ) {
+      rf.delete("refreshVisibility");
+      skipped++;
+    }
+  }
+  if (skipped > 0) perfStats.visibilityDiffSkipped += skipped;
+  return skipped;
+}
+
+function clearAnimFlushTimers() {
+  for (const id of _animFlushTimers) clearTimeout(id);
+  _animFlushTimers.clear();
+}
+
+export function shouldThrottleAnimInitializeSources(token, ctx, state, now) {
+  if (!ctx || ctx.token !== token) return false;
+  const { changed, context } = ctx;
+  if (!changed || !context) return false;
+  // Never skip start, finish, teleport/elevation/level/size/depth changes, or cone rotation
+  if (!(context.duration > 0) || !(context.time > 0) || context.time >= context.duration) return false;
+  if (
+    ("elevation" in changed) ||
+    ("level" in changed) ||
+    ("width" in changed) ||
+    ("height" in changed) ||
+    ("depth" in changed) ||
+    (("rotation" in changed) && token.hasLimitedSourceAngle)
+  ) {
+    return false;
+  }
+  if (!state || state.lastMs <= 0) return false;
+  const x = token.document?.x ?? token.x ?? 0;
+  const y = token.document?.y ?? token.y ?? 0;
+  const dx = x - state.lastX;
+  const dy = y - state.lastY;
+  // Always refresh if moved more than ~45px since last source update (prevents light lag on fast dashes)
+  if ((dx * dx + dy * dy) >= 2025) return false;
+  const windowMs = Math.max(22, Math.min(35, state.lastCostMs * 12));
+  return (now - state.lastMs) < windowMs;
+}
+
+function patchAnimVisionThrottle() {
+  const okAnim = wrapFoundryMethod("Token", "_onAnimationUpdate", function (wrapped, changed, context) {
+    const prev = _animUpdateCtx;
+    _animUpdateCtx = { token: this, changed, context };
+    try {
+      return wrapped(changed, context);
+    } finally {
+      _animUpdateCtx = prev;
+    }
+  }, { key: "cpu:animVisionTrack", type: "WRAPPER", perfMode: "FAST" });
+
+  const okInit = wrapFoundryMethod("Token", "initializeSources", function (wrapped, ...args) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
+      return wrapped(...args);
+    }
+    const ctx = _animUpdateCtx;
+    const isAnimCall = Boolean(ctx && ctx.token === this);
+    let state = _animSourceState.get(this);
+
+    if (isAnimCall) {
+      const now = performance.now();
+      if (shouldThrottleAnimInitializeSources(this, ctx, state, now)) {
+        perfStats.animSourcesSkipped++;
+        if (state && !state.timerId) {
+          const delay = Math.max(24, Math.min(50, Math.ceil(Math.max(22, state.lastCostMs * 12)) + 12));
+          const tok = this;
+          const tid = setTimeout(() => {
+            _animFlushTimers.delete(tid);
+            const cur = _animSourceState.get(tok);
+            if (!cur || cur.timerId !== tid) return;
+            cur.timerId = null;
+            if (!cur.deferred || tok.destroyed || !globalThis.canvas?.ready) return;
+            cur.deferred = false;
+            perfStats.animSourcesFlushed++;
+            try { tok.initializeSources(); } catch {}
+          }, delay);
+          state.timerId = tid;
+          state.deferred = true;
+          _animFlushTimers.add(tid);
+        } else if (state) {
+          state.deferred = true;
+        }
+        return;
+      }
+    }
+
+    if (state) {
+      state.deferred = false;
+      if (state.timerId) {
+        clearTimeout(state.timerId);
+        _animFlushTimers.delete(state.timerId);
+        state.timerId = null;
+      }
+    }
+
+    const t0 = isAnimCall ? performance.now() : 0;
+    const res = wrapped(...args);
+    if (isAnimCall) {
+      const cost = performance.now() - t0;
+      perfStats.animSourcesRun++;
+      if (!state) {
+        state = { lastMs: 0, lastX: 0, lastY: 0, lastCostMs: 0, timerId: null, deferred: false };
+        _animSourceState.set(this, state);
+      }
+      state.lastMs = performance.now();
+      state.lastX = this.document?.x ?? this.x ?? 0;
+      state.lastY = this.document?.y ?? this.y ?? 0;
+      state.lastCostMs = state.lastCostMs > 0 ? (state.lastCostMs * 0.6 + cost * 0.4) : cost;
+    }
+    return res;
+  }, { key: "cpu:animVisionThrottle", type: "MIXED", perfMode: "FAST" });
+
+  return [Boolean(okAnim), Boolean(okInit)];
+}
+
+function patchRenderFlagsAndVisibilityDiff() {
+  const okRF = wrapFoundryMethod("RenderFlags", "set", function (wrapped, changes) {
+    if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && changes && typeof changes === "object") {
+      let allPresent = true;
+      for (const k in changes) {
+        if (changes[k] && !this.has(k)) {
+          allPresent = false;
+          break;
+        }
+      }
+      if (allPresent) {
+        perfStats.flagsDeduped++;
+        return;
+      }
+    }
+    return wrapped(changes);
+  }, { key: "cpu:renderFlagsDedup", type: "MIXED", perfMode: "FAST" });
+
+  const okRV = wrapFoundryMethod("CanvasVisibility", "restrictVisibility", function (wrapped, ...args) {
+    _perceptionVer++;
+    if (_cellVisCache.size > 0) _cellVisCache.clear();
+    const res = wrapped(...args);
+    if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception) {
+      pruneUnchangedTokenVisibility();
+    }
+    return res;
+  }, { key: "cpu:restrictVisibilityDiff", type: "WRAPPER", perfMode: "FAST" });
+
+  return [Boolean(okRF), Boolean(okRV)];
+}
+
+function patchCellVisibilityAndSweeps() {
+  const okCellVis = wrapFoundryMethod("CanvasVisibility", "testVisibility", function (wrapped, points, options = {}) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception || options?.object) {
+      return wrapped(points, options);
+    }
+    const arr = Array.isArray(points) ? points : [points];
+    if (arr.length !== 1) return wrapped(points, options);
+    const p = arr[0];
+    if (!Number.isFinite(p?.x) || !Number.isFinite(p?.y)) return wrapped(points, options);
+    const key = `${p.x.toFixed(1)},${p.y.toFixed(1)},${(p.elevation ?? 0).toFixed(1)}|t${options.tolerance ?? 2}|v${_perceptionVer}`;
+    const hit = _cellVisCache.get(key);
+    if (hit !== undefined) {
+      perfStats.cellVisHits++;
+      return hit;
+    }
+    perfStats.cellVisMisses++;
+    const res = wrapped(points, options);
+    if (_cellVisCache.size >= 4000) _cellVisCache.delete(_cellVisCache.keys().next().value);
+    _cellVisCache.set(key, res);
+    return res;
+  }, { key: "cpu:cellVisibilityCache", type: "MIXED", perfMode: "FAST" });
+
+  const okCellFog = wrapFoundryMethod("FogManager", "isPointExplored", function (wrapped, point) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception || !Number.isFinite(point?.x) || !Number.isFinite(point?.y)) {
+      return wrapped(point);
+    }
+    const key = `${point.x.toFixed(1)},${point.y.toFixed(1)}|e${_exploredVer}`;
+    const hit = _cellFogCache.get(key);
+    if (hit !== undefined) {
+      perfStats.cellFogHits++;
+      return hit;
+    }
+    perfStats.cellFogMisses++;
+    const res = wrapped(point);
+    if (_cellFogCache.size >= 4000) _cellFogCache.delete(_cellFogCache.keys().next().value);
+    _cellFogCache.set(key, res);
+    return res;
+  }, { key: "cpu:cellFogCache", type: "MIXED", perfMode: "FAST" });
+
+  const staticSweepWrapper = function (wrapped, data = {}, options = {}) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
+      return wrapped(data, options);
+    }
+    let dataSame = true;
+    if (data && typeof data === "object") {
+      for (const k in data) {
+        if (!safeValuesEqual(this.data?.[k], data[k])) {
+          dataSame = false;
+          break;
+        }
+      }
+    }
+    const stateSig = `${JSON.stringify(this.suppression ?? "")}`;
+    const verSig = `${_geometryVer}|${_edgeVer}|${stateSig}`;
+    if (!options?.reset && this.shape && dataSame && this.__blSweepVer === verSig) {
+      perfStats.sweepSkipped++;
+      return this;
+    }
+    if (this.requiresEdges === true && (!dataSame || options?.reset)) _edgeVer++;
+    const res = wrapped(data, options);
+    this.__blSweepVer = `${_geometryVer}|${_edgeVer}|${stateSig}`;
+    return res;
+  };
+
+  const okLightSweep = wrapFoundryMethod("PointLightSource", "initialize", staticSweepWrapper, {
+    key: "cpu:skipIdenticalLightSweep",
+    type: "MIXED",
+    perfMode: "FAST"
+  });
+  const okDarkSweep = wrapFoundryMethod("PointDarknessSource", "initialize", staticSweepWrapper, {
+    key: "cpu:skipIdenticalDarknessSweep",
+    type: "MIXED",
+    perfMode: "FAST"
+  });
+
+  return [Boolean(okCellVis), Boolean(okCellFog), Boolean(okLightSweep), Boolean(okDarkSweep)];
+}
+
+// ---------------------------------------------------------------------------
 // Lifecycle Installer
 // ---------------------------------------------------------------------------
 
@@ -788,7 +1192,7 @@ function bindFogExploredListener() {
 }
 
 export function invalidateCpuGeometry() {
-  // No-op hook retained for Boundless callers; source geometry cache validates exact polygon coordinates directly.
+  _geometryVer++;
 }
 
 export function resetCpuCaches({ flushPending = false } = {}) {
@@ -798,7 +1202,13 @@ export function resetCpuCaches({ flushPending = false } = {}) {
     _occObjThrottle.flushIfDirty();
   }
   _exploredVer++;
+  _geometryVer++;
+  _edgeVer++;
+  _perceptionVer++;
   clearEnrichCache();
+  _cellVisCache.clear();
+  _cellFogCache.clear();
+  clearAnimFlushTimers();
   _measureCaches = new WeakMap();
   _fogGuardSnap.clear();
   _dragQ.last = 0;
@@ -879,8 +1289,13 @@ export function installCpuPerfEngine() {
 
   if (globalThis.game?.settings?.get?.("core", "noCanvas")) return;
   installPanDeferHover();
+  patchVisTestPointsCache();
+  patchAnimVisionThrottle();
   if (!patchHealthEstimate() && typeof globalThis.Hooks?.once === "function") {
     Hooks.once("ready", () => { patchHealthEstimate(); });
+  }
+  for (const h of ["createWall", "updateWall", "deleteWall", "createRegion", "updateRegion", "deleteRegion", "createRegionBehavior", "updateRegionBehavior", "deleteRegionBehavior", "updateScene", "updateLevel"]) {
+    Hooks.on(h, () => { _geometryVer++; });
   }
   if (isAgPerfCoreActive()) {
     console.info(`${MODULE_ID} | AG Perf Core detected; yielding overlapping CPU perception patches.`);
@@ -890,6 +1305,8 @@ export function installCpuPerfEngine() {
   patchFogAndOcclusion();
   patchDragAndMovement();
   patchGeometryAndEnrichCaches();
+  patchRenderFlagsAndVisibilityDiff();
+  patchCellVisibilityAndSweeps();
 
   Hooks.on("canvasReady", () => {
     resetCpuCaches();

@@ -15,15 +15,26 @@ import {
   createPanHoverDeferrer,
   setEnrichObserver,
   patchHealthEstimate,
-  _resetHealthEstimatePatchForTests
+  _resetHealthEstimatePatchForTests,
+  createVisTestPointsWrapper,
+  pruneUnchangedTokenVisibility,
+  shouldThrottleAnimInitializeSources
 } from "../scripts/perf-cpu.mjs";
+import {
+  syncVideoTextureCulling,
+  restoreCulledVideos
+} from "../scripts/perf-gpu.mjs";
+import {
+  resolveCompactResidentZ,
+  pyramidMethods
+} from "../scripts/boundless-pyramid.mjs";
 import { _resetWrapperRegistryForTests } from "../scripts/wrapper.mjs";
 import {
-  computeAdaptiveFpsTarget,
+  computeMaxFpsTarget,
   createHighFpsScheduler,
-  installAdaptiveFpsEngine,
-  applyAdaptiveFps,
-  teardownAdaptiveFps
+  installMaxFpsEngine,
+  applyMaxFps,
+  teardownMaxFps
 } from "../scripts/perf-fps.mjs";
 import {
   normalizeRenderOptions,
@@ -119,39 +130,21 @@ test("panHoverDeferrer does not defer while LMB is held and suppresses stale can
 });
 
 // ---------------------------------------------------------------------------
-// 2. Adaptive FPS & High-FPS Scheduler & AG Perf Core yield
+// 2. Custom Max FPS Cap & High-FPS Scheduler & AG Perf Core yield
 // ---------------------------------------------------------------------------
 
-test("computeAdaptiveFpsTarget respects core ceiling, focus, idle, and uncapped mode", () => {
-  // Active and focused with core 60 FPS
-  assert.deepEqual(
-    computeAdaptiveFpsTarget({ baseFps: 60, maxFps: 0, unfocusedFps: 10, idleFps: 15, idleDelayMs: 5000, focused: true, idleForMs: 100 }),
-    { ceiling: 60, target: 60, limited: false }
-  );
+test("computeMaxFpsTarget respects core ceiling and uncapped mode", () => {
+  // Core 60 FPS with no custom cap
+  assert.equal(computeMaxFpsTarget({ baseFps: 60, maxFps: 0 }), 60);
 
   // Never exceeds core baseFps even when custom maxFps is higher
-  assert.deepEqual(
-    computeAdaptiveFpsTarget({ baseFps: 60, maxFps: 144, focused: true, idleForMs: 0 }),
-    { ceiling: 60, target: 60, limited: false }
-  );
+  assert.equal(computeMaxFpsTarget({ baseFps: 60, maxFps: 144 }), 60);
 
   // Uncapped core (baseFps = 0) + custom 144 FPS cap
-  assert.deepEqual(
-    computeAdaptiveFpsTarget({ baseFps: 0, maxFps: 144, focused: true, idleForMs: 0 }),
-    { ceiling: 144, target: 144, limited: false }
-  );
+  assert.equal(computeMaxFpsTarget({ baseFps: 0, maxFps: 144 }), 144);
 
-  // Unfocused drops to unfocusedFps
-  assert.deepEqual(
-    computeAdaptiveFpsTarget({ baseFps: 0, maxFps: 144, unfocusedFps: 10, idleFps: 15, focused: false, idleForMs: 100 }),
-    { ceiling: 144, target: 10, limited: true }
-  );
-
-  // Idle drops to idleFps
-  assert.deepEqual(
-    computeAdaptiveFpsTarget({ baseFps: 60, maxFps: 0, unfocusedFps: 10, idleFps: 15, idleDelayMs: 5000, focused: true, idleForMs: 6000 }),
-    { ceiling: 60, target: 15, limited: true }
-  );
+  // Uncapped core + no custom cap -> uncapped
+  assert.equal(computeMaxFpsTarget({ baseFps: 0, maxFps: 0 }), 0);
 });
 
 test("createHighFpsScheduler paces >60 FPS fractionally and nudges PIXI _lastFrame", () => {
@@ -987,27 +980,17 @@ test("normalizeRenderOptions merges object options with extra (_options) for Tid
   assert.equal(isMergeableRenderOptions(extraParts), false);
 });
 
-test("perf-fps applies custom perfMaxFps even when perfAdaptiveFps is false and cleans up window listeners on teardown", () => {
-  const savedAdaptive = PERF_CONFIG.perfAdaptiveFps;
+test("perf-fps applies custom perfMaxFps cleanly and leaves ticker untouched when 0", () => {
   const savedMax = PERF_CONFIG.perfMaxFps;
   const savedEnabled = PERF_CONFIG.perfEnabled;
   const savedCanvas = globalThis.canvas;
-  const savedWindow = globalThis.window;
-  const added = [];
-  const removed = [];
 
   try {
-    globalThis.window = {
-      addEventListener: (t, fn) => added.push([t, fn]),
-      removeEventListener: (t, fn) => removed.push([t, fn])
-    };
     const ticker = {
       maxFPS: 0,
       lastTime: 1000,
       _lastFrame: 980,
-      _minElapsedMS: 8.333,
-      add() {},
-      remove() {}
+      _minElapsedMS: 8.333
     };
     globalThis.canvas = {
       app: { ticker },
@@ -1015,28 +998,27 @@ test("perf-fps applies custom perfMaxFps even when perfAdaptiveFps is false and 
     };
 
     PERF_CONFIG.perfEnabled = true;
-    PERF_CONFIG.perfAdaptiveFps = false;
-    PERF_CONFIG.perfMaxFps = 144;
+    PERF_CONFIG.perfMaxFps = 0;
 
-    installAdaptiveFpsEngine();
+    installMaxFpsEngine();
+    assert.equal(ticker.maxFPS, 0);
+
+    PERF_CONFIG.perfMaxFps = 144;
+    applyMaxFps();
     assert.equal(ticker.maxFPS, 144);
 
     // Lowering perfMaxFps to 60 resets _lastFrame to lastTime
     PERF_CONFIG.perfMaxFps = 60;
-    applyAdaptiveFps();
+    applyMaxFps();
     assert.equal(ticker.maxFPS, 60);
 
-    teardownAdaptiveFps();
+    teardownMaxFps();
     assert.equal(ticker.maxFPS, 0);
-    assert.equal(removed.length, added.length);
-    assert.ok(added.length >= 6);
   } finally {
-    teardownAdaptiveFps();
-    PERF_CONFIG.perfAdaptiveFps = savedAdaptive;
+    teardownMaxFps();
     PERF_CONFIG.perfMaxFps = savedMax;
     PERF_CONFIG.perfEnabled = savedEnabled;
     globalThis.canvas = savedCanvas;
-    globalThis.window = savedWindow;
   }
 });
 
@@ -1311,4 +1293,321 @@ test("patchHealthEstimate skips token.isVisible raycast and combats iteration wh
     _resetWrapperRegistryForTests();
     _resetHealthEstimatePatchForTests();
   }
+});
+
+test("syncVideoTextureCulling pauses off-screen and hidden video tokens, respects user-paused and shared videos, and resumes cleanly", () => {
+  const prevCanvas = globalThis.canvas;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevVideoCull = PERF_CONFIG.perfVideoCulling;
+
+  const makeVideo = (paused = false) => ({
+    tagName: "VIDEO",
+    paused,
+    ended: false,
+    pauseCalls: 0,
+    playCalls: 0,
+    pause() { this.paused = true; this.pauseCalls++; },
+    play() { this.paused = false; this.playCalls++; return Promise.resolve(); }
+  });
+
+  const makeToken = (video, { x, y, visible = true, hidden = false, controlled = false } = {}) => ({
+    x, y, w: 140, h: 140,
+    visible,
+    worldAlpha: 1,
+    controlled,
+    hover: false,
+    isPreview: false,
+    document: { x, y, hidden },
+    mesh: { texture: { baseTexture: { resource: { source: video } } } }
+  });
+
+  try {
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfVideoCulling = true;
+
+    const vOff = makeVideo(false);
+    const vHidden = makeVideo(false);
+    const vUserPaused = makeVideo(true);
+    const vShared = makeVideo(false);
+    const vBg = makeVideo(false);
+
+    const tokOff = makeToken(vOff, { x: 9000, y: 4000, visible: true });
+    const tokHidden = makeToken(vHidden, { x: 500, y: 500, visible: false });
+    const tokUserPaused = makeToken(vUserPaused, { x: 500, y: 500, visible: true });
+    const tokSharedOff = makeToken(vShared, { x: 9000, y: 4000, visible: true });
+    const tokSharedIn = makeToken(vShared, { x: 600, y: 600, visible: true });
+    const tokBg = makeToken(vBg, { x: 9000, y: 4000, visible: true });
+
+    globalThis.canvas = {
+      ready: true,
+      primary: { background: { texture: { baseTexture: { resource: { source: vBg } } } } },
+      tokens: { placeables: [tokOff, tokHidden, tokUserPaused, tokSharedOff, tokSharedIn, tokBg] },
+      tiles: { placeables: [] }
+    };
+
+    const vp = { minX: 0, maxX: 2000, minY: 0, maxY: 2000 };
+    const r1 = syncVideoTextureCulling(vp);
+    assert.equal(r1.paused, 2); // vOff + vHidden
+    assert.equal(vOff.paused, true);
+    assert.equal(vHidden.paused, true);
+    assert.equal(vShared.paused, false); // 1 owner in viewport keeps it playing
+    assert.equal(vBg.paused, false); // scene background protected
+    assert.equal(vUserPaused.paused, true);
+    assert.equal(vUserPaused.playCalls, 0); // never auto-plays user-paused video
+
+    // Pan camera over tokOff -> immediately resumes!
+    const r2 = syncVideoTextureCulling({ minX: 8500, maxX: 9800, minY: 3500, maxY: 4800 });
+    assert.equal(r2.resumed, 1);
+    assert.equal(vOff.paused, false);
+    assert.equal(vOff.playCalls, 1);
+
+    // Disable perfVideoCulling -> restores vHidden too
+    PERF_CONFIG.perfVideoCulling = false;
+    syncVideoTextureCulling(vp);
+    assert.equal(vHidden.paused, false);
+    assert.equal(vUserPaused.playCalls, 0);
+  } finally {
+    restoreCulledVideos();
+    globalThis.canvas = prevCanvas;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfVideoCulling = prevVideoCull;
+  }
+});
+
+test("resolveCompactResidentZ picks resident LOD for medium maps and opts out for mega-maps or low VRAM", () => {
+  // 8192x8192 (maxZoomZ=3) -> full maxZoomZ fits in 64 tiles (~360 MB <= 35% of 1.5 GB)
+  const med8k = resolveCompactResidentZ(
+    { hasPyramid: true, maxZoomZ: 3, tilePx: 1024, bounds: { x: 0, y: 0, w: 8192, h: 8192 } },
+    { maxVramBytes: 1536 * 1024 * 1024, effectiveProfile: "high", visibleLayerCount: 1 }
+  );
+  assert.ok(med8k);
+  assert.equal(med8k.z, 3);
+  assert.equal(med8k.tileCount, 64);
+
+  // 10220x9240 (Glitterheim, maxZoomZ=4) -> z=4 is 240 tiles (>64), falls back to resident z=3 (64 tiles)
+  const glitter = resolveCompactResidentZ(
+    { hasPyramid: true, maxZoomZ: 4, tilePx: 1024, bounds: { x: 0, y: 0, w: 10220, h: 9240 } },
+    { maxVramBytes: 1536 * 1024 * 1024, effectiveProfile: "high", visibleLayerCount: 1 }
+  );
+  assert.ok(glitter);
+  assert.equal(glitter.z, 3);
+  assert.equal(glitter.tileCount, 64);
+
+  // Mega-map 32768x32768 (maxZoomZ=5) -> null (uses full multi-level streaming)
+  assert.equal(resolveCompactResidentZ(
+    { hasPyramid: true, maxZoomZ: 5, tilePx: 1024, bounds: { x: 0, y: 0, w: 32768, h: 32768 } },
+    { maxVramBytes: 1536 * 1024 * 1024, effectiveProfile: "high", visibleLayerCount: 1 }
+  ), null);
+
+  // Low VRAM profile -> null (preserves strict streaming on low-spec GPUs)
+  assert.equal(resolveCompactResidentZ(
+    { hasPyramid: true, maxZoomZ: 3, tilePx: 1024, bounds: { x: 0, y: 0, w: 8192, h: 8192 } },
+    { maxVramBytes: 512 * 1024 * 1024, effectiveProfile: "low", visibleLayerCount: 1 }
+  ), null);
+});
+
+test("Compact Resident Mode skips intermediate LODs and toggles visibility without retireMesh churn", () => {
+  const prevCanvas = globalThis.canvas;
+  try {
+    globalThis.canvas = { primary: { sortDirty: false }, masks: {} };
+    const layer = {
+      level: { id: "lvl1", isView: true },
+      hasPyramid: true,
+      maxZoomZ: 4,
+      worldPx: 10220,
+      tilePx: 1024,
+      bounds: { x: 0, y: 0, w: 10220, h: 9240 },
+      pyramidBaseUrl: "/p",
+      isUpper: false,
+      lastTargetZ: -1,
+      lastPyramidKey: ""
+    };
+    const retired = [];
+    const ctrl = Object.create(pyramidMethods);
+    ctrl.active = true;
+    ctrl.visibleLevelLayers = [layer];
+    ctrl.levelLayers = new Map([["lvl1", layer]]);
+    ctrl.texMgr = { effectiveProfile: "high", maxVramBytes: 1536 * 1024 * 1024, needsPrune: () => false, cancel: () => {} };
+    ctrl.tilesByKey = new Map();
+    ctrl.activeOverlays = new Map();
+    ctrl._revealTileKeys = new Set();
+    ctrl.pendingTileMounts = [];
+    ctrl._tilesDirty = false;
+    ctrl.retireMesh = (m) => retired.push(m);
+    ctrl._syncBaseLayerVisibility = () => false;
+    ctrl._stepOverlayLifecycle = () => ({ stillActive: false, retiredCount: 0 });
+    ctrl._stepIdleVramPrune = () => {};
+    ctrl._hasPendingVisibleRoofs = () => false;
+    ctrl._isTranslucentBgLayer = () => false;
+    ctrl.getViewportWorldRect = () => ({ x0: 0, y0: 0, x1: 1200, y1: 1200, scale: 0.4 });
+    ctrl.ensureTile = () => { throw new Error("should not reload resident tile"); };
+
+    // Clamps low zooms (0.25x, 0.5x) straight to residentZ=3 (skips z=1, z=2), allows z=4 at deep zoom (1.2x)
+    assert.equal(ctrl._computeTargetZ(layer, 0.25), 3);
+    assert.equal(ctrl._computeTargetZ(layer, 0.5), 3);
+    assert.equal(ctrl._computeTargetZ(layer, 1.2), 4);
+
+    // Mount z=0 base plus two ready resident z=3 tiles: (0,0) on screen, (7,7) off screen
+    const mOn = { visible: false, unoccludedAlpha: 1 };
+    const mOff = { visible: true, unoccludedAlpha: 1 };
+    const tileSz = ctrl._getPyramidTileSize(layer, 3);
+    ctrl.tilesByKey.set("lvl1::0_0_0", {
+      key: "lvl1::0_0_0", levelId: "lvl1", channel: "bg", layer, z: 0, x: 0, y: 0,
+      src: "/p/0/0_0.webp", x0: 0, y0: 0, sizePx: 10220, ready: true, mesh: { visible: false }, alpha: 1,
+      fadingOut: false, desired: true, isResident: false
+    });
+    ctrl.tilesByKey.set("lvl1::3_0_0", {
+      key: "lvl1::3_0_0", levelId: "lvl1", channel: "bg", layer, z: 3, x: 0, y: 0,
+      src: "/p/3/0_0.webp", x0: 0, y0: 0, sizePx: tileSz, ready: true, mesh: mOn, alpha: 1,
+      fadingOut: false, desired: false, isResident: true
+    });
+    ctrl.tilesByKey.set("lvl1::3_7_7", {
+      key: "lvl1::3_7_7", levelId: "lvl1", channel: "bg", layer, z: 3, x: 7, y: 7,
+      src: "/p/3/7_7.webp", x0: 7 * tileSz, y0: 7 * tileSz, sizePx: tileSz, ready: true, mesh: mOff, alpha: 1,
+      fadingOut: false, desired: true, isResident: true
+    });
+
+    layer.lastTargetZ = 3;
+    ctrl._syncPyramidChannel(layer, { x0: 0, y0: 0, x1: 1000, y1: 1000, scale: 0.5 }, "bg");
+    assert.equal(mOn.visible, true, "in-viewport resident tile flips visible immediately");
+    assert.equal(mOff.visible, false, "off-viewport resident tile hides instead of retiring");
+    assert.equal(retired.length, 0, "zero retireMesh churn");
+    assert.equal(ctrl.tilesByKey.size, 3, "resident tiles remain mounted in tilesByKey");
+    assert.equal(ctrl._tilesDirty, false, "no swap tick needed when all resident tiles are ready");
+
+    // Step swaps on hidden resident tile must stay clean without retiring or keeping _tilesDirty=true
+    ctrl._tilesDirty = true;
+    ctrl._stepPyramidTileSwaps(16.6, false, null);
+    assert.equal(retired.length, 0);
+    assert.equal(ctrl._tilesDirty, false);
+  } finally {
+    globalThis.canvas = prevCanvas;
+  }
+});
+
+test("createVisTestPointsWrapper caches static token visibility points, clones against mutation, and invalidates on move or wall change", () => {
+  const prevCanvas = globalThis.canvas;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+  try {
+    const scene = { id: "sc1" };
+    globalThis.canvas = { scene };
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfCpuPerception = true;
+
+    let geomVer = 1;
+    let computeCalls = 0;
+    const wrapper = createVisTestPointsWrapper(() => geomVer);
+    const wrapped = () => {
+      computeCalls++;
+      return [{ x: 100, y: 200, elevation: 0 }, { x: 150, y: 200, elevation: 0 }];
+    };
+    const doc = { parent: scene, x: 100, y: 200, elevation: 0, width: 1, height: 1, depth: 1, shape: 0, level: "l0" };
+
+    const p1 = wrapper.call(doc, wrapped);
+    assert.equal(computeCalls, 1);
+    p1[0].elevation = 999; // Simulate midi-qol mutating returned points
+
+    const p2 = wrapper.call(doc, wrapped);
+    assert.equal(computeCalls, 1, "cache hit for unchanged stationary token");
+    assert.equal(p2[0].elevation, 0, "cached snapshot isolated from caller mutation");
+
+    // Token moves -> cache miss
+    doc.x = 200;
+    wrapper.call(doc, wrapped);
+    assert.equal(computeCalls, 2);
+
+    // Wall/geometry version bumps -> cache miss
+    geomVer++;
+    wrapper.call(doc, wrapped);
+    assert.equal(computeCalls, 3);
+
+    // Non-empty data override bypasses cache
+    wrapper.call(doc, wrapped, { x: 300 });
+    assert.equal(computeCalls, 4);
+  } finally {
+    globalThis.canvas = prevCanvas;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("pruneUnchangedTokenVisibility strips refreshVisibility only when visibility and detectionFilter are unchanged", () => {
+  const prevCanvas = globalThis.canvas;
+  const prevGame = globalThis.game;
+  try {
+    globalThis.game = { user: { isGM: false } };
+    const makeTok = ({ visible, nextVisible, filter = null, nextFilter = null, flags = ["refreshVisibility"] }) => {
+      const tok = {
+        destroyed: false,
+        visible,
+        renderable: true,
+        detectionFilter: filter,
+        controlled: false,
+        isPreview: false,
+        document: { hidden: false },
+        mesh: { destroyed: false, visible },
+        renderFlags: new Set(flags),
+        bounds: { x: 0, y: 0, width: 100, height: 100 },
+        get isVisible() {
+          this.detectionFilter = nextFilter;
+          return nextVisible;
+        }
+      };
+      return tok;
+    };
+
+    const tUnchanged = makeTok({ visible: true, nextVisible: true });
+    const tAppeared = makeTok({ visible: false, nextVisible: true });
+    const tFilterChanged = makeTok({ visible: true, nextVisible: true, filter: null, nextFilter: { id: "f1" } });
+    const tMoving = makeTok({ visible: true, nextVisible: true, flags: ["refreshVisibility", "refreshPosition"] });
+
+    globalThis.canvas = {
+      visibility: { tokenVision: false },
+      tokens: { placeables: [tUnchanged, tAppeared, tFilterChanged, tMoving] }
+    };
+
+    const skipped = pruneUnchangedTokenVisibility();
+    assert.equal(skipped, 1);
+    assert.equal(tUnchanged.renderFlags.has("refreshVisibility"), false, "unchanged stationary token pruned");
+    assert.equal(tAppeared.renderFlags.has("refreshVisibility"), true, "visibility change preserved");
+    assert.equal(tFilterChanged.renderFlags.has("refreshVisibility"), true, "detectionFilter change preserved");
+    assert.equal(tMoving.renderFlags.has("refreshVisibility"), true, "multi-flag moving token untouched");
+  } finally {
+    globalThis.canvas = prevCanvas;
+    globalThis.game = prevGame;
+  }
+});
+
+test("shouldThrottleAnimInitializeSources throttles mid-animation frames but never skips start, finish, elevation, or long jumps", () => {
+  const tok = { document: { x: 110, y: 100 }, hasLimitedSourceAngle: false };
+  const state = { lastMs: 1000, lastX: 100, lastY: 100, lastCostMs: 1.5 };
+
+  // Mid-animation, 10px moved, 7ms elapsed -> throttle
+  assert.equal(
+    shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 110 }, context: { time: 50, duration: 250 } }, state, 1007),
+    true
+  );
+  // Final frame (time >= duration) -> never throttle
+  assert.equal(
+    shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 110 }, context: { time: 250, duration: 250 } }, state, 1007),
+    false
+  );
+  // Elevation change -> never throttle
+  assert.equal(
+    shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 110, elevation: 10 }, context: { time: 50, duration: 250 } }, state, 1007),
+    false
+  );
+  // Fast jump >= 45px -> never throttle
+  tok.document.x = 160;
+  assert.equal(
+    shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 160 }, context: { time: 50, duration: 250 } }, state, 1007),
+    false
+  );
+  // Elapsed >= adaptive window (22ms) -> allow refresh
+  tok.document.x = 110;
+  assert.equal(
+    shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 110 }, context: { time: 50, duration: 250 } }, state, 1025),
+    false
+  );
 });

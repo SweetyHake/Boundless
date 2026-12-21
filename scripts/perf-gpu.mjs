@@ -1265,6 +1265,168 @@ export function applyDisableUiBlur() {
 }
 
 // ---------------------------------------------------------------------------
+// 7. Lossless Off-Screen & Hidden Video Token/Tile Culling
+// ---------------------------------------------------------------------------
+
+const _culledVideos = new Set();
+let _videoCullTimer = null;
+let _videoCullLastRun = 0;
+
+function extractVideoSources(obj) {
+  const out = [];
+  const pushTex = (tex) => {
+    const src = tex?.baseTexture?.resource?.source;
+    if (src && src.tagName === "VIDEO" && !out.includes(src)) out.push(src);
+  };
+  pushTex(obj?.mesh?.texture);
+  pushTex(obj?.texture);
+  pushTex(obj?.ring?.subject?.texture);
+  return out;
+}
+
+function isObjectVisibleInViewport(obj, vp, isToken = false) {
+  if (!obj || obj.destroyed || !obj.visible || obj.worldAlpha <= 0 || obj.document?.hidden) {
+    return false;
+  }
+  if (isToken && (obj.controlled || obj.hover || obj.isPreview)) return true;
+  if (!vp) return true;
+
+  const w = Number(obj.w ?? obj.document?.width ?? obj.bounds?.width ?? 100) || 100;
+  const h = Number(obj.h ?? obj.document?.height ?? obj.bounds?.height ?? 100) || 100;
+  let x0, y0, x1, y1;
+  if (obj.bounds && Number.isFinite(obj.bounds.x) && Number.isFinite(obj.bounds.y)) {
+    x0 = obj.bounds.x;
+    y0 = obj.bounds.y;
+    x1 = x0 + (Number.isFinite(obj.bounds.width) ? obj.bounds.width : w);
+    y1 = y0 + (Number.isFinite(obj.bounds.height) ? obj.bounds.height : h);
+  } else {
+    x0 = Number(obj.x ?? obj.document?.x ?? 0);
+    y0 = Number(obj.y ?? obj.document?.y ?? 0);
+    x1 = x0 + w;
+    y1 = y0 + h;
+  }
+  // Account for Dynamic Token Ring pop-out scale (up to 2x around center)
+  const pad = isToken ? Math.max(w, h) * 0.75 : 0;
+  return !(x1 + pad < vp.minX || x0 - pad > vp.maxX || y1 + pad < vp.minY || y0 - pad > vp.maxY);
+}
+
+export function restoreCulledVideos() {
+  if (_videoCullTimer !== null) {
+    clearTimeout(_videoCullTimer);
+    _videoCullTimer = null;
+  }
+  for (const video of _culledVideos) {
+    try {
+      if (video.paused && !video.ended) {
+        Promise.resolve(video.play?.()).catch(() => {});
+        perfStats.videoResumed++;
+      }
+    } catch {}
+  }
+  _culledVideos.clear();
+}
+
+function getCameraViewportWorldRect(padWorld = 320) {
+  const stage = globalThis.canvas?.stage;
+  const scr = globalThis.canvas?.app?.renderer?.screen;
+  const sx = Math.abs(Number(stage?.scale?.x) || 0);
+  const sy = Math.abs(Number(stage?.scale?.y) || 0);
+  const px = Number(stage?.pivot?.x);
+  const py = Number(stage?.pivot?.y);
+  if (scr && sx > 1e-6 && sy > 1e-6 && Number.isFinite(px) && Number.isFinite(py)) {
+    const halfW = (scr.width * 0.5) / sx;
+    const halfH = (scr.height * 0.5) / sy;
+    return {
+      minX: px - halfW - padWorld,
+      maxX: px + halfW + padWorld,
+      minY: py - halfH - padWorld,
+      maxY: py + halfH + padWorld
+    };
+  }
+  return getStageViewportWorldRect(padWorld);
+}
+
+export function syncVideoTextureCulling(viewportOverride = undefined) {
+  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVideoCulling) {
+    if (_culledVideos.size) restoreCulledVideos();
+    return { paused: 0, resumed: 0, tracked: 0 };
+  }
+  const c = globalThis.canvas;
+  if (!c?.ready) return { paused: 0, resumed: 0, tracked: 0 };
+
+  const vp = viewportOverride !== undefined ? viewportOverride : getCameraViewportWorldRect(320);
+
+  // Never cull scene-level background/foreground videos
+  const protectedVideos = new Set();
+  for (const layerObj of [c.primary?.background, c.primary?.foreground]) {
+    for (const v of extractVideoSources(layerObj)) protectedVideos.add(v);
+  }
+
+  const ownership = new Map(); // HTMLVideoElement -> boolean (anyVisibleInView)
+  const visitPlaceables = (list, isToken) => {
+    if (!list?.length) return;
+    for (let i = 0; i < list.length; i++) {
+      const obj = list[i];
+      const vids = extractVideoSources(obj);
+      if (!vids.length) continue;
+      const inView = isObjectVisibleInViewport(obj, vp, isToken);
+      for (let j = 0; j < vids.length; j++) {
+        const v = vids[j];
+        if (protectedVideos.has(v)) continue;
+        const prev = ownership.get(v);
+        ownership.set(v, Boolean(prev || inView));
+      }
+    }
+  };
+
+  visitPlaceables(c.tokens?.placeables, true);
+  visitPlaceables(c.tiles?.placeables, false);
+
+  let paused = 0;
+  let resumed = 0;
+  for (const [video, shouldPlay] of ownership.entries()) {
+    if (shouldPlay) {
+      if (_culledVideos.has(video)) {
+        _culledVideos.delete(video);
+        try {
+          if (video.paused && !video.ended) {
+            Promise.resolve(video.play?.()).catch(() => {});
+            perfStats.videoResumed++;
+            resumed++;
+          }
+        } catch {}
+      }
+    } else if (!video.paused && !video.ended) {
+      try {
+        video.pause?.();
+        _culledVideos.add(video);
+        perfStats.videoPaused++;
+        paused++;
+      } catch {}
+    }
+  }
+
+  // Drop stale references to videos whose tokens/tiles were removed
+  for (const video of Array.from(_culledVideos)) {
+    if (!ownership.has(video)) _culledVideos.delete(video);
+  }
+
+  return { paused, resumed, tracked: ownership.size };
+}
+
+function scheduleVideoCullingSync(delayMs = 80) {
+  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVideoCulling) return;
+  if (_videoCullTimer !== null) return;
+  const now = performance.now();
+  const wait = Math.max(16, delayMs - Math.max(0, now - _videoCullLastRun));
+  _videoCullTimer = setTimeout(() => {
+    _videoCullTimer = null;
+    _videoCullLastRun = performance.now();
+    syncVideoTextureCulling();
+  }, wait);
+}
+
+// ---------------------------------------------------------------------------
 // Lifecycle Installer
 // ---------------------------------------------------------------------------
 
@@ -1301,10 +1463,20 @@ export function installGpuPerfEngine() {
       applyLightingRenderScale();
     }
     applyDisableUiBlur();
+    setTimeout(() => syncVideoTextureCulling(), 300);
   });
+
+  Hooks.on("canvasPan", () => scheduleVideoCullingSync(90));
+  Hooks.on("visibilityRefresh", () => scheduleVideoCullingSync(120));
+  Hooks.on("refreshToken", () => scheduleVideoCullingSync(150));
+  Hooks.on("updateToken", () => scheduleVideoCullingSync(100));
+  Hooks.on("createToken", () => scheduleVideoCullingSync(200));
+  Hooks.on("deleteToken", () => scheduleVideoCullingSync(100));
+  Hooks.on("updateTile", () => scheduleVideoCullingSync(120));
 
   Hooks.on("canvasTearDown", () => {
     detachTokenUiBatcher();
+    restoreCulledVideos();
   });
 
   Hooks.on("lightingRefresh", () => {
@@ -1319,6 +1491,7 @@ let _lastTokenBarsSig = null;
 
 export function refreshGpuPerfSettings() {
   applyDisableUiBlur();
+  syncVideoTextureCulling();
   if (isPrimePerfActive()) return;
   applyLightingRenderScale();
   const tokenBarsSig = `${PERF_CONFIG.perfEnabled ? 1 : 0}:${PERF_CONFIG.perfTokenUiBatching ? 1 : 0}`;
