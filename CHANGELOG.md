@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.5
+
+- Fix pixelation on animated tokens under ambient darkness by keeping `effects.background.lighting` at full resolution on HiDPI displays while capping `CanvasDepthMask` to 1.0x
+- Fix `vision-5e` imprecise-detection silhouette conflict by avoiding direct `token.isVisible` reads in state deduplication and visibility pruning, and support `basicSight` infinite range in broad-phase culling
+- Optimize token drag, movement, and panning: add sub-frame `rAF` drag coalescing with `TokenRuler` cost tracking, grid-scaled heavy-scene vision/fog throttling during movement, quiet idle GPU pre-warming for culled static tile textures, and synchronized culling of `empyrea-parallax-*` auxiliary sprites
+- Reduce multiplayer overhead: throttle off-screen token movement animations, cull off-screen remote cursors and `Drawing.shape` meshes, and coalesce burst `Players` / `CombatTracker` UI re-renders
+- Prevent multi-GB scene-switch memory growth and core v14 DOM leaks: tune `TextureLoader.CACHE_TTL` (60-120s by VRAM profile), detach idle closed document sheets (`doc._sheet`) after 30s, and deduplicate repeated `foundry.utils.logCompatibilityWarning` stack captures (e.g. `midi-qol`)
+- Fix `bakeSceneToPyramid` crash (`Wall does not exist`) caused by cascading tile-linked wall deletions by pruning walls, lights, and sounds before tiles with resilient retry handling
+
 ## 1.3.4
 
 - Add configurable scene anti-aliasing setting (`perfAntiAliasing`: Auto, SMAA, FXAA) that uses single-pass `PIXI.FXAAFilter` on 2x+ HiDPI displays in Auto mode while keeping native `SMAA` on 1x displays

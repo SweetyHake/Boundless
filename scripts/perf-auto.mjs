@@ -17,12 +17,16 @@ let _lightCullRaf = null;
 let _vramTimer = null;
 let _prewarmTimer = null;
 let _prewarmGen = 0;
+let _tilePrewarmTimer = null;
+let _tilePrewarmGen = 0;
 let _dsnWarmupTimer = null;
 let _dsnWarmupGen = 0;
 const _dsnWarmedKeys = new Set();
 let _hasStandardCulling = false;
 let _lastCullCam = null;
 let _panCullTrailingTimer = null;
+let _origTextureCacheTtl = null;
+let _appliedTextureCacheTtl = null;
 
 function isStandardSceneActive() {
   if (!globalThis.canvas?.ready || !globalThis.canvas?.scene) return false;
@@ -117,6 +121,12 @@ export function restoreAllStandardCulling() {
   if (!_hasStandardCulling) return;
   _hasStandardCulling = false;
   for (const tile of c.tiles?.placeables ?? []) restoreStdCull(tile.mesh);
+  for (const child of c.primary?.children ?? []) {
+    if (child?._blStdCulled && typeof child.name === "string" && child.name.startsWith("empyrea-parallax-")) {
+      restoreStdCull(child);
+    }
+  }
+  for (const d of c.drawings?.placeables ?? []) restoreStdCull(d.shape);
   for (const tok of c.tokens?.placeables ?? []) restoreStdCull(tok.mesh);
   for (const al of c.lighting?.placeables ?? []) restoreStdCull(al.controls ?? al.controlIcon);
   for (const as of c.sounds?.placeables ?? []) restoreStdCull(as.controls ?? as.controlIcon);
@@ -189,6 +199,8 @@ export function updateStandardSceneCulling() {
   if (!vp) return;
 
   let culledTiles = 0;
+  let culledAuxSprites = 0;
+  let culledDrawings = 0;
   let culledTokenMeshes = 0;
   let culledLights = 0;
   let culledSounds = 0;
@@ -196,13 +208,16 @@ export function updateStandardSceneCulling() {
   // Tiles: only engage when scene has >= 12 tiles
   const tiles = c.tiles?.placeables ?? [];
   const tilesHi = Boolean(c.tiles?.highlightObjects);
+  let tileInViewById = null;
   if (tiles.length >= 12) {
+    tileInViewById = new Map();
     for (let i = 0; i < tiles.length; i++) {
       const t = tiles[i];
       const mesh = t.mesh;
       if (!mesh || mesh.destroyed) continue;
       if (tilesHi || t.controlled || t.hover || t.isPreview) {
         restoreStdCull(mesh);
+        if (t.id) tileInViewById.set(t.id, true);
         continue;
       }
       const cb = mesh.canvasBounds;
@@ -226,10 +241,62 @@ export function updateStandardSceneCulling() {
         const diagPad = doc.rotation ? Math.max(halfW, halfH) : 0;
         inView = rectsIntersect(cx - halfW - diagPad, cy - halfH - diagPad, cx + halfW + diagPad, cy + halfH + diagPad, vp);
       }
+      if (t.id) tileInViewById.set(t.id, inView);
       if (applyStdCull(mesh, inView)) culledTiles++;
     }
   } else {
     for (let i = 0; i < tiles.length; i++) restoreStdCull(tiles[i].mesh);
+  }
+
+  // Sync culling for Empyrea parallax auxiliary shadow/under sprites attached directly to PrimaryCanvasGroup
+  const primaryChildren = c.primary?.children;
+  if (primaryChildren?.length) {
+    for (let i = 0; i < primaryChildren.length; i++) {
+      const ch = primaryChildren[i];
+      const name = ch?.name;
+      if (typeof name !== "string" || !name.startsWith("empyrea-parallax-")) continue;
+      if (!tileInViewById) {
+        restoreStdCull(ch);
+        continue;
+      }
+      const sep = name.indexOf(":");
+      if (sep === -1) continue;
+      const tid = name.slice(sep + 1);
+      const inView = tileInViewById.get(tid);
+      if (inView === undefined) continue;
+      if (applyStdCull(ch, inView)) culledAuxSprites++;
+    }
+  }
+
+  // Drawings in PrimaryCanvasGroup: engage when scene has >= 4 drawings
+  const drawings = c.drawings?.placeables ?? [];
+  const drawingsHi = Boolean(c.drawings?.highlightObjects);
+  if (drawings.length >= 4) {
+    for (let i = 0; i < drawings.length; i++) {
+      const d = drawings[i];
+      const shape = d?.shape;
+      if (!shape || shape.destroyed) continue;
+      if (drawingsHi || d.controlled || d.hover || d.isPreview) {
+        restoreStdCull(shape);
+        continue;
+      }
+      const b = shape.canvasBounds ?? d.bounds;
+      let inView;
+      if (b && Number.isFinite(b.x) && Number.isFinite(b.y) && b.width > 0 && b.height > 0) {
+        inView = rectsIntersect(b.x, b.y, b.x + b.width, b.y + b.height, vp);
+      } else {
+        const doc = d.document;
+        const dx = Number(doc?.x ?? d.x ?? 0);
+        const dy = Number(doc?.y ?? d.y ?? 0);
+        const dw = Math.abs(Number(doc?.shape?.width ?? d.w ?? 100) || 100);
+        const dh = Math.abs(Number(doc?.shape?.height ?? d.h ?? 100) || 100);
+        const diagPad = doc?.rotation ? Math.max(dw, dh) * 0.5 : 0;
+        inView = rectsIntersect(dx - diagPad, dy - diagPad, dx + dw + diagPad, dy + dh + diagPad, vp);
+      }
+      if (applyStdCull(shape, inView)) culledDrawings++;
+    }
+  } else {
+    for (let i = 0; i < drawings.length; i++) restoreStdCull(drawings[i]?.shape);
   }
 
   // Off-screen Token primary meshes (also skips expensive per-token mesh filters like CorpseHolesFilter)
@@ -380,6 +447,8 @@ export function updateStandardSceneCulling() {
   syncStandardDepthMaskOnDemand();
 
   perfStats.autoCulledTiles = culledTiles;
+  perfStats.autoCulledAuxSprites = culledAuxSprites;
+  perfStats.autoCulledDrawings = culledDrawings;
   perfStats.autoCulledTokenMeshes = culledTokenMeshes;
   perfStats.autoCulledLights = culledLights;
   perfStats.autoCulledLightMeshes = culledLightMeshes;
@@ -730,6 +799,47 @@ export function disposeStaleSceneVramTextures() {
   return { disposed, bytes };
 }
 
+// ---------------------------------------------------------------------------
+// 2b. TextureLoader Cache TTL Tuning (prevents 15-min multi-GB map retention)
+// ---------------------------------------------------------------------------
+
+export function syncTextureLoaderCacheTtl() {
+  const TL = globalThis.foundry?.canvas?.TextureLoader ?? globalThis.TextureLoader;
+  if (!TL || typeof TL.CACHE_TTL !== "number") return null;
+  const desc = Object.getOwnPropertyDescriptor(TL, "CACHE_TTL");
+  if (desc && desc.writable === false && !desc.set) return TL.CACHE_TTL;
+
+  if (_origTextureCacheTtl === null) {
+    _origTextureCacheTtl = TL.CACHE_TTL;
+  }
+
+  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVramCleanup) {
+    if (_appliedTextureCacheTtl !== null && TL.CACHE_TTL === _appliedTextureCacheTtl) {
+      TL.CACHE_TTL = _origTextureCacheTtl;
+    }
+    _appliedTextureCacheTtl = null;
+    return TL.CACHE_TTL;
+  }
+
+  const profile = _controllerRef?.texMgr?.effectiveProfile ?? _controllerRef?.texMgr?.vramProfile ?? _controllerRef?.vramProfile;
+  const desiredTtl = profile === "low" ? 60_000 : (profile === "medium" ? 90_000 : 120_000);
+  // Respect any stricter (shorter) TTL already configured by another module or user script.
+  const currentIsOurs = _appliedTextureCacheTtl !== null && TL.CACHE_TTL === _appliedTextureCacheTtl;
+  if (!currentIsOurs && TL.CACHE_TTL > 0 && TL.CACHE_TTL < desiredTtl) {
+    return TL.CACHE_TTL;
+  }
+  if (TL.CACHE_TTL !== desiredTtl) {
+    TL.CACHE_TTL = desiredTtl;
+  }
+  _appliedTextureCacheTtl = desiredTtl;
+  return TL.CACHE_TTL;
+}
+
+export function _resetTextureCacheTtlForTests() {
+  _origTextureCacheTtl = null;
+  _appliedTextureCacheTtl = null;
+}
+
 function scheduleVramCleanup() {
   if (_vramTimer) clearTimeout(_vramTimer);
   _vramTimer = setTimeout(() => {
@@ -793,6 +903,7 @@ function scheduleStandardLevelPrewarm() {
 
 export function cancelAutoPerfTimers() {
   _prewarmGen++;
+  _tilePrewarmGen++;
   _dsnWarmupGen++;
   if (_cullTimer) { clearTimeout(_cullTimer); _cullTimer = null; }
   if (_cullRaf !== null && typeof globalThis.cancelAnimationFrame === "function") {
@@ -805,9 +916,85 @@ export function cancelAutoPerfTimers() {
   }
   if (_vramTimer) { clearTimeout(_vramTimer); _vramTimer = null; }
   if (_prewarmTimer) { clearTimeout(_prewarmTimer); _prewarmTimer = null; }
+  if (_tilePrewarmTimer) { clearTimeout(_tilePrewarmTimer); _tilePrewarmTimer = null; }
   if (_dsnWarmupTimer) { clearTimeout(_dsnWarmupTimer); _dsnWarmupTimer = null; }
   if (_panCullTrailingTimer) { clearTimeout(_panCullTrailingTimer); _panCullTrailingTimer = null; }
   _lastCullCam = null;
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Quiet Idle GPU Upload Pre-warming for Culled Static Tile Textures
+// ---------------------------------------------------------------------------
+
+export function collectUnuploadedStaticTileBaseTextures(tiles, maxBytesBudget = 512 * 1024 * 1024) {
+  if (!Array.isArray(tiles) || !tiles.length) return [];
+  const seen = new Set();
+  const candidates = [];
+  for (let i = 0; i < tiles.length; i++) {
+    const bt = tiles[i]?.mesh?.texture?.baseTexture;
+    if (!bt || bt.destroyed || !bt.valid || seen.has(bt)) continue;
+    const srcEl = bt.resource?.source;
+    if (srcEl && srcEl.tagName === "VIDEO") continue;
+    const glMap = bt._glTextures;
+    if (glMap && Object.keys(glMap).length > 0) continue;
+    const w = bt.realWidth || bt.width || 0;
+    const h = bt.realHeight || bt.height || 0;
+    if (w <= 0 || h <= 0) continue;
+    seen.add(bt);
+    const estBytes = Math.round(w * h * 4 * (bt.mipmap ? 1.33 : 1));
+    candidates.push({ bt, w, h, estBytes });
+  }
+  // Upload largest textures first (4K-5K map layers) since they cause the worst mid-pan texImage2D stalls.
+  candidates.sort((a, b) => b.estBytes - a.estBytes);
+  const selected = [];
+  let accBytes = 0;
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (accBytes + c.estBytes > maxBytesBudget) continue;
+    accBytes += c.estBytes;
+    selected.push(c);
+  }
+  return selected;
+}
+
+export function scheduleStandardTileTexturePrewarm(initialDelayMs = 850) {
+  if (_tilePrewarmTimer) { clearTimeout(_tilePrewarmTimer); _tilePrewarmTimer = null; }
+  _tilePrewarmGen++;
+  const gen = _tilePrewarmGen;
+
+  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
+  if (!isStandardSceneActive()) return;
+
+  const profile = _controllerRef?.texMgr?.effectiveProfile ?? _controllerRef?.texMgr?.vramProfile ?? _controllerRef?.vramProfile;
+  if (profile === "low") return;
+  const maxBytes = profile === "medium" ? 256 * 1024 * 1024 : 640 * 1024 * 1024;
+
+  _tilePrewarmTimer = setTimeout(async () => {
+    _tilePrewarmTimer = null;
+    if (gen !== _tilePrewarmGen || !isStandardSceneActive() || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
+    const renderer = globalThis.canvas?.app?.renderer;
+    const texSys = renderer?.texture;
+    if (!texSys || typeof texSys.bind !== "function") return;
+    const queue = collectUnuploadedStaticTileBaseTextures(globalThis.canvas?.tiles?.placeables, maxBytes);
+    if (!queue.length) return;
+
+    for (let i = 0; i < queue.length; i++) {
+      await waitIdleSlot(1200, 40);
+      if (gen !== _tilePrewarmGen || !isStandardSceneActive() || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
+      const item = queue[i];
+      const bt = item.bt;
+      if (!bt || bt.destroyed || !bt.valid) continue;
+      if (bt._glTextures && Object.keys(bt._glTextures).length > 0) continue;
+      try {
+        texSys.bind(bt);
+        perfStats.tileTexturesPrewarmed++;
+      } catch {}
+      // Give the GPU driver a brief breather after large (>= 2048px) texture uploads.
+      if (item.w >= 2048 || item.h >= 2048) {
+        await new Promise((r) => setTimeout(r, 32));
+      }
+    }
+  }, initialDelayMs);
 }
 
 // ---------------------------------------------------------------------------
@@ -979,11 +1166,15 @@ export function installAutoPerfEngine(controller) {
     };
   }
 
+  syncTextureLoaderCacheTtl();
+
   if (globalThis.game?.settings?.get?.("core", "noCanvas")) return;
 
   Hooks.on("canvasReady", () => {
+    syncTextureLoaderCacheTtl();
     patchLightSourceAnimate();
     updateStandardSceneCulling();
+    scheduleStandardTileTexturePrewarm();
     scheduleVramCleanup();
     scheduleStandardLevelPrewarm();
     scheduleDiceSoNiceWarmup();
@@ -1023,6 +1214,7 @@ export function installAutoPerfEngine(controller) {
 
   for (const h of [
     "drawTile", "refreshTile", "createTile", "updateTile", "deleteTile",
+    "createDrawing", "updateDrawing", "deleteDrawing", "controlDrawing",
     "createAmbientLight", "updateAmbientLight", "deleteAmbientLight",
     "createAmbientSound", "updateAmbientSound", "deleteAmbientSound",
     "createNote", "updateNote", "deleteNote",
@@ -1033,7 +1225,7 @@ export function installAutoPerfEngine(controller) {
     "controlNote",
     "controlWall",
     "highlightObjects",
-    "activateWallsLayer", "activateLightingLayer", "activateSoundsLayer", "activateNotesLayer", "activateTilesLayer"
+    "activateWallsLayer", "activateLightingLayer", "activateSoundsLayer", "activateNotesLayer", "activateTilesLayer", "activateDrawingsLayer"
   ]) {
     Hooks.on(h, () => {
       if (isStandardSceneActive()) {
@@ -1043,10 +1235,11 @@ export function installAutoPerfEngine(controller) {
     });
   }
 
-  for (const h of ["hoverTile", "hoverToken", "hoverAmbientLight", "hoverAmbientSound", "hoverNote", "hoverWall"]) {
+  for (const h of ["hoverTile", "hoverDrawing", "hoverToken", "hoverAmbientLight", "hoverAmbientSound", "hoverNote", "hoverWall"]) {
     Hooks.on(h, (obj, hovered) => {
       if (!hovered || !obj || obj.destroyed || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling || !isStandardSceneActive()) return;
       restoreStdCull(obj.mesh);
+      restoreStdCull(obj.shape);
       restoreStdCull(obj.controls ?? obj.controlIcon);
       restoreStdCull(obj);
     });

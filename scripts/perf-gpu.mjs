@@ -544,6 +544,58 @@ export function _resetSequencerPatchForTests() {
   _seqEmptyPatched = false;
 }
 
+let _cursorCullerHandle = null;
+let _cursorCullerTarget = null;
+
+function detachCursorCuller() {
+  if (_cursorCullerHandle) {
+    _cursorCullerHandle.unregister();
+    _cursorCullerHandle = null;
+  }
+  _cursorCullerTarget = null;
+}
+
+export function attachCursorCuller() {
+  const cursors = globalThis.canvas?.controls?.cursors;
+  if (!cursors) return false;
+  if (_cursorCullerTarget === cursors && _cursorCullerHandle?.isActive?.()) return true;
+  detachCursorCuller();
+
+  const handle = wrapPathMethod("canvas.controls.cursors.render", function (wrapped, renderer) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling || !isMainScreenRender(renderer)) {
+      return wrapped(renderer);
+    }
+    if (!this.visible || this.worldAlpha <= 0 || !this.renderable) return;
+    if (this._mask || (this.filters && this.filters.length) || this.cullable) {
+      return wrapped(renderer);
+    }
+    const kids = this.children;
+    if (!kids || kids.length === 0) return;
+    const vp = getStageViewportWorldRect(220);
+    if (!vp) return wrapped(renderer);
+    if (this.sortableChildren && this.sortDirty) this.sortChildren();
+
+    for (let i = 0; i < kids.length; i++) {
+      const cur = kids[i];
+      if (!cur || cur.destroyed || !cur.visible || !cur.renderable || cur.worldAlpha <= 0) continue;
+      const cx = Number(cur.x);
+      const cy = Number(cur.y);
+      if (Number.isFinite(cx) && Number.isFinite(cy) && (cx < vp.minX || cx > vp.maxX || cy < vp.minY || cy > vp.maxY)) {
+        perfStats.cursorsCulledRender++;
+        continue;
+      }
+      cur.render(renderer);
+    }
+  }, { key: "gpu:cursorCuller", type: "MIXED", perfMode: "FAST" });
+
+  if (handle) {
+    _cursorCullerHandle = handle;
+    _cursorCullerTarget = cursors;
+    return true;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // 3. ControlIcon, DoorControl & D&D 5e MapLocation Pin Shadow Sprites
 // ---------------------------------------------------------------------------
@@ -1474,7 +1526,9 @@ export function applyLightingRenderScale() {
     } catch {}
   };
   const maxRes = capHiDpi ? 1.0 : 0;
-  applyOne(effects.background?.lighting, preset.coloration, maxRes);
+  // Never downscale `effects.background.lighting`: AdaptiveBackgroundShader samples and redraws
+  // `canvas.primary.renderTexture` (map + tokens) inside lights with contrast/saturation/coloration,
+  // so capping it below native renderer resolution pixelates tokens and map art under those lights.
   applyOne(effects.illumination, preset.illumination, maxRes);
   applyOne(effects.coloration, preset.coloration, maxRes);
   applyOne(effects.darkness, preset.darkness, maxRes);
@@ -1486,9 +1540,11 @@ export function applyLightingRenderScale() {
     applyOne({ filter: f }, preset.illumination, maxRes);
   }
   const occlusionMask = globalThis.canvas?.masks?.occlusion;
+  const depthMask = globalThis.canvas?.masks?.depth;
   syncRenderTextureHiDpiCap(effects.illumination?.renderTexture, mode !== "full");
   syncRenderTextureHiDpiCap(visionMask?.renderTexture, mode !== "full", visionMask);
   syncRenderTextureHiDpiCap(occlusionMask?.renderTexture, mode !== "full", occlusionMask);
+  syncRenderTextureHiDpiCap(depthMask?.renderTexture, mode !== "full", depthMask);
   syncStageAntiAliasing(rendererRes);
   syncHiDpiStageFilters(mode);
 
@@ -1829,6 +1885,7 @@ export function installGpuPerfEngine() {
 
   Hooks.on("canvasReady", () => {
     patchSequencerEmptyLayer();
+    attachCursorCuller();
     if (!isPrimePerfActive()) {
       patchDnd5eMapLocationIcons();
       patchDnd5eHpBars();
@@ -1842,7 +1899,7 @@ export function installGpuPerfEngine() {
     setTimeout(() => syncVideoTextureCulling(), 300);
   });
 
-  Hooks.on("canvasPan", () => scheduleVideoCullingSync(90));
+  Hooks.on("canvasPan", () => scheduleVideoCullingSync(140));
   Hooks.on("visibilityRefresh", () => scheduleVideoCullingSync(120));
   Hooks.on("refreshToken", () => scheduleVideoCullingSync(150));
   Hooks.on("updateToken", () => scheduleVideoCullingSync(100));
@@ -1859,6 +1916,7 @@ export function installGpuPerfEngine() {
   Hooks.on("canvasTearDown", () => {
     detachTokenUiBatcher();
     detachWallsBatcher();
+    detachCursorCuller();
     restoreCulledVideos();
     disposeStageFxaaFilter();
   });

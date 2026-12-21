@@ -136,8 +136,9 @@ let _measureCaches = new WeakMap();
 let _visGuardToken = null;
 let _visGuardWasVisible = false;
 
-const _dragQ = { last: 0, pending: null, timerId: null };
+const _dragQ = { last: 0, pending: null, timerId: null, rafId: null };
 let _dragRecalcMs = 0;
+let _dragRulerMs = 0;
 
 // ---------------------------------------------------------------------------
 // Helpers (exported for unit tests)
@@ -363,8 +364,18 @@ function makeTickerThrottle(methodName, getMs, statKeys, opts = {}) {
 // 1. Fog Commit & Occlusion Throttling + Occlusion Visibility Guard
 // ---------------------------------------------------------------------------
 
+function hasAnimatingVisionSource() {
+  for (const vs of globalThis.canvas?.effects?.visionSources ?? []) {
+    if (!vs?.active || vs.isPreview) continue;
+    const obj = vs.object;
+    if (obj && (obj.movementAnimationPromise || obj.animationContexts?.size > 0)) return true;
+  }
+  return false;
+}
+
 function fogVisionMovedFar() {
-  const px = 100;
+  const gridSz = Number(globalThis.canvas?.grid?.size) || 0;
+  const px = gridSz > 0 ? Math.max(100, Math.round(gridSz * 1.25)) : 100;
   for (const vs of canvas.effects?.visionSources ?? []) {
     if (!vs.active || vs.isPreview) continue;
     const id = vs.sourceId ?? vs.uuid;
@@ -407,7 +418,10 @@ function fogSnapshot() {
 
 const _fogThrottle = makeTickerThrottle(
   "commit",
-  () => (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfFogOcclusionThrottle) ? 50 : 0,
+  () => {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfFogOcclusionThrottle) return 0;
+    return hasAnimatingVisionSource() ? 110 : 50;
+  },
   { run: "fogCommitted", skip: "fogSkipped", trail: "fogTrailing" },
   {
     force: () => {
@@ -494,16 +508,27 @@ function patchFogAndOcclusion() {
 // 2. Drag Pipeline Coalescing + Measure Memoization
 // ---------------------------------------------------------------------------
 
-function getDragWindowMs() {
+function getDragWindowMs(ctxCount = 1) {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfDragCoalesce) return 0;
-  if (_dragRecalcMs < 2.5) return 0;
-  return Math.min(50, _dragRecalcMs * 2);
+  const combined = _dragRecalcMs + _dragRulerMs;
+  if (ctxCount >= 2) {
+    return Math.max(24, Math.min(55, combined * 2.5));
+  }
+  if (combined >= 1.5) {
+    return Math.min(48, combined * 2.2);
+  }
+  // Sub-frame coalescing: coalesce 500-1000Hz pointer storms to 1 recalc per animation frame.
+  return 8;
 }
 
 function clearDragPending() {
   if (_dragQ.timerId !== null) {
     clearTimeout(_dragQ.timerId);
     _dragQ.timerId = null;
+  }
+  if (_dragQ.rafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
+    globalThis.cancelAnimationFrame(_dragQ.rafId);
+    _dragQ.rafId = null;
   }
   _dragQ.pending = null;
 }
@@ -513,9 +538,15 @@ let _activeMoveDestRef = null;
 let _moveCalledDest = false;
 
 function flushDragDestination(forceSync = false, overrideEvent = null) {
-  if (_dragQ.timerId !== null && forceSync) {
-    clearTimeout(_dragQ.timerId);
-    _dragQ.timerId = null;
+  if (forceSync) {
+    if (_dragQ.timerId !== null) {
+      clearTimeout(_dragQ.timerId);
+      _dragQ.timerId = null;
+    }
+    if (_dragQ.rafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
+      globalThis.cancelAnimationFrame(_dragQ.rafId);
+      _dragQ.rafId = null;
+    }
   }
   const pending = _dragQ.pending;
   if (!pending) return;
@@ -581,7 +612,9 @@ function patchDragAndMovement() {
       return wrapped(point, options);
     }
 
-    const ms = getDragWindowMs();
+    const ctxObj = this.mouseInteractionManager?.interactionData?.contexts;
+    const ctxCount = ctxObj ? Object.keys(ctxObj).length : 1;
+    const ms = getDragWindowMs(ctxCount);
     const now = performance.now();
     const elapsed = now - _dragQ.last;
     if (ms === 0 || elapsed >= ms) {
@@ -590,7 +623,8 @@ function patchDragAndMovement() {
       perfStats.dragDestRun++;
       const t0 = performance.now();
       const res = wrapped(point, options);
-      _dragRecalcMs = performance.now() - t0;
+      const cost = performance.now() - t0;
+      _dragRecalcMs = _dragRecalcMs > 0 ? (_dragRecalcMs * 0.55 + cost * 0.45) : cost;
       return res;
     }
 
@@ -601,14 +635,39 @@ function patchDragAndMovement() {
       options: options && typeof options === "object" ? { ...options } : null
     };
     perfStats.dragDestSkipped++;
-    if (_dragQ.timerId === null) {
-      const delay = Math.max(1, Math.ceil(ms - elapsed));
-      _dragQ.timerId = setTimeout(() => {
-        _dragQ.timerId = null;
-        flushDragDestination(false);
-      }, delay);
+    if (_dragQ.timerId === null && _dragQ.rafId === null) {
+      const remaining = ms - elapsed;
+      if (ms <= 16 && typeof globalThis.requestAnimationFrame === "function") {
+        _dragQ.rafId = globalThis.requestAnimationFrame(() => {
+          _dragQ.rafId = null;
+          flushDragDestination(false);
+        });
+      } else {
+        const delay = Math.max(1, Math.ceil(remaining));
+        _dragQ.timerId = setTimeout(() => {
+          _dragQ.timerId = null;
+          flushDragDestination(false);
+        }, delay);
+      }
     }
   }, { key: "cpu:dragDestCoalesce", type: "MIXED" });
+
+  // Track async TokenRuler refresh cost during active drags so coalescing accounts for Graphics + PreciseText uploads.
+  wrapFoundryMethod("Token", "_refreshRuler", function (wrapped, ...args) {
+    const isDragging = Boolean(
+      PERF_CONFIG.perfEnabled &&
+      PERF_CONFIG.perfDragCoalesce &&
+      (this.layer?._draggedToken || this.mouseInteractionManager?.interactionData?.contexts)
+    );
+    if (!isDragging) return wrapped(...args);
+    const t0 = performance.now();
+    try {
+      return wrapped(...args);
+    } finally {
+      const cost = performance.now() - t0;
+      _dragRulerMs = _dragRulerMs > 0 ? (_dragRulerMs * 0.65 + cost * 0.35) : cost;
+    }
+  }, { key: "cpu:dragRulerMeasure", type: "WRAPPER", perfMode: "FAST" });
 
   // Use LISTENER for pre-flush/cleanup hooks so Boundless always runs BEFORE any
   // WRAPPER/MIXED module (e.g. Showstopper, multi-token-edit) with zero conflict risk.
@@ -635,6 +694,7 @@ function patchDragAndMovement() {
   const okFinal = wrapFoundryMethod("Token", "_finalizeDragLeft", function () {
     clearDragPending();
     _dragRecalcMs = 0;
+    _dragRulerMs = 0;
   }, { key: "cpu:dragFinalizeCleanup", type: "LISTENER" });
 
   const okMeasure = wrapFoundryMethod("Token", "measureMovementPath", function (wrapped, waypoints, options = {}) {
@@ -865,10 +925,18 @@ function collectBroadPhaseRanges() {
     let maxR = vs.data?.radius ?? vs.radius ?? 0;
     const modes = vs.object?.document?.detectionModes;
     if (modes) {
-      for (const [id, m] of Object.entries(modes)) {
-        const range = m?.range ?? 0;
+      const entries = Array.isArray(modes)
+        ? modes.map((m) => [m?.id ?? "", m])
+        : Object.entries(modes);
+      for (const [key, m] of entries) {
+        if (!m || m.enabled === false) continue;
+        const modeId = m.id || key;
+        const range = m.range ?? 0;
         if (range === Infinity) {
-          if (id === "lightPerception") { sawUnboundedLightPerception = true; continue; }
+          if (modeId === "lightPerception" || modeId === "basicSight") {
+            sawUnboundedLightPerception = true;
+            continue;
+          }
           return null;
         }
         if (range > 0 && typeof vs.object?.getLightRadius === "function") {
@@ -924,6 +992,8 @@ export function pruneUnchangedTokenVisibility() {
       t._preview?._previewType !== "config" &&
       !t.vision?.active &&
       !t.detectionFilter &&
+      !t._detectionFilter &&
+      !(t._detectionLevel > 0) &&
       !t.mesh.visible &&
       !anyIn(t.bounds, ranges.sources) &&
       (!ranges.lights.length || !anyIn(t.bounds, ranges.lights))
@@ -932,6 +1002,11 @@ export function pruneUnchangedTokenVisibility() {
       skipped++;
       continue;
     }
+
+    // vision-5e tracks imprecise detection in `_detectionLevel`/`_detectionFilter` and only resets them
+    // inside `_refreshVisibility()`; calling `t.isVisible` directly clears `t.detectionFilter` without
+    // updating `_detectionLevel`, causing `vision-5e` to fall back to its placeholder SVG mesh.
+    if ("_detectionLevel" in t || "_detectionFilter" in t) continue;
 
     // Fast path 2: exact diff check — skip full Token._applyRenderFlags + refreshToken hook storm when nothing changed
     const prevVis = t.visible;
@@ -981,14 +1056,107 @@ export function shouldThrottleAnimInitializeSources(token, ctx, state, now) {
   const y = token.document?.y ?? token.y ?? 0;
   const dx = x - state.lastX;
   const dy = y - state.lastY;
-  // Always refresh if moved more than ~45px since last source update (prevents light lag on fast dashes)
-  if ((dx * dx + dy * dy) >= 2025) return false;
-  const windowMs = Math.max(22, Math.min(35, state.lastCostMs * 12));
+  // On heavy wall scenes (>= 2.2ms sweep), scale distance cap with grid size so vision doesn't stall 144Hz every 1/3 cell
+  const isHeavySweep = state.lastCostMs >= 2.2;
+  const gridSz = Number(globalThis.canvas?.grid?.size) || 0;
+  const maxDist = (isHeavySweep && gridSz > 0) ? Math.max(45, Math.min(120, gridSz * 0.72)) : 45;
+  if ((dx * dx + dy * dy) >= maxDist * maxDist) return false;
+  const windowMs = isHeavySweep
+    ? Math.min(72, Math.max(36, state.lastCostMs * 16))
+    : Math.max(22, Math.min(35, state.lastCostMs * 12));
   return (now - state.lastMs) < windowMs;
+}
+
+const _offscreenAnimLastMs = new WeakMap();
+const _offscreenAnimVp = { minX: 0, maxX: 0, minY: 0, maxY: 0 };
+
+function getOffscreenAnimViewportRect(padWorld = 360) {
+  const stage = globalThis.canvas?.stage;
+  const scr = globalThis.canvas?.app?.renderer?.screen;
+  if (!stage?.worldTransform || !scr) return null;
+  const wt = stage.worldTransform;
+  const a = Number.isFinite(wt.a) ? wt.a : 1;
+  const b = Number.isFinite(wt.b) ? wt.b : 0;
+  const c = Number.isFinite(wt.c) ? wt.c : 0;
+  const d = Number.isFinite(wt.d) ? wt.d : 1;
+  const tx = Number.isFinite(wt.tx) ? wt.tx : 0;
+  const ty = Number.isFinite(wt.ty) ? wt.ty : 0;
+  if (b === 0 && c === 0) {
+    if (Math.abs(a) < 1e-6 || Math.abs(d) < 1e-6) return null;
+    const wx0 = (scr.x - tx) / a;
+    const wx1 = (scr.x + scr.width - tx) / a;
+    const wy0 = (scr.y - ty) / d;
+    const wy1 = (scr.y + scr.height - ty) / d;
+    _offscreenAnimVp.minX = (wx0 < wx1 ? wx0 : wx1) - padWorld;
+    _offscreenAnimVp.maxX = (wx0 > wx1 ? wx0 : wx1) + padWorld;
+    _offscreenAnimVp.minY = (wy0 < wy1 ? wy0 : wy1) - padWorld;
+    _offscreenAnimVp.maxY = (wy0 > wy1 ? wy0 : wy1) + padWorld;
+    return _offscreenAnimVp;
+  }
+  const det = a * d - b * c;
+  if (Math.abs(det) < 1e-6) return null;
+  const invDet = 1 / det;
+  const dx0 = scr.x - tx, dx1 = scr.x + scr.width - tx;
+  const dy0 = scr.y - ty, dy1 = scr.y + scr.height - ty;
+  const x00 = (d * dx0 - c * dy0) * invDet, y00 = (-b * dx0 + a * dy0) * invDet;
+  const x10 = (d * dx1 - c * dy0) * invDet, y10 = (-b * dx1 + a * dy0) * invDet;
+  const x01 = (d * dx0 - c * dy1) * invDet, y01 = (-b * dx0 + a * dy1) * invDet;
+  const x11 = (d * dx1 - c * dy1) * invDet, y11 = (-b * dx1 + a * dy1) * invDet;
+  _offscreenAnimVp.minX = Math.min(x00, x10, x01, x11) - padWorld;
+  _offscreenAnimVp.maxX = Math.max(x00, x10, x01, x11) + padWorld;
+  _offscreenAnimVp.minY = Math.min(y00, y10, y01, y11) - padWorld;
+  _offscreenAnimVp.maxY = Math.max(y00, y10, y01, y11) + padWorld;
+  return _offscreenAnimVp;
+}
+
+export function shouldThrottleOffscreenTokenAnim(token, changed, context, vp, lastRunMs, now) {
+  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception || !PERF_CONFIG.perfAutoCulling) return false;
+  if (!token || !changed || !context || !vp) return false;
+  // Always run start, finish, teleports, controlled/hovered/preview tokens, or active vision sources
+  if (!(context.duration > 0) || !(context.time > 0) || context.time >= context.duration) return false;
+  if (token.controlled || token.hover || token.isPreview || token.vision?.active) return false;
+  if (
+    ("elevation" in changed) ||
+    ("level" in changed) ||
+    ("width" in changed) ||
+    ("height" in changed) ||
+    ("depth" in changed) ||
+    ("hidden" in changed)
+  ) {
+    return false;
+  }
+  const w = Number(token.w ?? token.bounds?.width ?? 100) || 100;
+  const h = Number(token.h ?? token.bounds?.height ?? 100) || 100;
+  const lightR = Math.max(0, Number(token.light?.radius) || 0);
+  const pad = Math.max(w, h) * 0.85 + lightR;
+
+  const curX = Number(token.x ?? token.document?.x ?? 0);
+  const curY = Number(token.y ?? token.document?.y ?? 0);
+  if (curX + w + pad >= vp.minX && curX - pad <= vp.maxX && curY + h + pad >= vp.minY && curY - pad <= vp.maxY) {
+    return false;
+  }
+  if ("x" in changed || "y" in changed) {
+    const nx = Number("x" in changed ? changed.x : curX);
+    const ny = Number("y" in changed ? changed.y : curY);
+    if (nx + w + pad >= vp.minX && nx - pad <= vp.maxX && ny + h + pad >= vp.minY && ny - pad <= vp.maxY) {
+      return false;
+    }
+  }
+  return lastRunMs > 0 && (now - lastRunMs) < 95;
 }
 
 function patchAnimVisionThrottle() {
   const okAnim = wrapFoundryMethod("Token", "_onAnimationUpdate", function (wrapped, changed, context) {
+    if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && PERF_CONFIG.perfAutoCulling) {
+      const vp = getOffscreenAnimViewportRect(360);
+      const now = performance.now();
+      const lastRunMs = _offscreenAnimLastMs.get(this) || 0;
+      if (shouldThrottleOffscreenTokenAnim(this, changed, context, vp, lastRunMs, now)) {
+        perfStats.offscreenTokenAnimSkipped++;
+        return;
+      }
+      _offscreenAnimLastMs.set(this, now);
+    }
     const prev = _animUpdateCtx;
     _animUpdateCtx = { token: this, changed, context };
     try {
@@ -996,7 +1164,7 @@ function patchAnimVisionThrottle() {
     } finally {
       _animUpdateCtx = prev;
     }
-  }, { key: "cpu:animVisionTrack", type: "WRAPPER", perfMode: "FAST" });
+  }, { key: "cpu:animVisionTrack", type: "MIXED", perfMode: "FAST" });
 
   const okInit = wrapFoundryMethod("Token", "initializeSources", function (wrapped, ...args) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
@@ -1011,7 +1179,10 @@ function patchAnimVisionThrottle() {
       if (shouldThrottleAnimInitializeSources(this, ctx, state, now)) {
         perfStats.animSourcesSkipped++;
         if (state && !state.timerId) {
-          const delay = Math.max(24, Math.min(50, Math.ceil(Math.max(22, state.lastCostMs * 12)) + 12));
+          const targetWin = state.lastCostMs >= 2.2
+            ? Math.min(72, Math.max(36, state.lastCostMs * 16))
+            : Math.max(22, Math.min(35, state.lastCostMs * 12));
+          const delay = Math.max(24, Math.min(84, Math.ceil(targetWin) + 12));
           const tok = this;
           const tid = setTimeout(() => {
             _animFlushTimers.delete(tid);
@@ -1021,7 +1192,13 @@ function patchAnimVisionThrottle() {
             if (!cur.deferred || tok.destroyed || !globalThis.canvas?.ready) return;
             cur.deferred = false;
             perfStats.animSourcesFlushed++;
+            const tFlush0 = performance.now();
             try { tok.initializeSources(); } catch {}
+            const flushCost = performance.now() - tFlush0;
+            cur.lastMs = performance.now();
+            cur.lastX = tok.document?.x ?? tok.x ?? 0;
+            cur.lastY = tok.document?.y ?? tok.y ?? 0;
+            cur.lastCostMs = cur.lastCostMs > 0 ? (cur.lastCostMs * 0.6 + flushCost * 0.4) : flushCost;
           }, delay);
           state.timerId = tid;
           state.deferred = true;
@@ -1090,7 +1267,8 @@ export function applyDedupedTokenStateFlags(layer, flags) {
       t.isPreview ||
       (t.targeted?.size > 0) ||
       t.movementAnimationPromise ||
-      (t.animationContexts?.size > 0)
+      (t.animationContexts?.size > 0) ||
+      t.renderFlags.has?.("refreshVisibility")
     );
 
     if (isDynamic || !t.mesh || t.mesh.destroyed) {
@@ -1099,17 +1277,11 @@ export function applyDedupedTokenStateFlags(layer, flags) {
       continue;
     }
 
-    let nextVis;
-    try {
-      nextVis = Boolean(t.isVisible);
-    } catch {
-      _tokenStateSnap.delete(t);
-      t.renderFlags.set(flags);
-      continue;
-    }
-
+    // Read cached `t.visible` instead of invoking `t.isVisible` (which mutates `t.detectionFilter = null`
+    // and breaks vision-5e imprecise detection / silhouette filters).
     const vis = Boolean(t.visible);
-    const det = t.detectionFilter ?? null;
+    const det = t.detectionFilter ?? t._detectionFilter ?? null;
+    const detLvl = t._detectionLevel ?? null;
     const meshVis = Boolean(t.mesh.visible);
     const hidden = Boolean(doc?.hidden);
     const disp = doc?.disposition ?? 0;
@@ -1122,8 +1294,8 @@ export function applyDedupedTokenStateFlags(layer, flags) {
     if (
       prev &&
       prev.vis === vis &&
-      prev.nextVis === nextVis &&
       prev.det === det &&
+      prev.detLvl === detLvl &&
       prev.meshVis === meshVis &&
       prev.hidden === hidden &&
       prev.disp === disp &&
@@ -1140,8 +1312,8 @@ export function applyDedupedTokenStateFlags(layer, flags) {
 
     if (prev) {
       prev.vis = vis;
-      prev.nextVis = nextVis;
       prev.det = det;
+      prev.detLvl = detLvl;
       prev.meshVis = meshVis;
       prev.hidden = hidden;
       prev.disp = disp;
@@ -1153,7 +1325,7 @@ export function applyDedupedTokenStateFlags(layer, flags) {
       prev.highlight = highlight;
     } else {
       _tokenStateSnap.set(t, {
-        vis, nextVis, det, meshVis, hidden, disp, alpha, locked, dispName, dispBars, layerActive, highlight
+        vis, det, detLvl, meshVis, hidden, disp, alpha, locked, dispName, dispBars, layerActive, highlight
       });
     }
     t.renderFlags.set(flags);
@@ -1332,6 +1504,8 @@ export function resetCpuCaches({ flushPending = false } = {}) {
   _measureCaches = new WeakMap();
   _fogGuardSnap.clear();
   _dragQ.last = 0;
+  _dragRecalcMs = 0;
+  _dragRulerMs = 0;
   clearDragPending();
   _fogThrottle.reset();
   _occMaskThrottle.reset();
@@ -1835,9 +2009,51 @@ export function _resetActorMicroCachesForTests() {
   _actorMicroCachesPatched = false;
 }
 
+let _compatWarnPatched = false;
+const _seenCompatWarnings = new Set();
+
+export function patchCompatibilityWarningDedup() {
+  if (_compatWarnPatched) return true;
+  if (typeof globalThis.foundry?.utils?.logCompatibilityWarning !== "function") return false;
+  const h = wrapPathMethod(
+    "foundry.utils.logCompatibilityWarning",
+    function (wrapped, message, options = {}) {
+      if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
+        return wrapped(message, options);
+      }
+      const errMode = globalThis.CONST?.COMPATIBILITY_MODES?.ERROR ?? 2;
+      const effMode = options?.mode ?? globalThis.CONFIG?.compatibility?.mode;
+      if (effMode === errMode) {
+        return wrapped(message, options);
+      }
+      const key = `${String(message)}|${options?.since ?? ""}|${options?.until ?? ""}`;
+      if (_seenCompatWarnings.has(key)) {
+        perfStats.compatWarningsDeduped++;
+        return;
+      }
+      if (_seenCompatWarnings.size >= 256) {
+        _seenCompatWarnings.delete(_seenCompatWarnings.values().next().value);
+      }
+      _seenCompatWarnings.add(key);
+      return wrapped(message, options);
+    },
+    { key: "cpu:compatWarnDedup", type: "MIXED", perfMode: "FAST" }
+  );
+  if (h) _compatWarnPatched = true;
+  return Boolean(h);
+}
+
+export function _resetCompatWarnDedupForTests() {
+  _compatWarnPatched = false;
+  _seenCompatWarnings.clear();
+}
+
 export function installCpuPerfEngine() {
   if (_cpuInstalled) return;
   _cpuInstalled = true;
+
+  // Deduplicate repeated deprecation stack captures (e.g. midi-qol TokenDocument#document) even on noCanvas clients.
+  patchCompatibilityWarningDedup();
 
   if (globalThis.game?.settings?.get?.("core", "noCanvas")) return;
   installPanDeferHover();

@@ -752,7 +752,7 @@ class MegaWorld1000 {
     this._restoreCamera(scene);
 
     // Soft lighting/coloration/fog blur does not need 2x HiDPI FBO fill-rate
-    this._capFilterResolution(canvas.effects?.background?.lighting?.filter, 1.0);
+    // (keep `effects.background.lighting` at full native resolution so lights with contrast/saturation stay sharp).
     this._capFilterResolution(canvas.effects?.coloration?.filter, 1.0);
     this._capFilterResolution(canvas.effects?.illumination?.filter, 1.0);
     for (const f of canvas.visibility?.filters || []) {

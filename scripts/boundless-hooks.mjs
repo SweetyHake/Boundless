@@ -3,7 +3,7 @@ import { installGlobalSelectionPatches } from "./boundless-selection.mjs";
 import { PERF_CONFIG } from "./perf-patcher.mjs";
 import { installGpuPerfEngine, refreshGpuPerfSettings } from "./perf-gpu.mjs";
 import { installCpuPerfEngine, resetCpuCaches } from "./perf-cpu.mjs";
-import { installAutoPerfEngine, updateStandardSceneCulling, restoreAllStandardCulling, cancelAutoPerfTimers } from "./perf-auto.mjs";
+import { installAutoPerfEngine, updateStandardSceneCulling, restoreAllStandardCulling, cancelAutoPerfTimers, syncTextureLoaderCacheTtl } from "./perf-auto.mjs";
 import { installMaxFpsEngine, refreshMaxFps } from "./perf-fps.mjs";
 import { installSheetPerfEngine, refreshSheetPerfSettings } from "./perf-sheets.mjs";
 import { installLazyChatEngine, refreshLazyChatSettings } from "./perf-chat.mjs";
@@ -192,6 +192,7 @@ export function registerBoundlessHooks(controller) {
         refreshSheetPerfSettings();
         refreshLazyChatSettings();
         refreshUiPerfSettings();
+        syncTextureLoaderCacheTtl();
         if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfIdleLevelPrewarm) {
           controller._cancelIdleLevelPrewarm?.();
         }

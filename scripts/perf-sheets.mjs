@@ -37,7 +37,7 @@ export function isSoftTidyRender(normalized) {
   return Boolean(normalized?.tidy?.soft);
 }
 
-export function isMergeableRenderOptions(normalized) {
+export function isMergeableRenderOptions(normalized, { allowUpdateUser = false } = {}) {
   if (!normalized || typeof normalized !== "object") return true;
   if (normalized.force) return false;
   for (const key of Object.keys(normalized)) {
@@ -49,7 +49,7 @@ export function isMergeableRenderOptions(normalized) {
       if (key !== "soft") return false;
     }
   }
-  if (normalized.renderContext === "updateUser" && !normalized.renderData?.flags?.[TIDY_MODULE_ID]) {
+  if (!allowUpdateUser && normalized.renderContext === "updateUser" && !normalized.renderData?.flags?.[TIDY_MODULE_ID]) {
     return false;
   }
   return true;
@@ -109,9 +109,22 @@ export function collectDnd5eAndTidySheetTargets(root = globalThis) {
   return selectRootSheetTargets(candidates);
 }
 
+export function collectMultiplayerUiWidgetTargets(root = globalThis) {
+  const candidates = [];
+  const uiCfg = root?.CONFIG?.ui;
+  if (typeof uiCfg?.players === "function") {
+    candidates.push({ path: "CONFIG.ui.players", cls: uiCfg.players });
+  }
+  if (typeof uiCfg?.combat === "function") {
+    candidates.push({ path: "CONFIG.ui.combat", cls: uiCfg.combat });
+  }
+  return selectRootSheetTargets(candidates);
+}
+
 export function createSheetRenderMerger({
   isEnabled = () => Boolean(PERF_CONFIG.perfEnabled && PERF_CONFIG.perfSheetRenderMerge),
   shouldDeferMinimized = () => Boolean(PERF_CONFIG.perfSheetDeferMinimized),
+  allowUpdateUser = false,
   onMerged = () => { perfStats.sheetRendersMerged++; },
   onDeferred = () => { perfStats.sheetRendersDeferred++; }
 } = {}) {
@@ -201,7 +214,7 @@ export function createSheetRenderMerger({
       }
 
       const normalized = normalizeRenderOptions(options, extra);
-      if (state.entering || !sheet.rendered || !isMergeableRenderOptions(normalized)) {
+      if (state.entering || !sheet.rendered || !isMergeableRenderOptions(normalized, { allowUpdateUser })) {
         return run(sheet, wrapped, state, args);
       }
 
@@ -288,15 +301,91 @@ export function createSheetRenderMerger({
   };
 }
 
+const RELEASABLE_SHEET_DOCS = new Set(["Actor", "Item", "JournalEntry", "RollTable", "Cards"]);
+
+export function createClosedSheetReleaser({
+  isEnabled = () => Boolean(PERF_CONFIG.perfEnabled && PERF_CONFIG.perfSheetRenderMerge),
+  delayMs = 30_000,
+  onReleased = () => { perfStats.closedSheetsReleased++; }
+} = {}) {
+  const timers = new Map();
+
+  const cancel = (app) => {
+    if (!app) return;
+    const tid = timers.get(app);
+    if (tid !== undefined) {
+      clearTimeout(tid);
+      timers.delete(app);
+    }
+  };
+
+  const releaseNow = (app) => {
+    timers.delete(app);
+    if (!isEnabled() || !app) return false;
+    if (app.rendered) return false;
+    if (typeof app.state === "number" && app.state > 0) return false;
+    if (app.element?.isConnected) return false;
+    const doc = app.document;
+    if (!doc || doc._sheet !== app) return false;
+    const docName = doc.documentName ?? doc.constructor?.documentName;
+    if (!RELEASABLE_SHEET_DOCS.has(docName)) return false;
+    if (doc.apps && app.id && (app.id in doc.apps)) return false;
+    try {
+      doc._sheet = null;
+      if (globalThis.ui?.activeWindow === app) {
+        try { globalThis.ui.activeWindow = null; } catch {}
+      }
+      onReleased(app, doc);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  return {
+    schedule(app) {
+      if (!isEnabled() || !app) return false;
+      const doc = app.document;
+      if (!doc || doc._sheet !== app) return false;
+      const docName = doc.documentName ?? doc.constructor?.documentName;
+      if (!RELEASABLE_SHEET_DOCS.has(docName)) return false;
+      cancel(app);
+      const tid = setTimeout(() => {
+        releaseNow(app);
+      }, Math.max(0, Number(delayMs) || 0));
+      timers.set(app, tid);
+      return true;
+    },
+    cancel,
+    releaseNow,
+    clearAll() {
+      for (const tid of timers.values()) clearTimeout(tid);
+      timers.clear();
+    },
+    get pendingCount() {
+      return timers.size;
+    }
+  };
+}
+
 let _installed = false;
 const _patchedClasses = new Set();
 const _merger = createSheetRenderMerger();
+const _sheetReleaser = createClosedSheetReleaser();
+const _widgetMerger = createSheetRenderMerger({
+  shouldDeferMinimized: () => false,
+  allowUpdateUser: true,
+  onMerged: () => { perfStats.uiWidgetRendersMerged++; }
+});
 
 function patchDiscoveredSheetClasses() {
-  const targets = collectDnd5eAndTidySheetTargets(globalThis);
+  const targets = [
+    ...collectDnd5eAndTidySheetTargets(globalThis).map(t => ({ ...t, merger: _merger, prefix: "sheets" })),
+    ...collectMultiplayerUiWidgetTargets(globalThis).map(t => ({ ...t, merger: _widgetMerger, prefix: "widgets" }))
+  ];
   let patched = 0;
 
-  for (const { path, cls } of targets) {
+  for (const { path, cls, merger, prefix } of targets) {
     if (_patchedClasses.has(cls)) continue;
     // Skip if a parent of this class was already patched in an earlier lifecycle pass.
     let parentPatched = false;
@@ -311,21 +400,23 @@ function patchDiscoveredSheetClasses() {
     const renderPath = `${path}.prototype.render`;
     const ignoreConflictsWith = path === "dnd5e.applications.actor.BaseActorSheet" ? ["gridventory"] : undefined;
     const okRender = wrapPathMethod(renderPath, function (wrapped, options, extra) {
-      return _merger.render(this, wrapped, options, extra);
-    }, { key: `sheets:${path}:render`, type: "MIXED", ignoreConflictsWith });
+      if (merger === _merger) _sheetReleaser.cancel(this);
+      return merger.render(this, wrapped, options, extra);
+    }, { key: `${prefix}:${path}:render`, type: "MIXED", ignoreConflictsWith });
     if (!okRender) continue;
 
     if (typeof cls.prototype?.close === "function") {
       wrapPathMethod(`${path}.prototype.close`, function () {
-        _merger.onClose(this);
-      }, { key: `sheets:${path}:close`, type: "LISTENER" });
+        merger.onClose(this);
+        if (merger === _merger) _sheetReleaser.schedule(this);
+      }, { key: `${prefix}:${path}:close`, type: "LISTENER" });
     }
-    if (typeof cls.prototype?.maximize === "function") {
+    if (merger === _merger && typeof cls.prototype?.maximize === "function") {
       wrapPathMethod(`${path}.prototype.maximize`, async function (wrapped, ...args) {
         const res = await wrapped(...args);
-        _merger.onMaximize(this);
+        merger.onMaximize(this);
         return res;
-      }, { key: `sheets:${path}:maximize`, type: "WRAPPER" });
+      }, { key: `${prefix}:${path}:maximize`, type: "WRAPPER" });
     }
 
     _patchedClasses.add(cls);
@@ -338,6 +429,8 @@ function patchDiscoveredSheetClasses() {
 export function refreshSheetPerfSettings() {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfSheetRenderMerge) {
     _merger.settleAll();
+    _widgetMerger.settleAll();
+    _sheetReleaser.clearAll();
   }
 }
 
@@ -348,5 +441,11 @@ export function installSheetPerfEngine() {
   patchDiscoveredSheetClasses();
   Hooks.once("ready", () => {
     patchDiscoveredSheetClasses();
+  });
+  Hooks.on("renderApplicationV2", (app) => {
+    _sheetReleaser.cancel(app);
+  });
+  Hooks.on("closeApplicationV2", (app) => {
+    _sheetReleaser.schedule(app);
   });
 }

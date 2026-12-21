@@ -731,6 +731,63 @@ export function virtualTileToDocData(item, levelId, { includeDefaults = false } 
 // Shared Scene Pruning & Flag Clearing Helpers
 // ============================================================================
 
+function isMissingDocumentError(err) {
+  const msg = String(err?.message ?? err ?? "");
+  return /does not exist|not found/i.test(msg);
+}
+
+function extractMissingDocId(err) {
+  const msg = String(err?.message ?? err ?? "");
+  const m = msg.match(/["'`]([A-Za-z0-9_-]{8,32})["'`]\s+does not exist/i);
+  return m ? m[1] : null;
+}
+
+async function deleteEmbeddedResilient(scene, docName, rawIds) {
+  const collection = scene.getEmbeddedCollection?.(docName);
+  const dropped = new Set();
+  const filterLive = (ids) => ids.filter((id) => {
+    if (dropped.has(id)) return false;
+    if (!collection) return true;
+    return typeof collection.has === "function" ? collection.has(id) : Boolean(collection.get?.(id));
+  });
+
+  let pending = filterLive(rawIds);
+  for (let attempt = 0; attempt < 4 && pending.length > 0; attempt++) {
+    try {
+      await scene.deleteEmbeddedDocuments(docName, pending);
+      return;
+    } catch (err) {
+      if (!isMissingDocumentError(err)) throw err;
+      const missingId = extractMissingDocId(err);
+      if (missingId) dropped.add(missingId);
+      // Allow any in-flight cascade delete socket broadcast (e.g. Token Attacher / Mass Edit) to settle.
+      await new Promise((r) => setTimeout(r, 60));
+      const next = filterLive(pending);
+      if (next.length === pending.length && !missingId) {
+        // Fallback: delete individually so a single already-gone ID never aborts the rest of the bake.
+        for (const id of next) {
+          if (!filterLive([id]).length) continue;
+          try {
+            await scene.deleteEmbeddedDocuments(docName, [id]);
+          } catch (singleErr) {
+            if (!isMissingDocumentError(singleErr)) throw singleErr;
+          }
+        }
+        return;
+      }
+      pending = next;
+    }
+  }
+  // Final individual fallback if multiple distinct IDs raced across 4 retries
+  for (const id of filterLive(pending)) {
+    try {
+      await scene.deleteEmbeddedDocuments(docName, [id]);
+    } catch (singleErr) {
+      if (!isMissingDocumentError(singleErr)) throw singleErr;
+    }
+  }
+}
+
 export async function pruneOrDeleteLevelDocs(scene, docName, rawIds, {
   isPartial = false,
   bakedLevelIdSet = null,
@@ -744,7 +801,7 @@ export async function pruneOrDeleteLevelDocs(scene, docName, rawIds, {
     : unique;
   if (!existing.length) return;
   if (!isPartial) {
-    await scene.deleteEmbeddedDocuments(docName, existing);
+    await deleteEmbeddedResilient(scene, docName, existing);
     return;
   }
   const toDelete = [];
@@ -762,8 +819,19 @@ export async function pruneOrDeleteLevelDocs(scene, docName, rawIds, {
     if (remaining.length === 0) toDelete.push(id);
     else if (remaining.length < docLevels.length) toUpdate.push({ _id: id, levels: remaining });
   }
-  if (toUpdate.length) await scene.updateEmbeddedDocuments(docName, toUpdate);
-  if (toDelete.length) await scene.deleteEmbeddedDocuments(docName, toDelete);
+  if (toUpdate.length) {
+    try {
+      await scene.updateEmbeddedDocuments(docName, toUpdate);
+    } catch (err) {
+      if (!isMissingDocumentError(err)) throw err;
+      await new Promise((r) => setTimeout(r, 60));
+      const liveUpdates = collection
+        ? toUpdate.filter(u => (typeof collection.has === "function" ? collection.has(u._id) : Boolean(collection.get?.(u._id))))
+        : toUpdate;
+      if (liveUpdates.length) await scene.updateEmbeddedDocuments(docName, liveUpdates);
+    }
+  }
+  if (toDelete.length) await deleteEmbeddedResilient(scene, docName, toDelete);
 }
 
 export function buildLevelEditClearPatch(prevFlags, levelIds) {

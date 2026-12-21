@@ -2110,7 +2110,7 @@ test("applyDedupedTokenStateFlags skips unchanged stationary tokens on refreshSt
   assert.equal(perfStats.tokenStateBroadcastSkipped, 2);
 
   // Changing visibility or disposition immediately re-triggers refreshState on that token
-  tStill1.isVisible = false;
+  tStill1.visible = false;
   tStill2.document.disposition = 1;
   assert.equal(applyDedupedTokenStateFlags(layer, { refreshState: true }), 0);
   assert.equal(tStill1.rfCalls, 2);
@@ -2121,6 +2121,41 @@ test("applyDedupedTokenStateFlags skips unchanged stationary tokens on refreshSt
   assert.equal(applyDedupedTokenStateFlags(layer, { refreshState: true }), 0);
   assert.equal(tStill1.rfCalls, 3);
   assert.equal(tStill2.rfCalls, 3);
+
+  // vision-5e regression: never invoke Token#isVisible getter (which mutates detectionFilter = null)
+  const silhouette = { name: "DarkSilhouetteFilter" };
+  let isVisReads = 0;
+  const tVision5e = makeTok({
+    visible: true,
+    detectionFilter: silhouette,
+    _detectionFilter: silhouette,
+    _detectionLevel: 1,
+    mesh: { visible: false, destroyed: false }
+  });
+  Object.defineProperty(tVision5e, "isVisible", {
+    get() {
+      isVisReads++;
+      this.detectionFilter = null;
+      return true;
+    }
+  });
+  applyDedupedTokenStateFlags({ active: true, highlightObjects: false, placeables: [tVision5e] }, { refreshState: true });
+  assert.equal(isVisReads, 0, "applyDedupedTokenStateFlags must not read token.isVisible");
+  assert.equal(tVision5e.detectionFilter, silhouette, "vision-5e detectionFilter must stay intact");
+
+  const origCanvas = globalThis.canvas;
+  try {
+    const rfSet = new Set(["refreshVisibility"]);
+    tVision5e.renderFlags = rfSet;
+    globalThis.canvas = { tokens: { placeables: [tVision5e] }, visibility: { tokenVision: false } };
+    const { pruneUnchangedTokenVisibility } = await import("../scripts/perf-cpu.mjs");
+    assert.equal(pruneUnchangedTokenVisibility(), 0);
+    assert.equal(isVisReads, 0, "pruneUnchangedTokenVisibility must not call isVisible on vision-5e tokens");
+    assert.equal(tVision5e.detectionFilter, silhouette);
+    assert.equal(rfSet.has("refreshVisibility"), true);
+  } finally {
+    globalThis.canvas = origCanvas;
+  }
 });
 
 test("shouldRunPanStandardCulling skips redundant micro-pan ticks within threshold and triggers on >=140px or >=6% zoom", async () => {
@@ -2160,7 +2195,7 @@ test("hasRenderableSequencerContent skips empty filtered graphics and passes thr
   assert.equal(hasRenderableSequencerContent(emptyTree), true, "visible sprite/text makes Sequencer layer renderable");
 });
 
-test("applyLightingRenderScale caps background.lighting filter and CanvasOcclusionMask renderTexture to 1x on HiDPI and restores on full", async () => {
+test("applyLightingRenderScale caps CanvasOcclusionMask and CanvasDepthMask to 1x on HiDPI while keeping background.lighting at native resolution", async () => {
   const { applyLightingRenderScale } = await import("../scripts/perf-gpu.mjs");
   const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
   const prevCanvas = globalThis.canvas;
@@ -2181,11 +2216,20 @@ test("applyLightingRenderScale caps background.lighting filter and CanvasOcclusi
       resize() { occResized++; }
     };
     const occMask = { destroyed: false, renderTexture: occRt, renderDirty: false };
+    let depthRes = 2;
+    let depthResized = 0;
+    const depthRt = {
+      destroyed: false,
+      get resolution() { return depthRes; },
+      baseTexture: { destroyed: false, setResolution(r) { depthRes = r; } },
+      resize() { depthResized++; }
+    };
+    const depthMask = { destroyed: false, renderTexture: depthRt, renderDirty: false };
     globalThis.canvas = {
       ready: true,
       performance: { mode: 2 },
       stage: { filters: [] },
-      masks: { occlusion: occMask },
+      masks: { occlusion: occMask, depth: depthMask },
       app: { renderer: { resolution: 2, screen: { width: 1600, height: 1000 }, renderTexture: { current: null } } },
       effects: { background: { lighting: { filter: bgFilter } }, illumination: {}, coloration: {}, darkness: {} }
     };
@@ -2193,16 +2237,21 @@ test("applyLightingRenderScale caps background.lighting filter and CanvasOcclusi
     PERF_CONFIG.perfEnabled = true;
     PERF_CONFIG.perfLightingScale = "auto";
     applyLightingRenderScale();
-    assert.equal(bgFilter.resolution, 1, "background.lighting filter capped to 1x on 2x Retina");
+    assert.equal(bgFilter.resolution, 2, "background.lighting filter stays at native resolution so tokens under contrast/saturation lights never pixelate");
     assert.equal(occRes, 1, "CanvasOcclusionMask renderTexture capped to 1x on 2x Retina");
     assert.equal(occMask.renderDirty, true, "CanvasOcclusionMask marked dirty after cap");
     assert.equal(occResized, 1);
+    assert.equal(depthRes, 1, "CanvasDepthMask renderTexture capped to 1x on 2x Retina");
+    assert.equal(depthMask.renderDirty, true, "CanvasDepthMask marked dirty after cap");
+    assert.equal(depthResized, 1);
 
     PERF_CONFIG.perfLightingScale = "full";
     applyLightingRenderScale();
-    assert.equal(bgFilter.resolution, 2, "full mode restores background.lighting filter resolution");
+    assert.equal(bgFilter.resolution, 2, "background.lighting remains at native resolution in full mode");
     assert.equal(occRes, 2, "full mode restores CanvasOcclusionMask renderTexture resolution");
     assert.equal(occResized, 2);
+    assert.equal(depthRes, 2, "full mode restores CanvasDepthMask renderTexture resolution");
+    assert.equal(depthResized, 2);
   } finally {
     globalThis.canvas = prevCanvas;
     globalThis.game = prevGame;
@@ -2287,4 +2336,396 @@ test("isBatchableWall accepts sprite-backed walls and rejects walls with custom 
   // Vector graphicsData disables batching for that wall
   line.geometry.graphicsData.push({});
   assert.equal(isBatchableWall(wall), false);
+});
+
+test("shouldThrottleOffscreenTokenAnim throttles far off-screen mid-animation frames but preserves final, controlled, vision, and lit-in-view frames", async () => {
+  const { shouldThrottleOffscreenTokenAnim } = await import("../scripts/perf-cpu.mjs");
+  const vp = { minX: 0, maxX: 1600, minY: 0, maxY: 1000 };
+  const midCtx = { duration: 400, time: 120 };
+  const endCtx = { duration: 400, time: 400 };
+  const baseTok = { x: 6000, y: 6000, w: 140, h: 140, controlled: false, hover: false, isPreview: false, vision: { active: false }, light: { radius: 0 } };
+
+  // Far off-screen within 95ms window -> throttled
+  assert.equal(shouldThrottleOffscreenTokenAnim(baseTok, { x: 6050 }, midCtx, vp, 1000, 1040), true);
+  // Past 95ms window -> allowed (~10Hz)
+  assert.equal(shouldThrottleOffscreenTokenAnim(baseTok, { x: 6050 }, midCtx, vp, 1000, 1100), false);
+  // Final frame -> never throttled
+  assert.equal(shouldThrottleOffscreenTokenAnim(baseTok, { x: 6050 }, endCtx, vp, 1000, 1010), false);
+  // Controlled or active vision -> never throttled
+  assert.equal(shouldThrottleOffscreenTokenAnim({ ...baseTok, controlled: true }, { x: 6050 }, midCtx, vp, 1000, 1020), false);
+  assert.equal(shouldThrottleOffscreenTokenAnim({ ...baseTok, vision: { active: true } }, { x: 6050 }, midCtx, vp, 1000, 1020), false);
+  // Token entering viewport or light reaching viewport -> never throttled
+  assert.equal(shouldThrottleOffscreenTokenAnim(baseTok, { x: 1500, y: 500 }, midCtx, vp, 1000, 1020), false);
+  assert.equal(shouldThrottleOffscreenTokenAnim({ ...baseTok, x: 1900, y: 500, light: { radius: 500 } }, { x: 1900 }, midCtx, vp, 1000, 1020), false);
+});
+
+test("updateStandardSceneCulling culls off-screen Drawing shapes in PrimaryCanvasGroup and restores them cleanly", async () => {
+  const { updateStandardSceneCulling, restoreAllStandardCulling } = await import("../scripts/perf-auto.mjs");
+  const { PERF_CONFIG, perfStats } = await import("../scripts/perf-patcher.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevAuto = PERF_CONFIG.perfAutoCulling;
+  try {
+    const makeDrawing = (x, y, extra = {}) => ({
+      x, y, w: 120, h: 120,
+      controlled: false, hover: false, isPreview: false,
+      document: { x, y, shape: { width: 120, height: 120 }, rotation: 0 },
+      shape: { destroyed: false, renderable: true, canvasBounds: { x, y, width: 120, height: 120 } },
+      ...extra
+    });
+    const d1 = makeDrawing(400, 400);
+    const d2 = makeDrawing(800, 500);
+    const dFar1 = makeDrawing(7500, 7500);
+    const dFarCtrl = makeDrawing(8000, 8000, { controlled: true });
+
+    globalThis.canvas = {
+      ready: true,
+      scene: { flags: {} },
+      level: { flags: {} },
+      stage: { worldTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 }, pivot: { x: 800, y: 500 }, scale: { x: 1 } },
+      app: { renderer: { screen: { x: 0, y: 0, width: 1600, height: 1000 } } },
+      tokens: { placeables: [] },
+      tiles: { placeables: [] },
+      drawings: { highlightObjects: false, placeables: [d1, d2, dFar1, dFarCtrl] },
+      lighting: { placeables: [] },
+      sounds: { placeables: [] },
+      notes: { placeables: [] },
+      walls: { placeables: [] },
+      controls: { doors: { children: [] } },
+      effects: { lightSources: new Set(), darknessSources: new Set() }
+    };
+
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfAutoCulling = true;
+    updateStandardSceneCulling();
+
+    assert.equal(d1.shape.renderable, true);
+    assert.equal(dFar1.shape.renderable, false, "off-screen drawing shape is culled");
+    assert.equal(dFarCtrl.shape.renderable, true, "controlled drawing shape stays renderable");
+    assert.equal(perfStats.autoCulledDrawings, 1);
+
+    restoreAllStandardCulling();
+    assert.equal(dFar1.shape.renderable, true, "restoreAllStandardCulling restores drawing shape");
+  } finally {
+    globalThis.canvas = prevCanvas;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfAutoCulling = prevAuto;
+  }
+});
+
+test("collectMultiplayerUiWidgetTargets discovers Players/CombatTracker and coalesces burst updateUser renders", async () => {
+  const { collectMultiplayerUiWidgetTargets, createSheetRenderMerger } = await import("../scripts/perf-sheets.mjs");
+  class Players { render() {} }
+  class CombatTracker { render() {} }
+  const targets = collectMultiplayerUiWidgetTargets({ CONFIG: { ui: { players: Players, combat: CombatTracker } } });
+  assert.deepEqual(targets.map(t => t.path), ["CONFIG.ui.players", "CONFIG.ui.combat"]);
+
+  let mergedCount = 0;
+  let releaseFirst;
+  let rawCalls = 0;
+  const merger = createSheetRenderMerger({
+    isEnabled: () => true,
+    shouldDeferMinimized: () => false,
+    allowUpdateUser: true,
+    onMerged: () => { mergedCount++; }
+  });
+  const widget = {
+    rendered: true,
+    minimized: false,
+    render(opts, extra) {
+      return merger.render(widget, () => {
+        rawCalls++;
+        if (rawCalls === 1) return new Promise(r => { releaseFirst = () => r(widget); });
+        return Promise.resolve(widget);
+      }, opts, extra);
+    }
+  };
+  const p1 = widget.render({ renderContext: "updateUser" });
+  const p2 = widget.render({ renderContext: "updateUser" });
+  const p3 = widget.render({ renderContext: "updateUser" });
+  releaseFirst();
+  await Promise.all([p1, p2, p3]);
+  assert.equal(rawCalls, 2, "burst of 3 concurrent updateUser renders coalesced into 2 (in-flight + 1 trailing)");
+  assert.equal(mergedCount, 2);
+});
+
+test("shouldThrottleAnimInitializeSources scales distance and window on heavy wall scenes", () => {
+  const prevCanvas = globalThis.canvas;
+  globalThis.canvas = { grid: { size: 140 } };
+  try {
+    const tok = { document: { x: 165, y: 100 }, hasLimitedSourceAngle: false };
+    const heavyState = { lastMs: 1000, lastX: 100, lastY: 100, lastCostMs: 4.0 };
+    // 65px moved (< 100.8px) and 50ms elapsed (< 64ms) -> throttled on heavy wall scene
+    assert.equal(
+      shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 165 }, context: { time: 50, duration: 400 } }, heavyState, 1050),
+      true
+    );
+    // Elapsed >= 64ms -> allow refresh
+    assert.equal(
+      shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 165 }, context: { time: 100, duration: 400 } }, heavyState, 1066),
+      false
+    );
+    // Jump >= 101px -> allow refresh immediately
+    tok.document.x = 210;
+    assert.equal(
+      shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 210 }, context: { time: 50, duration: 400 } }, heavyState, 1020),
+      false
+    );
+  } finally {
+    globalThis.canvas = prevCanvas;
+  }
+});
+
+test("pruneUnchangedTokenVisibility Fast path 1 handles vision-5e basicSight Infinity on far hidden tokens", () => {
+  const prevCanvas = globalThis.canvas;
+  const prevGame = globalThis.game;
+  const rfFar = new Set(["refreshVisibility"]);
+  const rfNear = new Set(["refreshVisibility"]);
+  const farTok = {
+    visible: false, controlled: false, isPreview: false,
+    document: { hidden: false },
+    mesh: { visible: false, destroyed: false },
+    bounds: { x: 5000, y: 5000, width: 140, height: 140 },
+    renderFlags: rfFar,
+    _detectionLevel: 0,
+    _detectionFilter: null,
+    detectionFilter: null
+  };
+  const nearTok = {
+    visible: false, controlled: false, isPreview: false,
+    document: { hidden: false },
+    mesh: { visible: false, destroyed: false },
+    bounds: { x: 200, y: 100, width: 140, height: 140 },
+    renderFlags: rfNear,
+    _detectionLevel: 0,
+    _detectionFilter: null,
+    detectionFilter: null
+  };
+  globalThis.game = { user: { isGM: false } };
+  globalThis.canvas = {
+    environment: { globalLightSource: { active: false } },
+    visibility: { tokenVision: true },
+    effects: {
+      visionSources: [{
+        active: true,
+        data: { x: 100, y: 100, radius: 600 },
+        object: {
+          document: {
+            detectionModes: {
+              basicSight: { range: Infinity, enabled: true },
+              darkvision: { range: 60, enabled: true },
+              hearing: { range: 22.5, enabled: true }
+            }
+          },
+          getLightRadius: (r) => r * 28
+        }
+      }],
+      lightSources: []
+    },
+    tokens: { placeables: [farTok, nearTok] }
+  };
+  try {
+    const skipped = pruneUnchangedTokenVisibility();
+    assert.equal(skipped, 1, "far hidden vision-5e token outside vision/hearing range is safely pruned");
+    assert.equal(rfFar.has("refreshVisibility"), false);
+    assert.equal(rfNear.has("refreshVisibility"), true, "near token inside range is NOT pruned");
+  } finally {
+    globalThis.canvas = prevCanvas;
+    globalThis.game = prevGame;
+  }
+});
+
+test("collectUnuploadedStaticTileBaseTextures selects largest unuploaded static tiles within budget", async () => {
+  const { collectUnuploadedStaticTileBaseTextures } = await import("../scripts/perf-auto.mjs");
+  const btSmall = { valid: true, realWidth: 512, realHeight: 512, mipmap: 0, _glTextures: {} };
+  const btBig = { valid: true, realWidth: 4096, realHeight: 4096, mipmap: 0, _glTextures: {} };
+  const btUploaded = { valid: true, realWidth: 4096, realHeight: 4096, mipmap: 0, _glTextures: { 1: {} } };
+  const btVideo = { valid: true, realWidth: 768, realHeight: 768, mipmap: 0, _glTextures: {}, resource: { source: { tagName: "VIDEO" } } };
+  const tiles = [
+    { mesh: { texture: { baseTexture: btSmall } } },
+    { mesh: { texture: { baseTexture: btUploaded } } },
+    { mesh: { texture: { baseTexture: btVideo } } },
+    { mesh: { texture: { baseTexture: btBig } } }
+  ];
+  const list = collectUnuploadedStaticTileBaseTextures(tiles, 100 * 1024 * 1024);
+  assert.equal(list.length, 2);
+  assert.equal(list[0].bt, btBig, "largest unuploaded static tile is queued first");
+  assert.equal(list[1].bt, btSmall);
+});
+
+test("updateStandardSceneCulling syncs culling of empyrea-parallax aux sprites with their tiles", async () => {
+  const { updateStandardSceneCulling, restoreAllStandardCulling } = await import("../scripts/perf-auto.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevAuto = PERF_CONFIG.perfAutoCulling;
+  const tiles = [];
+  const primaryChildren = [];
+  for (let i = 0; i < 14; i++) {
+    const offscreen = i >= 2;
+    const x = offscreen ? 9000 + i * 200 : 100 + i * 50;
+    const mesh = { renderable: true, canvasBounds: { x, y: 100, width: 100, height: 100 } };
+    tiles.push({ id: `t${i}`, mesh, document: { x, y: 100, width: 100, height: 100 } });
+    primaryChildren.push({ name: `empyrea-parallax-shadow:t${i}`, renderable: true });
+  }
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfAutoCulling = true;
+  globalThis.canvas = {
+    ready: true,
+    scene: { flags: {} },
+    level: { flags: {} },
+    stage: { pivot: { x: 200, y: 200 }, scale: { x: 1 }, worldTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } },
+    app: { renderer: { screen: { x: 0, y: 0, width: 800, height: 600 } } },
+    primary: { children: primaryChildren },
+    tiles: { placeables: tiles, highlightObjects: false },
+    drawings: { placeables: [] },
+    tokens: { placeables: [] },
+    lighting: { placeables: [] },
+    sounds: { placeables: [] },
+    notes: { placeables: [] },
+    controls: { doors: { children: [] } },
+    walls: { placeables: [] },
+    effects: { lightSources: [], darknessSources: [] }
+  };
+  try {
+    updateStandardSceneCulling();
+    assert.equal(primaryChildren[0].renderable, true, "in-view shadow stays renderable");
+    assert.equal(primaryChildren[5].renderable, false, "off-screen tile shadow is culled");
+    restoreAllStandardCulling();
+    assert.equal(primaryChildren[5].renderable, true, "shadow restored cleanly");
+  } finally {
+    globalThis.canvas = prevCanvas;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfAutoCulling = prevAuto;
+  }
+});
+
+test("pruneOrDeleteLevelDocs survives concurrent cascade Wall deletion (does not exist race)", async () => {
+  const { pruneOrDeleteLevelDocs } = await import("../scripts/spatial-codec.mjs");
+  const liveWalls = new Map([["w100000001", {}], ["w100000002", {}], ["w100000003", {}]]);
+  const deletedBatches = [];
+  let attempt = 0;
+  const scene = {
+    getEmbeddedCollection: () => liveWalls,
+    async deleteEmbeddedDocuments(docName, ids) {
+      attempt++;
+      if (attempt === 1) {
+        // Simulate Token Attacher / Mass Edit async cascade deleting w100000002 on the server mid-flight
+        liveWalls.delete("w100000002");
+        throw new Error('Wall "w100000002" does not exist!');
+      }
+      deletedBatches.push([...ids]);
+      for (const id of ids) liveWalls.delete(id);
+    }
+  };
+  await pruneOrDeleteLevelDocs(scene, "Wall", ["w100000001", "w100000002", "w100000003"]);
+  assert.equal(liveWalls.size, 0, "all remaining live walls were cleanly deleted after cascade race");
+  assert.deepEqual(deletedBatches, [["w100000001", "w100000003"]]);
+});
+
+test("syncTextureLoaderCacheTtl lowers 15-min TextureLoader.CACHE_TTL and restores cleanly when disabled", async () => {
+  const { syncTextureLoaderCacheTtl, _resetTextureCacheTtlForTests } = await import("../scripts/perf-auto.mjs");
+  const prevFoundry = globalThis.foundry;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevVram = PERF_CONFIG.perfVramCleanup;
+  const TL = { CACHE_TTL: 900_000 };
+  globalThis.foundry = { canvas: { TextureLoader: TL } };
+  _resetTextureCacheTtlForTests();
+  try {
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfVramCleanup = true;
+    assert.equal(syncTextureLoaderCacheTtl(), 120_000);
+    assert.equal(TL.CACHE_TTL, 120_000);
+
+    // Disable -> restores original 15-min TTL
+    PERF_CONFIG.perfVramCleanup = false;
+    assert.equal(syncTextureLoaderCacheTtl(), 900_000);
+    assert.equal(TL.CACHE_TTL, 900_000);
+
+    // Respect stricter external TTL (e.g. 30s)
+    TL.CACHE_TTL = 30_000;
+    PERF_CONFIG.perfVramCleanup = true;
+    assert.equal(syncTextureLoaderCacheTtl(), 30_000);
+    assert.equal(TL.CACHE_TTL, 30_000);
+  } finally {
+    _resetTextureCacheTtlForTests();
+    globalThis.foundry = prevFoundry;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfVramCleanup = prevVram;
+  }
+});
+
+test("createClosedSheetReleaser detaches closed ActorSheet _sheet to prevent v14 DOM retention and cancels on reopen", async () => {
+  const { createClosedSheetReleaser } = await import("../scripts/perf-sheets.mjs");
+  let released = 0;
+  const releaser = createClosedSheetReleaser({
+    isEnabled: () => true,
+    delayMs: 25,
+    onReleased: () => { released++; }
+  });
+  const docA = { documentName: "Actor", apps: {}, _sheet: null };
+  const sheetA = { id: "sheetA", rendered: false, state: 0, element: { isConnected: false }, document: docA };
+  docA._sheet = sheetA;
+
+  const docB = { documentName: "Item", apps: {}, _sheet: null };
+  const sheetB = { id: "sheetB", rendered: false, state: 0, element: { isConnected: false }, document: docB };
+  docB._sheet = sheetB;
+
+  assert.equal(releaser.schedule(sheetA), true);
+  assert.equal(releaser.schedule(sheetB), true);
+  // Reopen sheetB before timer fires -> cancel must prevent release
+  sheetB.rendered = true;
+  releaser.cancel(sheetB);
+
+  await new Promise((r) => setTimeout(r, 55));
+  assert.equal(docA._sheet, null, "closed Actor sheet was detached for GC");
+  assert.equal(docB._sheet, sheetB, "reopened Item sheet stayed attached");
+  assert.equal(released, 1);
+  releaser.clearAll();
+});
+
+test("patchCompatibilityWarningDedup runs first warning once and skips repeated stack-capturing calls", async () => {
+  const { patchCompatibilityWarningDedup, _resetCompatWarnDedupForTests } = await import("../scripts/perf-cpu.mjs");
+  const { activePatches } = await import("../scripts/perf-patcher.mjs");
+  const prevFoundry = globalThis.foundry;
+  const prevLw = globalThis.libWrapper;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+  let coreCalls = 0;
+  const utils = {
+    logCompatibilityWarning(msg, opts) {
+      coreCalls++;
+      return `${msg}:${opts?.mode ?? ""}`;
+    }
+  };
+  globalThis.foundry = { utils };
+  globalThis.libWrapper = {
+    register(_mod, _target, fn) {
+      const orig = utils.logCompatibilityWarning;
+      utils.logCompatibilityWarning = function (...args) {
+        return fn.call(this, orig.bind(this), ...args);
+      };
+      return 9991;
+    },
+    unregister() {}
+  };
+  _resetCompatWarnDedupForTests();
+  try {
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfCpuPerception = true;
+    assert.equal(patchCompatibilityWarningDedup(), true);
+    utils.logCompatibilityWarning("TokenDocument#document is deprecated", { since: 12 });
+    utils.logCompatibilityWarning("TokenDocument#document is deprecated", { since: 12 });
+    utils.logCompatibilityWarning("TokenDocument#document is deprecated", { since: 12 });
+    assert.equal(coreCalls, 1, "repeated deprecation warnings are deduplicated after the first call");
+    // ERROR mode (mode=2) is never suppressed
+    utils.logCompatibilityWarning("TokenDocument#document is deprecated", { since: 12, mode: 2 });
+    assert.equal(coreCalls, 2, "ERROR mode warnings are never suppressed");
+  } finally {
+    activePatches.delete("cpu:compatWarnDedup");
+    _resetCompatWarnDedupForTests();
+    globalThis.foundry = prevFoundry;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
 });

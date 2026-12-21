@@ -1156,10 +1156,12 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
       const bakedLevelIdSet = new Set(chosenLevels.map(l => l.id));
       const unbakedLevelIds = targetLevels.map(l => l.id).filter(lid => !bakedLevelIdSet.has(lid));
       const pruneOpts = { isPartial: isPartialMultiLevel, bakedLevelIdSet, unbakedLevelIds };
-      await pruneOrDeleteLevelDocs(targetScene, "Tile", allTileIdsToDelete, pruneOpts);
+      // Delete Walls, AmbientLights, and AmbientSounds BEFORE Tiles so cascade-delete hooks
+      // attached to tiles (e.g. Token Attacher / Mass Edit) cannot race with Wall deletion.
       await pruneOrDeleteLevelDocs(targetScene, "Wall", allWallIdsToDelete, pruneOpts);
       await pruneOrDeleteLevelDocs(targetScene, "AmbientLight", allLightIdsToDelete, pruneOpts);
       await pruneOrDeleteLevelDocs(targetScene, "AmbientSound", allSoundIdsToDelete, pruneOpts);
+      await pruneOrDeleteLevelDocs(targetScene, "Tile", allTileIdsToDelete, pruneOpts);
     }
 
     if (clearBackground && (levelsToClearBg.length || levelsToClearFg.length)) {
@@ -2001,10 +2003,11 @@ export async function bakeSceneEditsToManifest(controller, scene, {
     const editedLevelIdSet = new Set(editedLevelIds);
     const unbakedLevelIds = allLevels.map(l => l.id).filter(lid => !editedLevelIdSet.has(lid));
     const pruneOpts = { isPartial: unbakedLevelIds.length > 0, bakedLevelIdSet: editedLevelIdSet, unbakedLevelIds };
-    await pruneOrDeleteLevelDocs(scene, "Tile", nativeTileIdsToDelete, pruneOpts);
+    // Delete Walls, AmbientLights, and AmbientSounds BEFORE Tiles to avoid cascade-delete races.
     await pruneOrDeleteLevelDocs(scene, "Wall", nativeWallIdsToDelete, pruneOpts);
     await pruneOrDeleteLevelDocs(scene, "AmbientLight", nativeLightIdsToDelete, pruneOpts);
     await pruneOrDeleteLevelDocs(scene, "AmbientSound", nativeSoundIdsToDelete, pruneOpts);
+    await pruneOrDeleteLevelDocs(scene, "Tile", nativeTileIdsToDelete, pruneOpts);
   }
 
   await controller.lightBatch?.clearPolyCacheDB?.(scene.id, game.world?.id);

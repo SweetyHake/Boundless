@@ -84,6 +84,7 @@ export const perfStats = {
   wallSpritesUpdated: 0,
   wallsBatchedFrames: 0,
   wallsCulledRender: 0,
+  cursorsCulledRender: 0,
   sequencerEmptySkipped: 0,
   controlIconsBatched: 0,
   videoPaused: 0,
@@ -110,6 +111,7 @@ export const perfStats = {
   animSourcesRun: 0,
   animSourcesSkipped: 0,
   animSourcesFlushed: 0,
+  offscreenTokenAnimSkipped: 0,
   sweepSkipped: 0,
   cellVisHits: 0,
   cellVisMisses: 0,
@@ -129,10 +131,13 @@ export const perfStats = {
   fxmasterCrashPrevented: 0,
   rollParseFastHits: 0,
   actorRollDataHits: 0,
+  compatWarningsDeduped: 0,
 
   // UI & Sheets & Chat & Uploads
   sheetRendersMerged: 0,
   sheetRendersDeferred: 0,
+  closedSheetsReleased: 0,
+  uiWidgetRendersMerged: 0,
   chatMessagesUnloaded: 0,
   chatMessagesRestored: 0,
   webpUploadsConverted: 0,
@@ -140,15 +145,18 @@ export const perfStats = {
 
   // Auto-optimizer (standard scenes)
   autoCulledTiles: 0,
+  autoCulledDrawings: 0,
   autoCulledTokenMeshes: 0,
   autoCulledLights: 0,
   autoCulledLightMeshes: 0,
   autoCulledLightAnims: 0,
   autoCulledDoors: 0,
   autoCulledSounds: 0,
+  autoCulledAuxSprites: 0,
   vramTexturesDisposed: 0,
   vramBytesFreed: 0,
   standardLevelsPrewarmed: 0,
+  tileTexturesPrewarmed: 0,
   dsnDiceWarmed: 0,
   depthMaskMarkedDirty: 0
 };
