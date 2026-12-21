@@ -1220,6 +1220,247 @@ export function resetCpuCaches({ flushPending = false } = {}) {
 }
 
 let _healthEstimatePatched = false;
+let _fxMasterPatched = false;
+const _fxIdleState = { cleanedSceneId: null, dirty: true, lastWarnMs: 0 };
+
+/**
+ * Sanitize destroyed PIXI Graphics / DisplayObject refs on FXMaster's GlobalEffectsCompositor.
+ * In FXMaster 8.5.1, `detachLayer()` removes `_sceneClipMask` from its parent without clearing the
+ * reference; after `canvasTearDown` destroys the graphics (`_geometry = null`), `#_e()` calls
+ * `_sceneClipMask.clear()` without checking `.destroyed`, throwing `Cannot read properties of null
+ * (reading 'clear')` on every frame at priority -24.5 and permanently stalling `PIXI.Ticker`.
+ */
+export function sanitizeFxMasterCompositor(comp) {
+  if (!comp || typeof comp !== "object") return 0;
+  let fixed = 0;
+  const gfxKeys = ["_sceneClipMask", "_filterPassSceneClipMask"];
+  for (let i = 0; i < gfxKeys.length; i++) {
+    const k = gfxKeys[i];
+    const g = comp[k];
+    if (g && (g.destroyed || g._geometry === null || g.geometry === null)) {
+      comp[k] = null;
+      fixed++;
+    }
+  }
+  const dispKeys = [
+    "_displaySprite",
+    "_displayContainer",
+    "_aboveDarknessDisplaySprite",
+    "_aboveDarknessDisplayContainer"
+  ];
+  for (let i = 0; i < dispKeys.length; i++) {
+    const k = dispKeys[i];
+    const d = comp[k];
+    if (d && d.destroyed) {
+      comp[k] = null;
+      fixed++;
+    }
+  }
+  return fixed;
+}
+
+function hasLiveFxMasterEffects() {
+  const pe = globalThis.canvas?.particleeffects;
+  if (
+    pe &&
+    (
+      (pe.particleEffects?.size > 0) ||
+      (pe.regionEffects?.size > 0) ||
+      (pe.stackEntries?.size > 0) ||
+      (pe._dyingSceneEffects?.size > 0)
+    )
+  ) {
+    return true;
+  }
+  const fe = globalThis.canvas?.filtereffects;
+  if (
+    fe &&
+    (
+      (fe.stackEntries?.size > 0) ||
+      (fe.regionMasks?.size > 0)
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function invalidateFxMasterIdleCache() {
+  _fxIdleState.cleanedSceneId = null;
+  _fxIdleState.dirty = true;
+}
+
+export function patchFxMaster() {
+  if (_fxMasterPatched) return true;
+  if (!globalThis.game?.modules?.get?.("fxmaster")?.active) return false;
+  const compProto = globalThis.CONFIG?.fxmaster?.GlobalEffectsCompositor?.prototype;
+  if (!compProto || typeof compProto.renderFrame !== "function") return false;
+
+  const regRender = wrapPathMethod(
+    "CONFIG.fxmaster.GlobalEffectsCompositor.prototype.renderFrame",
+    function (wrapped, ...args) {
+      if (!PERF_CONFIG.perfEnabled) {
+        return wrapped(...args);
+      }
+      const fixed = sanitizeFxMasterCompositor(this);
+      if (fixed > 0) perfStats.fxmasterCrashPrevented += fixed;
+
+      const scene = globalThis.canvas?.scene;
+      const sceneId = scene?.id ?? null;
+      if (
+        PERF_CONFIG.perfCpuPerception &&
+        sceneId &&
+        !this._primaryFrame &&
+        !_fxIdleState.dirty &&
+        _fxIdleState.cleanedSceneId === sceneId &&
+        !hasLiveFxMasterEffects()
+      ) {
+        perfStats.fxmasterSkipped++;
+        return;
+      }
+
+      let emptyRows = false;
+      if (
+        PERF_CONFIG.perfCpuPerception &&
+        sceneId &&
+        !this._primaryFrame &&
+        !hasLiveFxMasterEffects() &&
+        typeof this._collectRenderableRows === "function"
+      ) {
+        try {
+          const rows = this._collectRenderableRows(scene);
+          emptyRows = Array.isArray(rows) && rows.length === 0;
+        } catch {}
+      }
+
+      const res = wrapped(...args);
+      if (sceneId && !this._primaryFrame) {
+        _fxIdleState.dirty = false;
+        _fxIdleState.cleanedSceneId = emptyRows ? sceneId : null;
+      }
+      return res;
+    },
+    { key: "cpu:fxmasterRenderGuard", type: "MIXED", perfMode: "FAST" }
+  );
+
+  let regDetach = null;
+  if (typeof compProto.detachLayer === "function") {
+    regDetach = wrapPathMethod(
+      "CONFIG.fxmaster.GlobalEffectsCompositor.prototype.detachLayer",
+      function (wrapped, ...args) {
+        invalidateFxMasterIdleCache();
+        try {
+          return wrapped(...args);
+        } finally {
+          const fixed = sanitizeFxMasterCompositor(this);
+          if (fixed > 0) perfStats.fxmasterCrashPrevented += fixed;
+        }
+      },
+      { key: "cpu:fxmasterDetachGuard", type: "WRAPPER", perfMode: "FAST" }
+    );
+  }
+
+  let regStack = null;
+  if (typeof globalThis.CONFIG?.Canvas?.layers?.fxstack?.layerClass?.prototype?._animate === "function") {
+    regStack = wrapPathMethod(
+      "CONFIG.Canvas.layers.fxstack.layerClass.prototype._animate",
+      function (wrapped, ...args) {
+        if (!PERF_CONFIG.perfEnabled) return wrapped(...args);
+        try {
+          return wrapped(...args);
+        } catch (err) {
+          const comp = globalThis.CONFIG?.fxmaster?.getGlobalEffectsCompositor?.();
+          sanitizeFxMasterCompositor(comp);
+          invalidateFxMasterIdleCache();
+          perfStats.fxmasterCrashPrevented++;
+          const now = performance.now();
+          if (now - _fxIdleState.lastWarnMs > 5000) {
+            _fxIdleState.lastWarnMs = now;
+            console.warn(`${MODULE_ID} | Prevented FXMaster ticker crash:`, err?.message || err);
+          }
+        }
+      },
+      { key: "cpu:fxmasterStackAnimateGuard", type: "MIXED", perfMode: "FAST" }
+    );
+  }
+
+  let regParticles = null;
+  if (typeof globalThis.CONFIG?.Canvas?.layers?.particleeffects?.layerClass?.prototype?._animate === "function") {
+    regParticles = wrapPathMethod(
+      "CONFIG.Canvas.layers.particleeffects.layerClass.prototype._animate",
+      function (wrapped, ...args) {
+        if (
+          PERF_CONFIG.perfEnabled &&
+          PERF_CONFIG.perfCpuPerception &&
+          !this._tearingDown &&
+          !(this.particleEffects?.size > 0) &&
+          !(this.regionEffects?.size > 0) &&
+          !(this.stackEntries?.size > 0) &&
+          !(this._dyingSceneEffects?.size > 0) &&
+          !(this._pendingRegionRefreshIds?.size > 0) &&
+          !this._pendingRegionRefreshAll
+        ) {
+          perfStats.fxmasterSkipped++;
+          return;
+        }
+        return wrapped(...args);
+      },
+      { key: "cpu:fxmasterParticlesIdleSkip", type: "MIXED", perfMode: "FAST" }
+    );
+  }
+
+  let regFilters = null;
+  if (typeof globalThis.CONFIG?.Canvas?.layers?.filtereffects?.layerClass?.prototype?._animate === "function") {
+    regFilters = wrapPathMethod(
+      "CONFIG.Canvas.layers.filtereffects.layerClass.prototype._animate",
+      function (wrapped, ...args) {
+        if (
+          PERF_CONFIG.perfEnabled &&
+          PERF_CONFIG.perfCpuPerception &&
+          !this._tearingDown &&
+          !(this.stackEntries?.size > 0) &&
+          !(this.regionMasks?.size > 0) &&
+          !(this._pendingRegionRefreshIds?.size > 0) &&
+          !this._pendingRegionRefreshAll
+        ) {
+          perfStats.fxmasterSkipped++;
+          return;
+        }
+        return wrapped(...args);
+      },
+      { key: "cpu:fxmasterFiltersIdleSkip", type: "MIXED", perfMode: "FAST" }
+    );
+  }
+
+  _fxMasterPatched = Boolean(regRender || regDetach || regStack || regParticles || regFilters);
+  if (_fxMasterPatched && typeof globalThis.Hooks?.on === "function") {
+    for (const h of [
+      "canvasInit",
+      "canvasReady",
+      "canvasTearDown",
+      "updateScene",
+      "createRegion",
+      "updateRegion",
+      "deleteRegion",
+      "createRegionBehavior",
+      "updateRegionBehavior",
+      "deleteRegionBehavior",
+      "updateSetting",
+      "fxmaster.updateWeather",
+      "fxmaster.switchWeather",
+      "fxmaster.updateFilters",
+      "fxmaster.updateParticleEffects"
+    ]) {
+      Hooks.on(h, invalidateFxMasterIdleCache);
+    }
+  }
+  return _fxMasterPatched;
+}
+
+export function _resetFxMasterPatchForTests() {
+  _fxMasterPatched = false;
+  invalidateFxMasterIdleCache();
+}
 
 /**
  * Short-circuit Health Estimate's per-refreshToken work when an estimate is not shown.
@@ -1293,6 +1534,9 @@ export function installCpuPerfEngine() {
   patchAnimVisionThrottle();
   if (!patchHealthEstimate() && typeof globalThis.Hooks?.once === "function") {
     Hooks.once("ready", () => { patchHealthEstimate(); });
+  }
+  if (!patchFxMaster() && typeof globalThis.Hooks?.once === "function") {
+    Hooks.once("ready", () => { patchFxMaster(); });
   }
   for (const h of ["createWall", "updateWall", "deleteWall", "createRegion", "updateRegion", "deleteRegion", "createRegionBehavior", "updateRegionBehavior", "deleteRegionBehavior", "updateScene", "updateLevel"]) {
     Hooks.on(h, () => { _geometryVer++; });

@@ -1179,6 +1179,7 @@ export function restoreFilterResolution(filter) {
   const saved = _origFilterResDescs.get(filter);
   if (!saved) {
     delete filter._blResMult;
+    delete filter._blResSig;
     return false;
   }
   try {
@@ -1190,7 +1191,43 @@ export function restoreFilterResolution(filter) {
   } catch {}
   _origFilterResDescs.delete(filter);
   delete filter._blResMult;
+  delete filter._blResSig;
   return true;
+}
+
+function syncIlluminationRenderTextureResolution(effects, capToOne) {
+  const illumRt = effects?.illumination?.renderTexture;
+  const renderer = globalThis.canvas?.app?.renderer;
+  const baseTex = illumRt?.baseTexture;
+  if (!illumRt || !baseTex || illumRt.destroyed || baseTex.destroyed || !renderer) return;
+  const rendererRes = Number(renderer.resolution) || 1;
+  const screen = renderer.screen;
+  const sw = screen?.width;
+  const sh = screen?.height;
+
+  if (capToOne && rendererRes > 1) {
+    if ((illumRt.resolution || rendererRes) > 1) {
+      if (illumRt._blOrigRes === undefined) illumRt._blOrigRes = rendererRes;
+      try {
+        baseTex.setResolution?.(1);
+        if (Number.isFinite(sw) && Number.isFinite(sh) && sw > 0 && sh > 0) {
+          illumRt.resize?.(sw, sh, true);
+        }
+      } catch {}
+    }
+    return;
+  }
+
+  if (illumRt._blOrigRes !== undefined) {
+    const restoreRes = rendererRes > 0 ? rendererRes : illumRt._blOrigRes;
+    delete illumRt._blOrigRes;
+    try {
+      baseTex.setResolution?.(restoreRes);
+      if (Number.isFinite(sw) && Number.isFinite(sh) && sw > 0 && sh > 0) {
+        illumRt.resize?.(sw, sh, true);
+      }
+    } catch {}
+  }
 }
 
 export function applyLightingRenderScale() {
@@ -1203,17 +1240,21 @@ export function applyLightingRenderScale() {
   const mode = PERF_CONFIG.perfEnabled ? PERF_CONFIG.perfLightingScale : "full";
   const perfMode = globalThis.canvas?.performance?.mode ?? 2;
   const preset = resolveLightingScalePreset(mode, perfMode);
+  const capHiDpi = mode === "auto";
+  const rendererRes = Number(globalThis.canvas?.app?.renderer?.resolution) || 1;
 
-  const applyOne = (layer, mult) => {
+  const applyOne = (layer, mult, maxRes = 0) => {
     const filter = layer?.filter;
     if (!filter || filter.destroyed) return;
     if (globalThis.Boundless?._patchedFilters?.has?.(filter)) return;
     try {
-      if (mult >= 0.999) {
+      const needsHiDpiCap = maxRes > 0 && rendererRes > maxRes;
+      if (mult >= 0.999 && !needsHiDpiCap) {
         restoreFilterResolution(filter);
         return;
       }
-      if (filter._blResMult === mult && _origFilterResDescs.has(filter)) return;
+      const sig = `${mult}:${maxRes}`;
+      if (filter._blResSig === sig && _origFilterResDescs.has(filter)) return;
       if (!_origFilterResDescs.has(filter)) {
         const hadOwn = Object.prototype.hasOwnProperty.call(filter, "resolution");
         const desc = hadOwn ? Object.getOwnPropertyDescriptor(filter, "resolution") : null;
@@ -1225,16 +1266,25 @@ export function applyLightingRenderScale() {
         get() {
           const rt = globalThis.canvas?.app?.renderer?.renderTexture?.current;
           const base = rt ? rt.resolution : (globalThis.canvas?.app?.renderer?.resolution || 1);
-          return Math.max(0.25, Math.round(base * mult * 1000) / 1000);
+          const scaled = base * mult;
+          const effective = maxRes > 0 ? Math.min(scaled, maxRes) : scaled;
+          return Math.max(0.25, Math.round(effective * 1000) / 1000);
         },
         set() {}
       });
       filter._blResMult = mult;
+      filter._blResSig = sig;
     } catch {}
   };
-  applyOne(effects.illumination, preset.illumination);
-  applyOne(effects.coloration, preset.coloration);
-  applyOne(effects.darkness, preset.darkness);
+  const maxRes = capHiDpi ? 1.0 : 0;
+  applyOne(effects.illumination, preset.illumination, maxRes);
+  applyOne(effects.coloration, preset.coloration, maxRes);
+  applyOne(effects.darkness, preset.darkness, maxRes);
+  for (const f of globalThis.canvas?.visibility?.filters ?? []) {
+    applyOne({ filter: f }, preset.illumination, maxRes);
+  }
+  syncIlluminationRenderTextureResolution(effects, mode !== "full");
+  syncHiDpiStageFilters(mode, rendererRes);
 
   // Skip empty full-screen CanvasDarknessEffects FBO clear + VoidFilter blit on scenes with 0 darkness sources
   if (effects.darkness && !effects.darkness.destroyed) {
@@ -1257,6 +1307,45 @@ export function applyLightingRenderScale() {
   }
 }
 
+function syncHiDpiStageFilters(mode, rendererRes) {
+  if (globalThis.Boundless?.active || globalThis.Boundless?._mounting) return;
+  const c = globalThis.canvas;
+  if (!c) return;
+
+  // On 2x+ Retina displays, fullscreen 3-pass SMAAFilter costs ~1.1ms and 4 FBO binds/frame
+  // with negligible visual benefit; disable automatically unless user explicitly chose "full".
+  const smaa = c.stage?.filters?.find?.(f => f?.constructor?.name === "SMAAFilter");
+  if (smaa && !smaa.destroyed) {
+    const disableSmaa = Boolean(PERF_CONFIG.perfEnabled && mode !== "full" && rendererRes >= 2);
+    if (disableSmaa) {
+      if (smaa._blOrigEnabled === undefined) smaa._blOrigEnabled = Boolean(smaa.enabled);
+      smaa.enabled = false;
+    } else if (smaa._blOrigEnabled !== undefined) {
+      smaa.enabled = smaa._blOrigEnabled;
+      delete smaa._blOrigEnabled;
+    }
+  }
+
+  // Skip InterfaceCanvasGroup VoidFilter fullscreen FBO blit on scenes with zero tokens
+  // (when tokens exist, Token.voidMesh relies on InterfaceCanvasGroup's VoidFilter).
+  const ifVoid = c.interface?.filters?.find?.(f => f?.constructor?.name === "VoidFilter");
+  if (ifVoid && !ifVoid.destroyed) {
+    const hasTokens = Boolean(
+      (c.tokens?.placeables?.length || 0) > 0
+      || (c.tokens?.objects?.children?.length || 0) > 0
+      || (c.scene?.tokens?.size || 0) > 0
+    );
+    const disableVoid = Boolean(PERF_CONFIG.perfEnabled && mode !== "full" && !hasTokens);
+    if (disableVoid) {
+      if (ifVoid._blOrigEnabled === undefined) ifVoid._blOrigEnabled = Boolean(ifVoid.enabled);
+      ifVoid.enabled = false;
+    } else if (ifVoid._blOrigEnabled !== undefined) {
+      ifVoid.enabled = ifVoid._blOrigEnabled;
+      delete ifVoid._blOrigEnabled;
+    }
+  }
+}
+
 export function applyDisableUiBlur() {
   if (typeof document === "undefined" || !document.body) return;
   const blurOff = Boolean(PERF_CONFIG.perfEnabled && PERF_CONFIG.perfDisableUiBlur);
@@ -1269,19 +1358,59 @@ export function applyDisableUiBlur() {
 // ---------------------------------------------------------------------------
 
 const _culledVideos = new Set();
+const _mipDisabledVideoBts = new Set();
 let _videoCullTimer = null;
 let _videoCullLastRun = 0;
 
-function extractVideoSources(obj) {
+function extractVideoEntries(obj) {
   const out = [];
+  const seen = new Set();
   const pushTex = (tex) => {
-    const src = tex?.baseTexture?.resource?.source;
-    if (src && src.tagName === "VIDEO" && !out.includes(src)) out.push(src);
+    const bt = tex?.baseTexture;
+    const src = bt?.resource?.source;
+    if (src && src.tagName === "VIDEO" && !seen.has(bt)) {
+      seen.add(bt);
+      out.push({ video: src, baseTexture: bt });
+    }
   };
   pushTex(obj?.mesh?.texture);
   pushTex(obj?.texture);
   pushTex(obj?.ring?.subject?.texture);
   return out;
+}
+
+function disableVideoBaseTextureMipmap(bt) {
+  if (!bt || bt.destroyed) return false;
+  const offMode = globalThis.PIXI?.MIPMAP_MODES?.OFF ?? 0;
+  if (bt.mipmap === offMode) return false;
+  if (bt._blOrigMipmap === undefined) bt._blOrigMipmap = bt.mipmap;
+  try {
+    bt.mipmap = offMode;
+    bt.update?.();
+    _mipDisabledVideoBts.add(bt);
+    perfStats.videoMipmapsDisabled++;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function restoreVideoMipmaps() {
+  for (const bt of _mipDisabledVideoBts) {
+    if (!bt || bt.destroyed) continue;
+    if (bt._blOrigMipmap !== undefined) {
+      try {
+        bt.mipmap = bt._blOrigMipmap;
+        bt.update?.();
+      } catch {}
+      delete bt._blOrigMipmap;
+    }
+  }
+  _mipDisabledVideoBts.clear();
+}
+
+function extractVideoSources(obj) {
+  return extractVideoEntries(obj).map((e) => e.video);
 }
 
 function isObjectVisibleInViewport(obj, vp, isToken = false) {
@@ -1324,6 +1453,7 @@ export function restoreCulledVideos() {
     } catch {}
   }
   _culledVideos.clear();
+  restoreVideoMipmaps();
 }
 
 function getCameraViewportWorldRect(padWorld = 320) {
@@ -1348,7 +1478,7 @@ function getCameraViewportWorldRect(padWorld = 320) {
 
 export function syncVideoTextureCulling(viewportOverride = undefined) {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVideoCulling) {
-    if (_culledVideos.size) restoreCulledVideos();
+    if (_culledVideos.size || _mipDisabledVideoBts.size) restoreCulledVideos();
     return { paused: 0, resumed: 0, tracked: 0 };
   }
   const c = globalThis.canvas;
@@ -1367,11 +1497,12 @@ export function syncVideoTextureCulling(viewportOverride = undefined) {
     if (!list?.length) return;
     for (let i = 0; i < list.length; i++) {
       const obj = list[i];
-      const vids = extractVideoSources(obj);
-      if (!vids.length) continue;
+      const entries = extractVideoEntries(obj);
+      if (!entries.length) continue;
       const inView = isObjectVisibleInViewport(obj, vp, isToken);
-      for (let j = 0; j < vids.length; j++) {
-        const v = vids[j];
+      for (let j = 0; j < entries.length; j++) {
+        const { video: v, baseTexture: bt } = entries[j];
+        disableVideoBaseTextureMipmap(bt);
         if (protectedVideos.has(v)) continue;
         const prev = ownership.get(v);
         ownership.set(v, Boolean(prev || inView));
@@ -1470,8 +1601,14 @@ export function installGpuPerfEngine() {
   Hooks.on("visibilityRefresh", () => scheduleVideoCullingSync(120));
   Hooks.on("refreshToken", () => scheduleVideoCullingSync(150));
   Hooks.on("updateToken", () => scheduleVideoCullingSync(100));
-  Hooks.on("createToken", () => scheduleVideoCullingSync(200));
-  Hooks.on("deleteToken", () => scheduleVideoCullingSync(100));
+  Hooks.on("createToken", () => {
+    if (!isPrimePerfActive()) applyLightingRenderScale();
+    scheduleVideoCullingSync(200);
+  });
+  Hooks.on("deleteToken", () => {
+    if (!isPrimePerfActive()) applyLightingRenderScale();
+    scheduleVideoCullingSync(100);
+  });
   Hooks.on("updateTile", () => scheduleVideoCullingSync(120));
 
   Hooks.on("canvasTearDown", () => {
@@ -1480,6 +1617,10 @@ export function installGpuPerfEngine() {
   });
 
   Hooks.on("lightingRefresh", () => {
+    if (!isPrimePerfActive()) applyLightingRenderScale();
+  });
+
+  Hooks.on("canvasResize", () => {
     if (!isPrimePerfActive()) applyLightingRenderScale();
   });
 

@@ -16,6 +16,10 @@ import {
   setEnrichObserver,
   patchHealthEstimate,
   _resetHealthEstimatePatchForTests,
+  patchFxMaster,
+  sanitizeFxMasterCompositor,
+  invalidateFxMasterIdleCache,
+  _resetFxMasterPatchForTests,
   createVisTestPointsWrapper,
   pruneUnchangedTokenVisibility,
   shouldThrottleAnimInitializeSources
@@ -1610,4 +1614,426 @@ test("shouldThrottleAnimInitializeSources throttles mid-animation frames but nev
     shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 110 }, context: { time: 50, duration: 250 } }, state, 1025),
     false
   );
+});
+
+test("patchFxMaster prevents destroyed _sceneClipMask null.clear crashes and skips idle renderFrame on effect-free scenes", () => {
+  const prevGame = globalThis.game;
+  const prevConfig = globalThis.CONFIG;
+  const prevCanvas = globalThis.canvas;
+  const prevLw = globalThis.libWrapper;
+  const prevHooks = globalThis.Hooks;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+
+  try {
+    _resetWrapperRegistryForTests();
+    _resetFxMasterPatchForTests();
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfCpuPerception = true;
+
+    let renderCalls = 0;
+    let stackThrows = false;
+    let rows = [];
+    class FakeCompositor {
+      constructor() {
+        this._sceneClipMask = { destroyed: true, _geometry: null, clear() { throw new TypeError("Cannot read properties of null (reading 'clear')"); } };
+        this._displayContainer = { destroyed: false };
+      }
+      _collectRenderableRows() { return rows; }
+      renderFrame() {
+        renderCalls++;
+        if (this._sceneClipMask) this._sceneClipMask.clear();
+      }
+      detachLayer() {}
+    }
+    class FakeStackLayer {
+      _animate() {
+        if (stackThrows) throw new TypeError("Cannot read properties of null (reading 'clear')");
+      }
+    }
+    class FakeParticlesLayer {
+      particleEffects = new Map();
+      regionEffects = new Map();
+      stackEntries = new Map();
+      _dyingSceneEffects = new Set();
+      animateCalls = 0;
+      _animate() { this.animateCalls++; }
+    }
+
+    const comp = new FakeCompositor();
+    const stackLayer = new FakeStackLayer();
+    const particlesLayer = new FakeParticlesLayer();
+
+    globalThis.CONFIG = {
+      fxmaster: {
+        GlobalEffectsCompositor: FakeCompositor,
+        getGlobalEffectsCompositor: () => comp
+      },
+      Canvas: {
+        layers: {
+          fxstack: { layerClass: FakeStackLayer },
+          particleeffects: { layerClass: FakeParticlesLayer }
+        }
+      }
+    };
+    globalThis.canvas = {
+      scene: { id: "scene-1" },
+      particleeffects: particlesLayer,
+      filtereffects: { stackEntries: new Map(), regionMasks: new Map() }
+    };
+    globalThis.game = { modules: new Map([["fxmaster", { active: true }]]) };
+    globalThis.Hooks = { on() {} };
+    globalThis.libWrapper = {
+      register(_mod, target, fn) {
+        const parts = target.split(".");
+        let obj = globalThis;
+        for (let i = 0; i < parts.length - 1; i++) obj = obj[parts[i]];
+        const prop = parts[parts.length - 1];
+        const orig = obj[prop];
+        obj[prop] = function (...a) { return fn.call(this, orig.bind(this), ...a); };
+      },
+      unregister() {}
+    };
+
+    assert.equal(patchFxMaster(), true);
+
+    // 1. Destroyed _sceneClipMask is sanitized BEFORE renderFrame -> zero null.clear() crash!
+    comp.renderFrame();
+    assert.equal(comp._sceneClipMask, null);
+    assert.equal(renderCalls, 1);
+
+    // 2. Subsequent idle frames on the same empty scene skip renderFrame completely
+    comp.renderFrame();
+    comp.renderFrame();
+    assert.equal(renderCalls, 1, "idle empty scene skips redundant FXMaster renderFrame calls");
+
+    // 3. Adding a live particle effect immediately resumes renderFrame and ParticleEffectsLayer._animate
+    particlesLayer._animate();
+    assert.equal(particlesLayer.animateCalls, 0, "idle ParticleEffectsLayer skipped");
+    particlesLayer.particleEffects.set("rain", {});
+    particlesLayer._animate();
+    assert.equal(particlesLayer.animateCalls, 1, "active ParticleEffectsLayer runs normally");
+    comp.renderFrame();
+    assert.equal(renderCalls, 2, "live FXMaster effect resumes renderFrame immediately");
+
+    // 4. Unexpected throw inside GlobalEffectsStackLayer._animate is caught so PIXI.Ticker never stalls
+    stackThrows = true;
+    assert.doesNotThrow(() => stackLayer._animate());
+    assert.equal(sanitizeFxMasterCompositor({ _filterPassSceneClipMask: { destroyed: false, geometry: null } }), 1);
+  } finally {
+    _resetFxMasterPatchForTests();
+    _resetWrapperRegistryForTests();
+    globalThis.game = prevGame;
+    globalThis.CONFIG = prevConfig;
+    globalThis.canvas = prevCanvas;
+    globalThis.libWrapper = prevLw;
+    globalThis.Hooks = prevHooks;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("applyLightingRenderScale caps HiDPI auto lighting filters and illumination renderTexture to 1x and restores on full", async () => {
+  const { applyLightingRenderScale } = await import("../scripts/perf-gpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevGame = globalThis.game;
+  const prevBoundless = globalThis.Boundless;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevScale = PERF_CONFIG.perfLightingScale;
+  try {
+    globalThis.game = { modules: new Map() };
+    globalThis.Boundless = { _mounting: false };
+    const makeFilter = () => ({ destroyed: false, resolution: 2 });
+    const illumF = makeFilter();
+    const colorF = makeFilter();
+    const darkF = makeFilter();
+    let rtRes = 2;
+    let resizeCalls = 0;
+    const illumRt = {
+      destroyed: false,
+      get resolution() { return rtRes; },
+      baseTexture: { destroyed: false, setResolution(v) { rtRes = v; } },
+      resize(_w, _h) { resizeCalls++; }
+    };
+    globalThis.canvas = {
+      ready: true,
+      performance: { mode: 2 },
+      app: { renderer: { resolution: 2, screen: { width: 1600, height: 1000 }, renderTexture: { current: null } } },
+      effects: {
+        illumination: { filter: illumF, renderTexture: illumRt },
+        coloration: { filter: colorF },
+        darkness: { filter: darkF }
+      }
+    };
+
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfLightingScale = "auto";
+    applyLightingRenderScale();
+    assert.equal(illumF.resolution, 1, "auto on 2x Retina caps illumination filter to 1.0");
+    assert.equal(colorF.resolution, 1, "auto on 2x Retina caps coloration filter to 1.0");
+    assert.equal(darkF.resolution, 1, "auto on 2x Retina caps darkness filter to 1.0");
+    assert.equal(rtRes, 1, "auto on 2x Retina caps illumination renderTexture to 1.0");
+    assert.equal(resizeCalls, 1);
+
+    PERF_CONFIG.perfLightingScale = "full";
+    applyLightingRenderScale();
+    assert.equal(illumF.resolution, 2, "full mode restores native 2x resolution");
+    assert.equal(colorF.resolution, 2, "full mode restores native 2x coloration resolution");
+    assert.equal(rtRes, 2, "full mode restores native 2x illumination renderTexture");
+    assert.equal(resizeCalls, 2);
+  } finally {
+    globalThis.canvas = prevCanvas;
+    globalThis.game = prevGame;
+    globalThis.Boundless = prevBoundless;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfLightingScale = prevScale;
+  }
+});
+
+test("updateStandardLightMeshCulling and patchLightSourceAnimate pause off-screen animated lights and restore in-view ones", async () => {
+  const { updateStandardLightMeshCulling, restoreAllStandardCulling, patchLightSourceAnimate, _resetLightAnimatePatchForTests } = await import("../scripts/perf-auto.mjs");
+  const { PERF_CONFIG, perfStats } = await import("../scripts/perf-patcher.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevFoundry = globalThis.foundry;
+  const prevLw = globalThis.libWrapper;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevAuto = PERF_CONFIG.perfAutoCulling;
+  try {
+    _resetLightAnimatePatchForTests();
+    _resetWrapperRegistryForTests();
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfAutoCulling = true;
+    perfStats.autoCulledLightAnims = 0;
+
+    class FakeRenderedEffectSource {
+      constructor(x, y, radius) {
+        this.x = x;
+        this.y = y;
+        this.radius = radius;
+        this.animCalls = 0;
+        this.layers = {
+          background: { mesh: { renderable: true, destroyed: false } },
+          illumination: { mesh: { renderable: true, destroyed: false } },
+          coloration: { mesh: { renderable: true, destroyed: false } }
+        };
+      }
+      animate(_dt) { this.animCalls++; }
+    }
+
+    globalThis.foundry = { canvas: { sources: { RenderedEffectSource: FakeRenderedEffectSource } } };
+    globalThis.libWrapper = {
+      register(_mod, target, fn) {
+        const parts = target.split(".");
+        let obj = globalThis;
+        for (let i = 0; i < parts.length - 1; i++) obj = obj[parts[i]];
+        const prop = parts[parts.length - 1];
+        const orig = obj[prop];
+        obj[prop] = function (...a) { return fn.call(this, orig.bind(this), ...a); };
+      },
+      unregister() {}
+    };
+
+    const near = new FakeRenderedEffectSource(500, 500, 300);
+    const far1 = new FakeRenderedEffectSource(8000, 8000, 300);
+    const far2 = new FakeRenderedEffectSource(8500, 8200, 200);
+    const far3 = new FakeRenderedEffectSource(9000, 7500, 250);
+    const lightSources = new Set([near, far1, far2, far3]);
+
+    globalThis.canvas = {
+      ready: true,
+      scene: { flags: {} },
+      level: { flags: {} },
+      stage: { worldTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } },
+      app: { renderer: { screen: { x: 0, y: 0, width: 1600, height: 1000 } } },
+      effects: { lightSources, darknessSources: new Set() },
+      environment: { globalLightSource: null }
+    };
+
+    assert.equal(patchLightSourceAnimate(), true);
+    const culled = updateStandardLightMeshCulling();
+    assert.equal(culled, 3, "3 far lights culled when >= 4 light sources exist");
+    assert.equal(near._blStdCulled, false);
+    assert.equal(far1._blStdCulled, true);
+    assert.equal(far1.layers.illumination.mesh.renderable, false);
+
+    near.animate(16);
+    far1.animate(16);
+    far2.animate(16);
+    assert.equal(near.animCalls, 1, "in-view light animates normally");
+    assert.equal(far1.animCalls, 0, "off-screen light animation skipped");
+    assert.equal(far2.animCalls, 0, "off-screen light animation skipped");
+    assert.equal(perfStats.autoCulledLightAnims, 2);
+
+    restoreAllStandardCulling();
+    assert.equal(far1._blStdCulled, false);
+    assert.equal(far1.layers.illumination.mesh.renderable, true);
+    far1.animate(16);
+    assert.equal(far1.animCalls, 1, "restored light resumes animation immediately");
+  } finally {
+    _resetLightAnimatePatchForTests();
+    _resetWrapperRegistryForTests();
+    globalThis.canvas = prevCanvas;
+    globalThis.foundry = prevFoundry;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfAutoCulling = prevAuto;
+  }
+});
+
+test("applyLightingRenderScale disables SMAA on 2x Retina and Interface VoidFilter on tokenless scenes, restoring on full", async () => {
+  const { applyLightingRenderScale } = await import("../scripts/perf-gpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevGame = globalThis.game;
+  const prevBoundless = globalThis.Boundless;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevScale = PERF_CONFIG.perfLightingScale;
+  try {
+    globalThis.game = { modules: new Map() };
+    globalThis.Boundless = { active: false, _mounting: false };
+    class SMAAFilter { constructor() { this.enabled = true; this.destroyed = false; } }
+    class VoidFilter { constructor() { this.enabled = true; this.destroyed = false; } }
+    const smaa = new SMAAFilter();
+    const ifVoid = new VoidFilter();
+    const visF = { destroyed: false, resolution: 2 };
+    globalThis.canvas = {
+      ready: true,
+      performance: { mode: 2 },
+      stage: { filters: [smaa] },
+      interface: { filters: [ifVoid] },
+      visibility: { filters: [visF] },
+      tokens: { placeables: [], objects: { children: [] } },
+      scene: { tokens: { size: 0 } },
+      app: { renderer: { resolution: 2, screen: { width: 1600, height: 1000 }, renderTexture: { current: null } } },
+      effects: { illumination: {}, coloration: {}, darkness: {} }
+    };
+
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfLightingScale = "auto";
+    applyLightingRenderScale();
+    assert.equal(smaa.enabled, false, "SMAAFilter disabled on 2x Retina in auto mode");
+    assert.equal(ifVoid.enabled, false, "Interface VoidFilter disabled on tokenless scene");
+    assert.equal(visF.resolution, 1, "VisibilityFilter capped to 1.0 on 2x Retina");
+
+    // Adding a token keeps Interface VoidFilter enabled for Token.voidMesh safety
+    globalThis.canvas.tokens.placeables = [{}];
+    applyLightingRenderScale();
+    assert.equal(ifVoid.enabled, true, "Interface VoidFilter re-enabled when tokens exist");
+    assert.equal(smaa.enabled, false, "SMAAFilter stays disabled on 2x Retina");
+
+    PERF_CONFIG.perfLightingScale = "full";
+    applyLightingRenderScale();
+    assert.equal(smaa.enabled, true, "full mode restores SMAAFilter");
+    assert.equal(visF.resolution, 2, "full mode restores VisibilityFilter resolution");
+  } finally {
+    globalThis.canvas = prevCanvas;
+    globalThis.game = prevGame;
+    globalThis.Boundless = prevBoundless;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfLightingScale = prevScale;
+  }
+});
+
+test("syncVideoTextureCulling disables mipmap regeneration on video BaseTextures and restores on disable", async () => {
+  const { syncVideoTextureCulling, restoreCulledVideos } = await import("../scripts/perf-gpu.mjs");
+  const { PERF_CONFIG, perfStats } = await import("../scripts/perf-patcher.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevPixi = globalThis.PIXI;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevVc = PERF_CONFIG.perfVideoCulling;
+  try {
+    globalThis.PIXI = { MIPMAP_MODES: { OFF: 0, POW2: 1, ON: 2 } };
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfVideoCulling = true;
+    perfStats.videoMipmapsDisabled = 0;
+
+    let updates = 0;
+    const videoEl = { tagName: "VIDEO", paused: false, ended: false, pause() { this.paused = true; }, play() { this.paused = false; } };
+    const bt = { mipmap: 2, destroyed: false, resource: { source: videoEl }, update() { updates++; } };
+    const tok = {
+      visible: true, worldAlpha: 1, destroyed: false, x: 200, y: 200, w: 140, h: 140,
+      document: { hidden: false, x: 200, y: 200 },
+      mesh: { texture: { baseTexture: bt } }
+    };
+    globalThis.canvas = {
+      ready: true,
+      primary: {},
+      tokens: { placeables: [tok] },
+      tiles: { placeables: [] }
+    };
+
+    syncVideoTextureCulling({ minX: 0, maxX: 1000, minY: 0, maxY: 1000 });
+    assert.equal(bt.mipmap, 0, "video BaseTexture mipmap switched to OFF (0)");
+    assert.equal(updates, 1);
+    assert.equal(perfStats.videoMipmapsDisabled, 1);
+
+    restoreCulledVideos();
+    assert.equal(bt.mipmap, 2, "restoreCulledVideos restores original mipmap mode");
+    assert.equal(updates, 2);
+  } finally {
+    globalThis.canvas = prevCanvas;
+    globalThis.PIXI = prevPixi;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfVideoCulling = prevVc;
+  }
+});
+
+test("runDiceSoNiceWarmupStep prewarms standard polyhedral dice meshes and compiles shaders once without throwing", async () => {
+  const { runDiceSoNiceWarmupStep, _resetDsnWarmupForTests } = await import("../scripts/perf-auto.mjs");
+  const { PERF_CONFIG, perfStats } = await import("../scripts/perf-patcher.mjs");
+  const prevGame = globalThis.game;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  try {
+    _resetDsnWarmupForTests();
+    PERF_CONFIG.perfEnabled = true;
+    perfStats.dsnDiceWarmed = 0;
+
+    const created = [];
+    let compileAsyncCalls = 0;
+    const scopedCache = { type: "board" };
+    const fakeApp = { global: { colorset: "sea_glass", system: "standard" } };
+    globalThis.game = {
+      user: { active: true, getFlag: () => fakeApp },
+      users: [],
+      dice3d: {
+        isEnabled: () => true,
+        box: {
+          rolling: false,
+          _preparingThrow: false,
+          config: { appearance: fakeApp },
+          dicefactory: {
+            getAppearanceForDice: (_app, dieType) => ({ system: "standard", colorset: "sea_glass", dieType }),
+            create: async (cache, dieType, app) => {
+              assert.equal(cache, scopedCache);
+              created.push(`${dieType}:${app.colorset}`);
+              return { isMesh: true, dieType };
+            }
+          },
+          diceScene: {
+            scene: { id: "dsn-scene" },
+            camera: { id: "dsn-cam" },
+            renderer: {
+              scopedTextureCache: scopedCache,
+              compileAsync: async (_mesh, _cam, _scene) => { compileAsyncCalls++; }
+            }
+          }
+        }
+      }
+    };
+
+    const count1 = await runDiceSoNiceWarmupStep(undefined, 0);
+    assert.equal(count1, 7, "warms all 7 standard dice types (d20..d100)");
+    assert.equal(perfStats.dsnDiceWarmed, 7);
+    assert.equal(compileAsyncCalls, 1, "compiles WebGL shader pipeline once via compileAsync");
+    assert.ok(created.includes("d20:sea_glass") && created.includes("d6:sea_glass"));
+
+    // Second run is a clean cache hit with zero duplicate work
+    const count2 = await runDiceSoNiceWarmupStep(undefined, 0);
+    assert.equal(count2, 0, "already warmed dice keys are skipped");
+  } finally {
+    _resetDsnWarmupForTests();
+    globalThis.game = prevGame;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+  }
 });

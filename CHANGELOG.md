@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.3
+
+- Fix `FXMaster 8.5.1` scene-switch freeze without F5 by sanitizing destroyed `GlobalEffectsCompositor` clip-mask references, guarding `GlobalEffectsStackLayer._animate` so `PIXI.Ticker` never stalls, and skipping idle FXMaster frame passes on scenes with no active effects
+- Cap HiDPI (2x Retina) lighting, coloration, darkness, visibility filters and `illumination.renderTexture` to 1.0x in `auto` mode while preserving full 2x Retina sharpness for maps, tokens, and UI; disable redundant 3-pass `SMAAFilter` on 2x+ displays and `InterfaceCanvasGroup` `VoidFilter` on tokenless scenes
+- Extend standard-scene frustum culling to pause off-screen `RenderedEffectSource#animate` ticks via `libWrapper` starting at 4+ lights/darkness sources
+- Disable per-frame `mipmap` regeneration on animated WebM/MP4 token and tile video textures
+- Add quiet idle pre-warming for `Dice So Nice` 3D dice geometries, face textures, and shader compilation (`compileAsync`) to eliminate first-roll combat hitches
+
 ## 1.3.2
 
 - Add Compact Resident Mode for medium maps (<= 16k px): skip intermediate LODs, keep resident tiles and compact virtual props GPU-resident with zero-churn visibility toggling, and prewarm resident tiles silently in background

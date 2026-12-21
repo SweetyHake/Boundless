@@ -762,7 +762,8 @@ class MegaWorld1000 {
     // Disable heavy 3-pass fullscreen SMAAFilter on Boundless
     const smaa = canvas.stage?.filters?.find(f => f?.constructor?.name === "SMAAFilter");
     if (smaa) {
-      this._origSmaaEnabled = smaa.enabled;
+      this._origSmaaEnabled = smaa._blOrigEnabled !== undefined ? smaa._blOrigEnabled : smaa.enabled;
+      delete smaa._blOrigEnabled;
       smaa.enabled = false;
     }
     this._syncInterfaceVoidFilter();
@@ -1085,10 +1086,6 @@ class MegaWorld1000 {
       } catch {}
     }
     this._patchedFilters.clear();
-    if (!this.active && canvas?.ready) {
-      applyLightingRenderScale();
-    }
-
     if (this._origSmaaEnabled !== null) {
       const smaa = canvas.stage?.filters?.find(f => f?.constructor?.name === "SMAAFilter");
       if (smaa) smaa.enabled = this._origSmaaEnabled;
@@ -1099,6 +1096,10 @@ class MegaWorld1000 {
       const ifVoid = canvas.interface?.filters?.find(f => f?.constructor?.name === "VoidFilter");
       if (ifVoid) ifVoid.enabled = this._origIfVoidEnabled;
       this._origIfVoidEnabled = null;
+    }
+
+    if (!this.active && canvas?.ready) {
+      applyLightingRenderScale();
     }
 
     if (canvas?.effects?.darkness) canvas.effects.darkness.visible = true;

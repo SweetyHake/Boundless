@@ -1,5 +1,5 @@
 import { MODULE_ID } from "./utils.mjs";
-import { PERF_CONFIG, perfStats } from "./perf-patcher.mjs";
+import { PERF_CONFIG, perfStats, wrapPathMethod } from "./perf-patcher.mjs";
 
 /**
  * Boundless Standard Scene Auto-Optimizer (Foundry VTT v14+).
@@ -17,6 +17,9 @@ let _lightCullRaf = null;
 let _vramTimer = null;
 let _prewarmTimer = null;
 let _prewarmGen = 0;
+let _dsnWarmupTimer = null;
+let _dsnWarmupGen = 0;
+const _dsnWarmedKeys = new Set();
 let _hasStandardCulling = false;
 
 function isStandardSceneActive() {
@@ -118,11 +121,13 @@ export function restoreAllStandardCulling() {
   for (const door of c.controls?.doors?.children ?? []) restoreStdCull(door);
   for (const wall of c.walls?.placeables ?? []) restoreStdCull(wall);
   for (const ls of c.effects?.lightSources ?? []) {
+    if (ls) ls._blStdCulled = false;
     restoreStdCull(ls.layers?.background?.mesh);
     restoreStdCull(ls.layers?.illumination?.mesh);
     restoreStdCull(ls.layers?.coloration?.mesh);
   }
   for (const ds of c.effects?.darknessSources ?? []) {
+    if (ds) ds._blStdCulled = false;
     restoreStdCull(ds.layers?.darkness?.mesh);
   }
 }
@@ -287,7 +292,7 @@ export function updateStandardSceneCulling() {
     for (let i = 0; i < walls.length; i++) restoreStdCull(walls[i]);
   }
 
-  const culledLightMeshes = updateStandardLightMeshCulling(vp);
+  const culledLightMeshes = updateStandardLightMeshCulling();
 
   perfStats.autoCulledTiles = culledTiles;
   perfStats.autoCulledLights = culledLights;
@@ -300,7 +305,9 @@ export function updateStandardLightMeshCulling(vp = null) {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return 0;
   if (!isStandardSceneActive()) return 0;
   const c = globalThis.canvas;
-  const bounds = vp ?? computeExpandedViewport(c.stage, c.app?.renderer?.screen, 0.45, 420);
+  // Radius `r` of every light/darkness source is added to its AABB, so a tighter 0.25/280px margin
+  // safely prevents pop-in while culling far more off-screen animated lights at medium zoom levels.
+  const bounds = vp ?? computeExpandedViewport(c.stage, c.app?.renderer?.screen, 0.25, 280);
   if (!bounds) return 0;
   _hasStandardCulling = true;
 
@@ -308,7 +315,7 @@ export function updateStandardLightMeshCulling(vp = null) {
   const lightSources = c.effects?.lightSources;
   const globalLs = c.environment?.globalLightSource;
   if (lightSources) {
-    const cullLs = lightSources.size >= 16;
+    const cullLs = lightSources.size >= 4;
     for (const ls of lightSources) {
       if (!ls || ls === globalLs || ls.isPreview) continue;
       const bg = ls.layers?.background?.mesh;
@@ -316,6 +323,7 @@ export function updateStandardLightMeshCulling(vp = null) {
       const co = ls.layers?.coloration?.mesh;
       const animating = Boolean(ls.object?.movementAnimationPromise || ls.object?.animationContexts?.size > 0);
       if (!cullLs || animating) {
+        ls._blStdCulled = false;
         restoreStdCull(bg);
         restoreStdCull(il);
         restoreStdCull(co);
@@ -323,6 +331,7 @@ export function updateStandardLightMeshCulling(vp = null) {
       }
       const r = ls.radius ?? ls.data?.radius;
       if (!Number.isFinite(r) || r <= 0) {
+        ls._blStdCulled = false;
         restoreStdCull(bg);
         restoreStdCull(il);
         restoreStdCull(co);
@@ -332,6 +341,7 @@ export function updateStandardLightMeshCulling(vp = null) {
       const ly = ls.y ?? ls.data?.y;
       if (!Number.isFinite(lx) || !Number.isFinite(ly)) continue;
       const inView = (lx + r >= bounds.minX) && (lx - r <= bounds.maxX) && (ly + r >= bounds.minY) && (ly - r <= bounds.maxY);
+      ls._blStdCulled = !inView;
       applyStdCull(bg, inView);
       applyStdCull(il, inView);
       applyStdCull(co, inView);
@@ -340,18 +350,20 @@ export function updateStandardLightMeshCulling(vp = null) {
   }
   const darkSources = c.effects?.darknessSources;
   if (darkSources) {
-    const cullDs = darkSources.size >= 8;
+    const cullDs = darkSources.size >= 4;
     for (const ds of darkSources) {
       if (!ds || ds.isPreview) continue;
       const dk = ds.layers?.darkness?.mesh;
       if (!dk || dk.destroyed) continue;
       const animating = Boolean(ds.object?.movementAnimationPromise || ds.object?.animationContexts?.size > 0);
       if (!cullDs || animating) {
+        ds._blStdCulled = false;
         restoreStdCull(dk);
         continue;
       }
       const r = ds._visualShape?.config?.radius ?? ((ds.radius ?? ds.data?.radius ?? 0) + (ds._padding ?? 0));
       if (!Number.isFinite(r) || r <= 0) {
+        ds._blStdCulled = false;
         restoreStdCull(dk);
         continue;
       }
@@ -359,11 +371,41 @@ export function updateStandardLightMeshCulling(vp = null) {
       const ly = ds.y ?? ds.data?.y;
       if (!Number.isFinite(lx) || !Number.isFinite(ly)) continue;
       const inView = (lx + r >= bounds.minX) && (lx - r <= bounds.maxX) && (ly + r >= bounds.minY) && (ly - r <= bounds.maxY);
+      ds._blStdCulled = !inView;
       if (applyStdCull(dk, inView)) culledLightMeshes++;
     }
   }
   perfStats.autoCulledLightMeshes = culledLightMeshes;
   return culledLightMeshes;
+}
+
+let _lightAnimPatched = false;
+
+export function patchLightSourceAnimate() {
+  if (_lightAnimPatched) return true;
+  if (typeof globalThis.foundry?.canvas?.sources?.RenderedEffectSource?.prototype?.animate !== "function") {
+    return false;
+  }
+  const handle = wrapPathMethod(
+    "foundry.canvas.sources.RenderedEffectSource.prototype.animate",
+    function (wrapped, dt) {
+      if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfAutoCulling && this._blStdCulled && !this.isPreview) {
+        perfStats.autoCulledLightAnims++;
+        return;
+      }
+      return wrapped(dt);
+    },
+    { type: "MIXED", key: "auto:cullLightAnimate", perfMode: "FAST" }
+  );
+  if (handle) {
+    _lightAnimPatched = true;
+    return true;
+  }
+  return false;
+}
+
+export function _resetLightAnimatePatchForTests() {
+  _lightAnimPatched = false;
 }
 
 function scheduleStandardCulling(immediateFrame = false) {
@@ -637,6 +679,7 @@ function scheduleStandardLevelPrewarm() {
 
 export function cancelAutoPerfTimers() {
   _prewarmGen++;
+  _dsnWarmupGen++;
   if (_cullTimer) { clearTimeout(_cullTimer); _cullTimer = null; }
   if (_cullRaf !== null && typeof globalThis.cancelAnimationFrame === "function") {
     globalThis.cancelAnimationFrame(_cullRaf);
@@ -648,6 +691,137 @@ export function cancelAutoPerfTimers() {
   }
   if (_vramTimer) { clearTimeout(_vramTimer); _vramTimer = null; }
   if (_prewarmTimer) { clearTimeout(_prewarmTimer); _prewarmTimer = null; }
+  if (_dsnWarmupTimer) { clearTimeout(_dsnWarmupTimer); _dsnWarmupTimer = null; }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Quiet Idle Warmup for Dice So Nice 3D Geometries, Textures & Shaders
+// ---------------------------------------------------------------------------
+
+const DSN_WARMUP_DICE_TYPES = ["d20", "d6", "d8", "d10", "d12", "d4", "d100"];
+
+function waitIdleSlot(timeoutMs = 1500, fallbackMs = 120) {
+  return new Promise((resolve) => {
+    if (typeof globalThis.requestIdleCallback === "function") {
+      globalThis.requestIdleCallback(() => resolve(), { timeout: timeoutMs });
+    } else {
+      setTimeout(resolve, fallbackMs);
+    }
+  });
+}
+
+function collectDsnAppearances(box) {
+  const out = [];
+  const seen = new Set();
+  const pushApp = (app) => {
+    if (!app || typeof app !== "object" || !app.global) return;
+    let sig;
+    try { sig = JSON.stringify(app); } catch { return; }
+    if (seen.has(sig)) return;
+    seen.add(sig);
+    out.push({ app, sig });
+  };
+
+  pushApp(box?.config?.appearance);
+  const users = globalThis.game?.users;
+  if (users) {
+    const selfUser = globalThis.game?.user;
+    if (selfUser) pushApp(selfUser.getFlag?.("dice-so-nice", "appearance"));
+    for (const u of users) {
+      if (out.length >= 6) break;
+      if (!u || !u.active || u === selfUser) continue;
+      pushApp(u.getFlag?.("dice-so-nice", "appearance"));
+    }
+  }
+  if (!out.length) out.push({ app: { global: {} }, sig: "{\"global\":{}}" });
+  return out;
+}
+
+export async function runDiceSoNiceWarmupStep(gen = _dsnWarmupGen, delayBetweenMs = 90) {
+  if (!PERF_CONFIG.perfEnabled) return 0;
+  const d3d = globalThis.game?.dice3d;
+  if (!d3d || (typeof d3d.isEnabled === "function" && !d3d.isEnabled())) return 0;
+  const box = d3d.box;
+  const factory = box?.dicefactory;
+  const diceScene = box?.diceScene;
+  const renderer = diceScene?.renderer ?? box?.renderer;
+  const scopedCache = renderer?.scopedTextureCache;
+  if (!factory || typeof factory.create !== "function" || typeof factory.getAppearanceForDice !== "function" || !scopedCache) {
+    return 0;
+  }
+
+  const appearances = collectDsnAppearances(box);
+  if (!appearances.length) return 0;
+
+  let warmed = 0;
+  const scene = diceScene?.scene ?? box?.scene ?? null;
+  const camera = diceScene?.camera ?? box?.camera ?? null;
+  let shaderCompiled = false;
+
+  for (let aIdx = 0; aIdx < appearances.length; aIdx++) {
+    const { app, sig } = appearances[aIdx];
+    for (let i = 0; i < DSN_WARMUP_DICE_TYPES.length; i++) {
+      if (gen !== _dsnWarmupGen || !PERF_CONFIG.perfEnabled) return warmed;
+      const dieType = DSN_WARMUP_DICE_TYPES[i];
+      const cacheKey = `${sig}::${dieType}`;
+      if (_dsnWarmedKeys.has(cacheKey)) continue;
+
+      await waitIdleSlot(1500, 120);
+      if (gen !== _dsnWarmupGen || !PERF_CONFIG.perfEnabled) return warmed;
+      if (box.rolling || box._preparingThrow) {
+        if (delayBetweenMs > 0) await new Promise((r) => setTimeout(r, 400));
+        if (gen !== _dsnWarmupGen || box.rolling || box._preparingThrow) continue;
+      }
+
+      try {
+        const resolvedApp = factory.getAppearanceForDice(app, dieType);
+        if (!resolvedApp) continue;
+        const mesh = await factory.create(scopedCache, dieType, resolvedApp);
+        _dsnWarmedKeys.add(cacheKey);
+        if (mesh) {
+          warmed++;
+          perfStats.dsnDiceWarmed++;
+          if (!shaderCompiled && renderer && camera && scene) {
+            shaderCompiled = true;
+            if (typeof renderer.compileAsync === "function") {
+              await renderer.compileAsync(mesh, camera, scene).catch(() => {});
+            } else if (typeof renderer.compile === "function") {
+              renderer.compile(mesh, camera, scene);
+            }
+          }
+        }
+      } catch {
+        _dsnWarmedKeys.add(cacheKey);
+      }
+
+      if (delayBetweenMs > 0) {
+        await new Promise((r) => setTimeout(r, delayBetweenMs));
+      }
+    }
+  }
+  return warmed;
+}
+
+export function scheduleDiceSoNiceWarmup(initialDelayMs = 3500) {
+  if (_dsnWarmupTimer) { clearTimeout(_dsnWarmupTimer); _dsnWarmupTimer = null; }
+  _dsnWarmupGen++;
+  const gen = _dsnWarmupGen;
+  if (!PERF_CONFIG.perfEnabled) return;
+  const profile = _controllerRef?.texMgr?.effectiveProfile ?? _controllerRef?.texMgr?.vramProfile ?? _controllerRef?.vramProfile;
+  if (profile === "low") return;
+  if (!globalThis.game?.dice3d?.box) return;
+
+  _dsnWarmupTimer = setTimeout(() => {
+    _dsnWarmupTimer = null;
+    if (gen !== _dsnWarmupGen || !PERF_CONFIG.perfEnabled) return;
+    runDiceSoNiceWarmupStep(gen).catch(() => {});
+  }, initialDelayMs);
+}
+
+export function _resetDsnWarmupForTests() {
+  _dsnWarmupGen++;
+  if (_dsnWarmupTimer) { clearTimeout(_dsnWarmupTimer); _dsnWarmupTimer = null; }
+  _dsnWarmedKeys.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -670,9 +844,11 @@ export function installAutoPerfEngine(controller) {
   if (globalThis.game?.settings?.get?.("core", "noCanvas")) return;
 
   Hooks.on("canvasReady", () => {
+    patchLightSourceAnimate();
     updateStandardSceneCulling();
     scheduleVramCleanup();
     scheduleStandardLevelPrewarm();
+    scheduleDiceSoNiceWarmup();
   });
 
   Hooks.on("canvasPan", () => {
@@ -719,7 +895,7 @@ export function installAutoPerfEngine(controller) {
 
   Hooks.on("updateToken", (doc, changes) => {
     if (!isStandardSceneActive()) return;
-    if ((globalThis.canvas?.effects?.lightSources?.size ?? 0) < 16 && (globalThis.canvas?.effects?.darknessSources?.size ?? 0) < 8) return;
+    if ((globalThis.canvas?.effects?.lightSources?.size ?? 0) < 4 && (globalThis.canvas?.effects?.darknessSources?.size ?? 0) < 4) return;
     if (changes && ("light" in changes || ((doc?.object?.light?.active || doc?.light?.negative) && ("x" in changes || "y" in changes || "level" in changes)))) {
       scheduleLightMeshCulling();
     }

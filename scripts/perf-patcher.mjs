@@ -84,6 +84,7 @@ export const perfStats = {
   controlIconsBatched: 0,
   videoPaused: 0,
   videoResumed: 0,
+  videoMipmapsDisabled: 0,
 
   // CPU
   fogCommitted: 0,
@@ -120,6 +121,8 @@ export const perfStats = {
   measureRuns: 0,
   panHoverDeferred: 0,
   healthEstimateSkipped: 0,
+  fxmasterSkipped: 0,
+  fxmasterCrashPrevented: 0,
 
   // UI & Sheets & Chat & Uploads
   sheetRendersMerged: 0,
@@ -133,11 +136,13 @@ export const perfStats = {
   autoCulledTiles: 0,
   autoCulledLights: 0,
   autoCulledLightMeshes: 0,
+  autoCulledLightAnims: 0,
   autoCulledDoors: 0,
   autoCulledSounds: 0,
   vramTexturesDisposed: 0,
   vramBytesFreed: 0,
-  standardLevelsPrewarmed: 0
+  standardLevelsPrewarmed: 0,
+  dsnDiceWarmed: 0
 };
 
 export function resetPerfStats() {
