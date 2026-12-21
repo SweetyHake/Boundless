@@ -8,7 +8,7 @@ import { LRUTextureManager } from "./texture-manager.mjs";
 import { MegaLightBatch } from "./light-batch.mjs";
 import { registerConfigUI } from "./config-ui.mjs";
 import { PERF_CONFIG, perfStats, resetPerfStats, getPerfStatus } from "./perf-patcher.mjs";
-import { applyLightingRenderScale, restoreFilterResolution } from "./perf-gpu.mjs";
+import { applyLightingRenderScale, restoreFilterResolution, syncStageAntiAliasing } from "./perf-gpu.mjs";
 import { invalidateCpuGeometry } from "./perf-cpu.mjs";
 import { WORLD_MIN_SCALE, pyramidMethods } from "./boundless-pyramid.mjs";
 import { overlayMethods } from "./boundless-overlays.mjs";
@@ -133,7 +133,6 @@ class MegaWorld1000 {
   _lastActorSimKey = "";
   _updatingBubbles = false;
   _patchedFilters = new Map();
-  _origSmaaEnabled = null;
   _origIfVoidEnabled = null;
   _origTextureGcMode = null;
   _hiddenNativeLevelBg = new Map(); // levelId -> PrimarySpriteMesh
@@ -753,24 +752,23 @@ class MegaWorld1000 {
     this._restoreCamera(scene);
 
     // Soft lighting/coloration/fog blur does not need 2x HiDPI FBO fill-rate
+    this._capFilterResolution(canvas.effects?.background?.lighting?.filter, 1.0);
     this._capFilterResolution(canvas.effects?.coloration?.filter, 1.0);
     this._capFilterResolution(canvas.effects?.illumination?.filter, 1.0);
     for (const f of canvas.visibility?.filters || []) {
       this._capFilterResolution(f, 1.0);
     }
 
-    // Disable heavy 3-pass fullscreen SMAAFilter on Boundless
-    const smaa = canvas.stage?.filters?.find(f => f?.constructor?.name === "SMAAFilter");
-    if (smaa) {
-      this._origSmaaEnabled = smaa._blOrigEnabled !== undefined ? smaa._blOrigEnabled : smaa.enabled;
-      delete smaa._blOrigEnabled;
-      smaa.enabled = false;
-    }
+    // Respect user anti-aliasing mode (Auto uses fast FXAA on 2x HiDPI and native SMAA on 1x)
+    syncStageAntiAliasing();
     this._syncInterfaceVoidFilter();
 
     // Pause redundant per-frame CanvasDepthMask full-scene re-renders while camera & tokens are idle
     if (canvas.masks?.depth) {
-      this._origDepthAutoRender = canvas.masks.depth.autoRender;
+      this._origDepthAutoRender = canvas.masks.depth._blStdOrigAutoRender !== undefined
+        ? canvas.masks.depth._blStdOrigAutoRender
+        : canvas.masks.depth.autoRender;
+      delete canvas.masks.depth._blStdOrigAutoRender;
       canvas.masks.depth.autoRender = false;
       this._depthDirty = true;
       canvas.masks.depth.renderDirty = true;
@@ -1086,11 +1084,6 @@ class MegaWorld1000 {
       } catch {}
     }
     this._patchedFilters.clear();
-    if (this._origSmaaEnabled !== null) {
-      const smaa = canvas.stage?.filters?.find(f => f?.constructor?.name === "SMAAFilter");
-      if (smaa) smaa.enabled = this._origSmaaEnabled;
-      this._origSmaaEnabled = null;
-    }
 
     if (this._origIfVoidEnabled !== null) {
       const ifVoid = canvas.interface?.filters?.find(f => f?.constructor?.name === "VoidFilter");
@@ -1275,14 +1268,6 @@ controller.perf = {
   benchmark: async (...args) => {
     const { runPerfBenchmark } = await import("./perf-benchmark.mjs");
     return runPerfBenchmark(...args);
-  },
-  optimizeWalls: async (scene = globalThis.canvas?.scene, opts = {}) => {
-    const { optimizeSceneWalls } = await import("./wall-optimizer.mjs");
-    return optimizeSceneWalls(scene, opts);
-  },
-  undoWallOptimization: async (scene = globalThis.canvas?.scene) => {
-    const { undoWallOptimization } = await import("./wall-optimizer.mjs");
-    return undoWallOptimization(scene);
   },
   cssBisect: async (opts) => {
     const { cssBisect } = await import("./perf-diagnostics.mjs");

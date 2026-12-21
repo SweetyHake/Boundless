@@ -350,6 +350,200 @@ function patchWallSprites() {
   return [Boolean(okLine), Boolean(okEnd)];
 }
 
+export function isBatchableWall(w) {
+  if (!w || w.destroyed || w._mask || (w.filters && w.filters.length)) return false;
+  const line = w.line;
+  const endpoints = w.endpoints;
+  if (!line || line.destroyed || line._mask || (line.filters && line.filters.length)) return false;
+  if (line.geometry?.graphicsData?.length) return false;
+  if (!endpoints || endpoints.destroyed || endpoints._mask || (endpoints.filters && endpoints.filters.length)) return false;
+  if (endpoints.geometry?.graphicsData?.length) return false;
+
+  const wKids = w.children;
+  if (wKids) {
+    for (let i = 0; i < wKids.length; i++) {
+      const c = wKids[i];
+      if (!c || c.destroyed || !c.visible || !c.renderable || c.worldAlpha <= 0) continue;
+      if (c !== line && c !== endpoints && c !== w.directionIcon) return false;
+    }
+  }
+  const lKids = line.children;
+  if (lKids) {
+    for (let i = 0; i < lKids.length; i++) {
+      const c = lKids[i];
+      if (!c || c.destroyed || !c.visible || !c.renderable || c.worldAlpha <= 0) continue;
+      if (c !== w._blLineBg && c !== w._blLineSprite) return false;
+    }
+  }
+  const eKids = endpoints.children;
+  if (eKids) {
+    for (let i = 0; i < eKids.length; i++) {
+      const c = eKids[i];
+      if (!c || c.destroyed || !c.visible || !c.renderable || c.worldAlpha <= 0) continue;
+      if (c !== w._blEndA && c !== w._blEndB) return false;
+    }
+  }
+  return Boolean(w._blLineBg || w._blLineSprite || w._blEndA || w._blEndB);
+}
+
+function renderBatchedWallPasses(renderer, walls) {
+  const n = walls.length;
+  if (n === 0) return;
+
+  // Pass 1: black outlines (PIXI.Texture.WHITE)
+  for (let i = 0; i < n; i++) {
+    const w = walls[i];
+    const line = w.line;
+    if (line.visible && line.renderable && line.worldAlpha > 0) {
+      renderChildSafe(w._blLineBg, renderer);
+    }
+  }
+  // Pass 2: colored wall strokes (PIXI.Texture.WHITE)
+  for (let i = 0; i < n; i++) {
+    const w = walls[i];
+    const line = w.line;
+    if (line.visible && line.renderable && line.worldAlpha > 0) {
+      renderChildSafe(w._blLineSprite, renderer);
+    }
+  }
+  // Pass 3: endpoint dots (shared UI atlas texture)
+  for (let i = 0; i < n; i++) {
+    const w = walls[i];
+    const ep = w.endpoints;
+    if (ep.visible && ep.renderable && ep.worldAlpha > 0) {
+      renderChildSafe(w._blEndA, renderer);
+      renderChildSafe(w._blEndB, renderer);
+    }
+  }
+  // Pass 4: optional one-way wall direction icons
+  for (let i = 0; i < n; i++) {
+    renderChildSafe(walls[i].directionIcon, renderer);
+  }
+}
+
+let _wallsBatcherHandle = null;
+let _wallsBatcherObjects = null;
+
+function detachWallsBatcher() {
+  if (_wallsBatcherHandle) {
+    _wallsBatcherHandle.unregister();
+    _wallsBatcherHandle = null;
+  }
+  _wallsBatcherObjects = null;
+}
+
+export function attachWallsBatcher() {
+  const objects = globalThis.canvas?.walls?.objects;
+  if (!objects) return false;
+  if (_wallsBatcherObjects === objects && _wallsBatcherHandle?.isActive?.()) return true;
+  detachWallsBatcher();
+
+  const batchWalls = [];
+
+  const handle = wrapPathMethod("canvas.walls.objects.render", function (wrapped, renderer) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfWallSprites || isPrimePerfActive()) {
+      return wrapped(renderer);
+    }
+    if (!this.visible || this.worldAlpha <= 0 || !this.renderable) return;
+    if (this._mask || (this.filters && this.filters.length) || this.cullable) {
+      return wrapped(renderer);
+    }
+
+    const kids = this.children;
+    const count = kids.length;
+    if (count < 16) return wrapped(renderer);
+    if (this.sortableChildren && this.sortDirty) this.sortChildren();
+
+    const wallsHi = Boolean(globalThis.canvas?.walls?.highlightObjects);
+    const vp = (!wallsHi && PERF_CONFIG.perfAutoCulling && isMainScreenRender(renderer))
+      ? getStageViewportWorldRect(140)
+      : null;
+
+    batchWalls.length = 0;
+    for (let i = 0; i < count; i++) {
+      const w = kids[i];
+      if (!w || w.destroyed || !w.visible || !w.renderable || w.worldAlpha <= 0) continue;
+
+      if (vp && !w.controlled && !w.hover && !w.isPreview) {
+        const c = w.document?.c;
+        if (c && c.length >= 4) {
+          const minX = c[0] < c[2] ? c[0] : c[2];
+          const maxX = c[0] > c[2] ? c[0] : c[2];
+          const minY = c[1] < c[3] ? c[1] : c[3];
+          const maxY = c[1] > c[3] ? c[1] : c[3];
+          if (maxX < vp.minX || minX > vp.maxX || maxY < vp.minY || minY > vp.maxY) {
+            perfStats.wallsCulledRender++;
+            continue;
+          }
+        }
+      }
+
+      if (isBatchableWall(w)) {
+        batchWalls.push(w);
+      } else {
+        if (batchWalls.length > 0) {
+          renderBatchedWallPasses(renderer, batchWalls);
+          batchWalls.length = 0;
+        }
+        w.render(renderer);
+      }
+    }
+
+    if (batchWalls.length > 0) {
+      renderBatchedWallPasses(renderer, batchWalls);
+      batchWalls.length = 0;
+    }
+    perfStats.wallsBatchedFrames++;
+  }, { key: "gpu:wallsBatcher", type: "MIXED", perfMode: "FAST" });
+
+  if (handle) {
+    _wallsBatcherHandle = handle;
+    _wallsBatcherObjects = objects;
+    return true;
+  }
+  return false;
+}
+
+export function hasRenderableSequencerContent(node, depth = 0) {
+  if (!node || depth > 8 || node.destroyed || !node.visible || !node.renderable || node.worldAlpha <= 0) {
+    return false;
+  }
+  if (node.geometry?.graphicsData?.length > 0) return true;
+  if (node.texture !== undefined && node.texture !== null) return true;
+  const kids = node.children;
+  if (Array.isArray(kids) && kids.length > 0) {
+    for (let i = 0; i < kids.length; i++) {
+      if (hasRenderableSequencerContent(kids[i], depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+let _seqEmptyPatched = false;
+export function patchSequencerEmptyLayer() {
+  if (_seqEmptyPatched) return true;
+  const layerCls = globalThis.CONFIG?.Canvas?.layers?.sequencerInterfaceLayer?.layerClass;
+  if (!layerCls?.prototype?.render) return false;
+  const reg = wrapPathMethod(
+    "CONFIG.Canvas.layers.sequencerInterfaceLayer.layerClass.prototype.render",
+    function (wrapped, renderer) {
+      if (PERF_CONFIG.perfEnabled && !hasRenderableSequencerContent(this)) {
+        perfStats.sequencerEmptySkipped++;
+        return;
+      }
+      return wrapped(renderer);
+    },
+    { key: "gpu:sequencerEmptySkip", type: "MIXED", perfMode: "FAST" }
+  );
+  if (!reg) return false;
+  _seqEmptyPatched = true;
+  return true;
+}
+
+export function _resetSequencerPatchForTests() {
+  _seqEmptyPatched = false;
+}
+
 // ---------------------------------------------------------------------------
 // 3. ControlIcon, DoorControl & D&D 5e MapLocation Pin Shadow Sprites
 // ---------------------------------------------------------------------------
@@ -1195,37 +1389,38 @@ export function restoreFilterResolution(filter) {
   return true;
 }
 
-function syncIlluminationRenderTextureResolution(effects, capToOne) {
-  const illumRt = effects?.illumination?.renderTexture;
+function syncRenderTextureHiDpiCap(rt, capToOne, ownerMask = null) {
   const renderer = globalThis.canvas?.app?.renderer;
-  const baseTex = illumRt?.baseTexture;
-  if (!illumRt || !baseTex || illumRt.destroyed || baseTex.destroyed || !renderer) return;
+  const baseTex = rt?.baseTexture;
+  if (!rt || !baseTex || rt.destroyed || baseTex.destroyed || !renderer) return;
   const rendererRes = Number(renderer.resolution) || 1;
   const screen = renderer.screen;
   const sw = screen?.width;
   const sh = screen?.height;
 
   if (capToOne && rendererRes > 1) {
-    if ((illumRt.resolution || rendererRes) > 1) {
-      if (illumRt._blOrigRes === undefined) illumRt._blOrigRes = rendererRes;
+    if ((rt.resolution || rendererRes) > 1) {
+      if (rt._blOrigRes === undefined) rt._blOrigRes = rendererRes;
       try {
         baseTex.setResolution?.(1);
         if (Number.isFinite(sw) && Number.isFinite(sh) && sw > 0 && sh > 0) {
-          illumRt.resize?.(sw, sh, true);
+          rt.resize?.(sw, sh, true);
         }
+        if (ownerMask && !ownerMask.destroyed) ownerMask.renderDirty = true;
       } catch {}
     }
     return;
   }
 
-  if (illumRt._blOrigRes !== undefined) {
-    const restoreRes = rendererRes > 0 ? rendererRes : illumRt._blOrigRes;
-    delete illumRt._blOrigRes;
+  if (rt._blOrigRes !== undefined) {
+    const restoreRes = rendererRes > 0 ? rendererRes : rt._blOrigRes;
+    delete rt._blOrigRes;
     try {
       baseTex.setResolution?.(restoreRes);
       if (Number.isFinite(sw) && Number.isFinite(sh) && sw > 0 && sh > 0) {
-        illumRt.resize?.(sw, sh, true);
+        rt.resize?.(sw, sh, true);
       }
+      if (ownerMask && !ownerMask.destroyed) ownerMask.renderDirty = true;
     } catch {}
   }
 }
@@ -1265,7 +1460,9 @@ export function applyLightingRenderScale() {
         enumerable: true,
         get() {
           const rt = globalThis.canvas?.app?.renderer?.renderTexture?.current;
-          const base = rt ? rt.resolution : (globalThis.canvas?.app?.renderer?.resolution || 1);
+          const base = (rt && !rt.destroyed && rt.baseTexture)
+            ? rt.resolution
+            : (globalThis.canvas?.app?.renderer?.resolution || 1);
           const scaled = base * mult;
           const effective = maxRes > 0 ? Math.min(scaled, maxRes) : scaled;
           return Math.max(0.25, Math.round(effective * 1000) / 1000);
@@ -1277,14 +1474,23 @@ export function applyLightingRenderScale() {
     } catch {}
   };
   const maxRes = capHiDpi ? 1.0 : 0;
+  applyOne(effects.background?.lighting, preset.coloration, maxRes);
   applyOne(effects.illumination, preset.illumination, maxRes);
   applyOne(effects.coloration, preset.coloration, maxRes);
   applyOne(effects.darkness, preset.darkness, maxRes);
   for (const f of globalThis.canvas?.visibility?.filters ?? []) {
     applyOne({ filter: f }, preset.illumination, maxRes);
   }
-  syncIlluminationRenderTextureResolution(effects, mode !== "full");
-  syncHiDpiStageFilters(mode, rendererRes);
+  const visionMask = globalThis.canvas?.masks?.vision;
+  for (const f of visionMask?.filters ?? []) {
+    applyOne({ filter: f }, preset.illumination, maxRes);
+  }
+  const occlusionMask = globalThis.canvas?.masks?.occlusion;
+  syncRenderTextureHiDpiCap(effects.illumination?.renderTexture, mode !== "full");
+  syncRenderTextureHiDpiCap(visionMask?.renderTexture, mode !== "full", visionMask);
+  syncRenderTextureHiDpiCap(occlusionMask?.renderTexture, mode !== "full", occlusionMask);
+  syncStageAntiAliasing(rendererRes);
+  syncHiDpiStageFilters(mode);
 
   // Skip empty full-screen CanvasDarknessEffects FBO clear + VoidFilter blit on scenes with 0 darkness sources
   if (effects.darkness && !effects.darkness.destroyed) {
@@ -1307,24 +1513,99 @@ export function applyLightingRenderScale() {
   }
 }
 
-function syncHiDpiStageFilters(mode, rendererRes) {
-  if (globalThis.Boundless?.active || globalThis.Boundless?._mounting) return;
-  const c = globalThis.canvas;
-  if (!c) return;
+let _stageFxaaFilter = null;
 
-  // On 2x+ Retina displays, fullscreen 3-pass SMAAFilter costs ~1.1ms and 4 FBO binds/frame
-  // with negligible visual benefit; disable automatically unless user explicitly chose "full".
-  const smaa = c.stage?.filters?.find?.(f => f?.constructor?.name === "SMAAFilter");
-  if (smaa && !smaa.destroyed) {
-    const disableSmaa = Boolean(PERF_CONFIG.perfEnabled && mode !== "full" && rendererRes >= 2);
-    if (disableSmaa) {
-      if (smaa._blOrigEnabled === undefined) smaa._blOrigEnabled = Boolean(smaa.enabled);
-      smaa.enabled = false;
-    } else if (smaa._blOrigEnabled !== undefined) {
+export function resolveAntiAliasingMode(
+  setting = PERF_CONFIG.perfAntiAliasing,
+  rendererRes = Number(globalThis.canvas?.app?.renderer?.resolution) || 1,
+  perfEnabled = PERF_CONFIG.perfEnabled
+) {
+  if (!perfEnabled) return "smaa";
+  if (setting === "smaa" || setting === "fxaa") return setting;
+  return Number(rendererRes) >= 2 ? "fxaa" : "smaa";
+}
+
+function removeBoundlessFxaaFilter(stage) {
+  const filters = stage?.filters;
+  if (!Array.isArray(filters) || !filters.length) return;
+  let hasFxaa = false;
+  for (let i = 0; i < filters.length; i++) {
+    if (filters[i]?._blFxaa) { hasFxaa = true; break; }
+  }
+  if (!hasFxaa) return;
+  const next = filters.filter(f => !f?._blFxaa);
+  stage.filters = next.length ? next : null;
+}
+
+export function disposeStageFxaaFilter() {
+  const stage = globalThis.canvas?.stage;
+  if (stage) removeBoundlessFxaaFilter(stage);
+  if (_stageFxaaFilter) {
+    try {
+      if (!_stageFxaaFilter.destroyed) _stageFxaaFilter.destroy?.();
+    } catch {}
+    _stageFxaaFilter = null;
+  }
+}
+
+export function syncStageAntiAliasing(
+  rendererRes = Number(globalThis.canvas?.app?.renderer?.resolution) || 1
+) {
+  if (globalThis.Boundless?._mounting) return "smaa";
+  const c = globalThis.canvas;
+  const stage = c?.stage;
+  if (!stage || stage.destroyed) return "smaa";
+
+  const mode = resolveAntiAliasingMode(PERF_CONFIG.perfAntiAliasing, rendererRes, PERF_CONFIG.perfEnabled);
+  const filters = Array.isArray(stage.filters) ? stage.filters : [];
+  const smaa = filters.find(f => f?.constructor?.name === "SMAAFilter");
+
+  const restoreSmaa = () => {
+    removeBoundlessFxaaFilter(stage);
+    if (smaa && !smaa.destroyed && smaa._blOrigEnabled !== undefined) {
       smaa.enabled = smaa._blOrigEnabled;
       delete smaa._blOrigEnabled;
     }
+  };
+
+  if (mode === "smaa") {
+    restoreSmaa();
+    return "smaa";
   }
+
+  // mode === "fxaa": replace heavy 3-pass SMAAFilter with single-pass PIXI.FXAAFilter
+  const FxaaCls = globalThis.PIXI?.FXAAFilter;
+  if (typeof FxaaCls !== "function") {
+    restoreSmaa();
+    return "smaa";
+  }
+
+  if (smaa && !smaa.destroyed) {
+    if (smaa._blOrigEnabled === undefined) smaa._blOrigEnabled = Boolean(smaa.enabled);
+    smaa.enabled = false;
+  }
+
+  if (!_stageFxaaFilter || _stageFxaaFilter.destroyed || !(_stageFxaaFilter instanceof FxaaCls)) {
+    try {
+      if (_stageFxaaFilter && !_stageFxaaFilter.destroyed) _stageFxaaFilter.destroy?.();
+    } catch {}
+    _stageFxaaFilter = new FxaaCls();
+    _stageFxaaFilter._blFxaa = true;
+  }
+  _stageFxaaFilter.enabled = true;
+
+  const current = Array.isArray(stage.filters) ? stage.filters : [];
+  if (!current.includes(_stageFxaaFilter)) {
+    const cleaned = current.filter(f => !f?._blFxaa);
+    stage.filters = [...cleaned, _stageFxaaFilter];
+  }
+  return "fxaa";
+}
+
+function syncHiDpiStageFilters(mode) {
+  if (globalThis.Boundless?.active || globalThis.Boundless?._mounting) return;
+  const c = globalThis.canvas;
+  if (!c) return;
 
   // Skip InterfaceCanvasGroup VoidFilter fullscreen FBO blit on scenes with zero tokens
   // (when tokens exist, Token.voidMesh relies on InterfaceCanvasGroup's VoidFilter).
@@ -1358,59 +1639,20 @@ export function applyDisableUiBlur() {
 // ---------------------------------------------------------------------------
 
 const _culledVideos = new Set();
-const _mipDisabledVideoBts = new Set();
 let _videoCullTimer = null;
 let _videoCullLastRun = 0;
 
-function extractVideoEntries(obj) {
+function extractVideoSources(obj) {
   const out = [];
-  const seen = new Set();
   const pushTex = (tex) => {
-    const bt = tex?.baseTexture;
-    const src = bt?.resource?.source;
-    if (src && src.tagName === "VIDEO" && !seen.has(bt)) {
-      seen.add(bt);
-      out.push({ video: src, baseTexture: bt });
-    }
+    const src = tex?.baseTexture?.resource?.source;
+    if (src && src.tagName === "VIDEO" && !out.includes(src)) out.push(src);
   };
   pushTex(obj?.mesh?.texture);
   pushTex(obj?.texture);
   pushTex(obj?.ring?.subject?.texture);
+  pushTex(obj?.ring?.subjectTexture);
   return out;
-}
-
-function disableVideoBaseTextureMipmap(bt) {
-  if (!bt || bt.destroyed) return false;
-  const offMode = globalThis.PIXI?.MIPMAP_MODES?.OFF ?? 0;
-  if (bt.mipmap === offMode) return false;
-  if (bt._blOrigMipmap === undefined) bt._blOrigMipmap = bt.mipmap;
-  try {
-    bt.mipmap = offMode;
-    bt.update?.();
-    _mipDisabledVideoBts.add(bt);
-    perfStats.videoMipmapsDisabled++;
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function restoreVideoMipmaps() {
-  for (const bt of _mipDisabledVideoBts) {
-    if (!bt || bt.destroyed) continue;
-    if (bt._blOrigMipmap !== undefined) {
-      try {
-        bt.mipmap = bt._blOrigMipmap;
-        bt.update?.();
-      } catch {}
-      delete bt._blOrigMipmap;
-    }
-  }
-  _mipDisabledVideoBts.clear();
-}
-
-function extractVideoSources(obj) {
-  return extractVideoEntries(obj).map((e) => e.video);
 }
 
 function isObjectVisibleInViewport(obj, vp, isToken = false) {
@@ -1453,7 +1695,6 @@ export function restoreCulledVideos() {
     } catch {}
   }
   _culledVideos.clear();
-  restoreVideoMipmaps();
 }
 
 function getCameraViewportWorldRect(padWorld = 320) {
@@ -1478,7 +1719,7 @@ function getCameraViewportWorldRect(padWorld = 320) {
 
 export function syncVideoTextureCulling(viewportOverride = undefined) {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVideoCulling) {
-    if (_culledVideos.size || _mipDisabledVideoBts.size) restoreCulledVideos();
+    if (_culledVideos.size) restoreCulledVideos();
     return { paused: 0, resumed: 0, tracked: 0 };
   }
   const c = globalThis.canvas;
@@ -1497,12 +1738,11 @@ export function syncVideoTextureCulling(viewportOverride = undefined) {
     if (!list?.length) return;
     for (let i = 0; i < list.length; i++) {
       const obj = list[i];
-      const entries = extractVideoEntries(obj);
-      if (!entries.length) continue;
+      const vids = extractVideoSources(obj);
+      if (!vids.length) continue;
       const inView = isObjectVisibleInViewport(obj, vp, isToken);
-      for (let j = 0; j < entries.length; j++) {
-        const { video: v, baseTexture: bt } = entries[j];
-        disableVideoBaseTextureMipmap(bt);
+      for (let j = 0; j < vids.length; j++) {
+        const v = vids[j];
         if (protectedVideos.has(v)) continue;
         const prev = ownership.get(v);
         ownership.set(v, Boolean(prev || inView));
@@ -1580,6 +1820,7 @@ export function installGpuPerfEngine() {
   }
 
   Hooks.once("ready", () => {
+    patchSequencerEmptyLayer();
     if (!isPrimePerfActive()) {
       patchDnd5eMapLocationIcons();
       patchDnd5eHpBars();
@@ -1587,11 +1828,15 @@ export function installGpuPerfEngine() {
   });
 
   Hooks.on("canvasReady", () => {
+    patchSequencerEmptyLayer();
     if (!isPrimePerfActive()) {
       patchDnd5eMapLocationIcons();
       patchDnd5eHpBars();
       attachTokenUiBatcher();
+      attachWallsBatcher();
       applyLightingRenderScale();
+    } else {
+      syncStageAntiAliasing();
     }
     applyDisableUiBlur();
     setTimeout(() => syncVideoTextureCulling(), 300);
@@ -1613,7 +1858,9 @@ export function installGpuPerfEngine() {
 
   Hooks.on("canvasTearDown", () => {
     detachTokenUiBatcher();
+    detachWallsBatcher();
     restoreCulledVideos();
+    disposeStageFxaaFilter();
   });
 
   Hooks.on("lightingRefresh", () => {
@@ -1633,7 +1880,10 @@ let _lastTokenBarsSig = null;
 export function refreshGpuPerfSettings() {
   applyDisableUiBlur();
   syncVideoTextureCulling();
-  if (isPrimePerfActive()) return;
+  if (isPrimePerfActive()) {
+    syncStageAntiAliasing();
+    return;
+  }
   applyLightingRenderScale();
   const tokenBarsSig = `${PERF_CONFIG.perfEnabled ? 1 : 0}:${PERF_CONFIG.perfTokenUiBatching ? 1 : 0}`;
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfTokenUiBatching) {

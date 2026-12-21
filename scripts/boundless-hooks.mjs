@@ -163,6 +163,7 @@ export function syncPerfConfigFromSettings() {
   PERF_CONFIG.perfWallSprites = wallsIcons;
   PERF_CONFIG.perfControlIconCache = wallsIcons;
   PERF_CONFIG.perfLightingScale = String(read("perfLightingScale", "auto") || "auto");
+  PERF_CONFIG.perfAntiAliasing = String(read("perfAntiAliasing", "auto") || "auto");
   PERF_CONFIG.perfDisableUiBlur = Boolean(read("perfDisableUiBlur", false));
   PERF_CONFIG.perfCpuPerception = cpu;
   PERF_CONFIG.perfDragCoalesce = cpu;
@@ -240,6 +241,20 @@ export function registerBoundlessHooks(controller) {
           full: "BOUNDLESS.Perf.LightingScaleFull",
           balanced: "BOUNDLESS.Perf.LightingScaleBalanced",
           performance: "BOUNDLESS.Perf.LightingScalePerformance"
+        },
+        default: "auto",
+        onChange: onPerfChange
+      });
+      game.settings.register(MODULE_ID, "perfAntiAliasing", {
+        name: "BOUNDLESS.Perf.AntiAliasing",
+        hint: "BOUNDLESS.Perf.AntiAliasingHint",
+        scope: "client",
+        config: true,
+        type: String,
+        choices: {
+          auto: "BOUNDLESS.Perf.AntiAliasingAuto",
+          smaa: "BOUNDLESS.Perf.AntiAliasingSmaa",
+          fxaa: "BOUNDLESS.Perf.AntiAliasingFxaa"
         },
         default: "auto",
         onChange: onPerfChange

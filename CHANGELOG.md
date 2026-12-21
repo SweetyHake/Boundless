@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.4
+
+- Add configurable scene anti-aliasing setting (`perfAntiAliasing`: Auto, SMAA, FXAA) that uses single-pass `PIXI.FXAAFilter` on 2x+ HiDPI displays in Auto mode while keeping native `SMAA` on 1x displays
+- Skip idle `SequencerInterfaceLayer` render passes whose empty `AlphaFilter` graphics triggered unnecessary fullscreen FBO binds and clears each frame
+- Extend 1x HiDPI scaling to `effects.background.lighting`, `CanvasVisionMask`, and `CanvasOcclusionMask`, and switch standard-scene `CanvasDepthMask` to on-demand rendering
+- Add pass-batched `WallsLayer` rendering with inline frustum culling, cull far off-screen `Token.mesh` primary meshes (including per-token filters), throttle micro-pan culling updates, and deduplicate unchanged stationary `TokenLayer#setAllRenderFlags({ refreshState: true })` broadcasts
+- Add `Intl.NumberFormat`, `Localization#getListFormatter`, `Roll.parse` fast-path, and scoped `Actor#getRollData` micro-caches with automatic yielding when `empyrea-api` or `ag-perf-core` is active
+- Improve `Dice So Nice` idle warmup timing and shadow/pipeline compilation, restore mipmap filtering on animated video tokens for smooth edges at all zoom levels, and remove the wall optimizer tool
+
 ## 1.3.3
 
 - Fix `FXMaster 8.5.1` scene-switch freeze without F5 by sanitizing destroyed `GlobalEffectsCompositor` clip-mask references, guarding `GlobalEffectsStackLayer._animate` so `PIXI.Ticker` never stalls, and skipping idle FXMaster frame passes on scenes with no active effects

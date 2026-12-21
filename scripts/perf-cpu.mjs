@@ -3,6 +3,7 @@ import {
   PERF_CONFIG,
   perfStats,
   isAgPerfCoreActive,
+  isEmpyreaApiActive,
   wrapFoundryMethod,
   wrapPathMethod
 } from "./perf-patcher.mjs";
@@ -1061,6 +1062,111 @@ function patchAnimVisionThrottle() {
   return [Boolean(okAnim), Boolean(okInit)];
 }
 
+let _tokenStateSnap = new WeakMap();
+
+function isPureRefreshStateFlags(flags) {
+  if (!flags || typeof flags !== "object" || !flags.refreshState) return false;
+  for (const k in flags) {
+    if (k !== "refreshState" && flags[k]) return false;
+  }
+  return true;
+}
+
+export function applyDedupedTokenStateFlags(layer, flags) {
+  const placeables = layer?.placeables;
+  if (!placeables?.length) return 0;
+  const layerActive = Boolean(layer.active);
+  const highlight = Boolean(layer.highlightObjects);
+  let skipped = 0;
+
+  for (let i = 0; i < placeables.length; i++) {
+    const t = placeables[i];
+    if (!t || t.destroyed || !t.renderFlags) continue;
+
+    const doc = t.document;
+    const isDynamic = Boolean(
+      t.controlled ||
+      t.hover ||
+      t.isPreview ||
+      (t.targeted?.size > 0) ||
+      t.movementAnimationPromise ||
+      (t.animationContexts?.size > 0)
+    );
+
+    if (isDynamic || !t.mesh || t.mesh.destroyed) {
+      _tokenStateSnap.delete(t);
+      t.renderFlags.set(flags);
+      continue;
+    }
+
+    let nextVis;
+    try {
+      nextVis = Boolean(t.isVisible);
+    } catch {
+      _tokenStateSnap.delete(t);
+      t.renderFlags.set(flags);
+      continue;
+    }
+
+    const vis = Boolean(t.visible);
+    const det = t.detectionFilter ?? null;
+    const meshVis = Boolean(t.mesh.visible);
+    const hidden = Boolean(doc?.hidden);
+    const disp = doc?.disposition ?? 0;
+    const alpha = doc?.alpha ?? 1;
+    const locked = Boolean(doc?.locked);
+    const dispName = doc?.displayName ?? 0;
+    const dispBars = doc?.displayBars ?? 0;
+
+    const prev = _tokenStateSnap.get(t);
+    if (
+      prev &&
+      prev.vis === vis &&
+      prev.nextVis === nextVis &&
+      prev.det === det &&
+      prev.meshVis === meshVis &&
+      prev.hidden === hidden &&
+      prev.disp === disp &&
+      prev.alpha === alpha &&
+      prev.locked === locked &&
+      prev.dispName === dispName &&
+      prev.dispBars === dispBars &&
+      prev.layerActive === layerActive &&
+      prev.highlight === highlight
+    ) {
+      skipped++;
+      continue;
+    }
+
+    if (prev) {
+      prev.vis = vis;
+      prev.nextVis = nextVis;
+      prev.det = det;
+      prev.meshVis = meshVis;
+      prev.hidden = hidden;
+      prev.disp = disp;
+      prev.alpha = alpha;
+      prev.locked = locked;
+      prev.dispName = dispName;
+      prev.dispBars = dispBars;
+      prev.layerActive = layerActive;
+      prev.highlight = highlight;
+    } else {
+      _tokenStateSnap.set(t, {
+        vis, nextVis, det, meshVis, hidden, disp, alpha, locked, dispName, dispBars, layerActive, highlight
+      });
+    }
+    t.renderFlags.set(flags);
+  }
+
+  if (skipped > 0) perfStats.tokenStateBroadcastSkipped += skipped;
+  return skipped;
+}
+
+export function resetTokenStateSnapForTests() {
+  _tokenStateSnap = new WeakMap();
+}
+
 function patchRenderFlagsAndVisibilityDiff() {
   const okRF = wrapFoundryMethod("RenderFlags", "set", function (wrapped, changes) {
     if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && changes && typeof changes === "object") {
@@ -1089,7 +1195,20 @@ function patchRenderFlagsAndVisibilityDiff() {
     return res;
   }, { key: "cpu:restrictVisibilityDiff", type: "WRAPPER", perfMode: "FAST" });
 
-  return [Boolean(okRF), Boolean(okRV)];
+  const okSetAll = wrapFoundryMethod("PlaceablesLayer", "setAllRenderFlags", function (wrapped, flags) {
+    if (
+      PERF_CONFIG.perfEnabled &&
+      PERF_CONFIG.perfCpuPerception &&
+      this === globalThis.canvas?.tokens &&
+      isPureRefreshStateFlags(flags)
+    ) {
+      applyDedupedTokenStateFlags(this, flags);
+      return;
+    }
+    return wrapped(flags);
+  }, { key: "cpu:tokenStateBroadcastDedup", type: "MIXED", perfMode: "FAST" });
+
+  return [Boolean(okRF), Boolean(okRV), Boolean(okSetAll)];
 }
 
 function patchCellVisibilityAndSweeps() {
@@ -1208,6 +1327,7 @@ export function resetCpuCaches({ flushPending = false } = {}) {
   clearEnrichCache();
   _cellVisCache.clear();
   _cellFogCache.clear();
+  _tokenStateSnap = new WeakMap();
   clearAnimFlushTimers();
   _measureCaches = new WeakMap();
   _fogGuardSnap.clear();
@@ -1524,6 +1644,197 @@ export function _resetHealthEstimatePatchForTests() {
   _healthEstimatePatched = false;
 }
 
+// ---------------------------------------------------------------------------
+// 7. Actor / Roll / Intl Micro-Caches (yields to empyrea-api when active)
+// ---------------------------------------------------------------------------
+
+const INT_FORMULA_RE = /^\d+$/;
+const MAX_NUMBER_FORMAT_CACHE = 128;
+const MAX_LIST_FORMAT_CACHE = 32;
+const _finalPhaseRollData = new WeakMap();
+let _actorMicroCachesPatched = false;
+
+function isSimpleRollDataOptions(options) {
+  if (options === undefined || options === null) return true;
+  if (typeof options !== "object") return false;
+  for (const key in options) {
+    if (key !== "deterministic") return false;
+  }
+  return true;
+}
+
+function buildNumberFormatKey(locales, options) {
+  let locKey = "";
+  if (typeof locales === "string") {
+    locKey = locales;
+  } else if (Array.isArray(locales)) {
+    for (let i = 0; i < locales.length; i++) {
+      if (typeof locales[i] !== "string") return null;
+    }
+    locKey = locales.join(",");
+  } else if (locales !== undefined) {
+    return null;
+  }
+  if (options === undefined) return locKey;
+  if (options === null || typeof options !== "object" || Object.getPrototypeOf(options) !== Object.prototype) {
+    return null;
+  }
+  const keys = Object.keys(options);
+  if (keys.length === 0) return locKey;
+  keys.sort();
+  let optKey = "";
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const v = options[k];
+    const t = typeof v;
+    if (v !== undefined && v !== null && t !== "string" && t !== "number" && t !== "boolean") return null;
+    if (v !== undefined) optKey += `|${JSON.stringify(k)}=${t}:${JSON.stringify(v)}`;
+  }
+  return `${locKey}${optKey}`;
+}
+
+function installIntlNumberFormatCache() {
+  const OrigNumberFormat = globalThis.Intl?.NumberFormat;
+  if (typeof OrigNumberFormat !== "function" || OrigNumberFormat._empyreaCached || OrigNumberFormat._blCached) return;
+  const cache = new Map();
+  const CachedNumberFormat = function NumberFormat(locales, options) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
+      return new OrigNumberFormat(locales, options);
+    }
+    const key = buildNumberFormatKey(locales, options);
+    if (key !== null) {
+      let inst = cache.get(key);
+      if (inst) return inst;
+      inst = new OrigNumberFormat(locales, options);
+      if (cache.size >= MAX_NUMBER_FORMAT_CACHE) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      cache.set(key, inst);
+      return inst;
+    }
+    return new OrigNumberFormat(locales, options);
+  };
+  CachedNumberFormat.prototype = OrigNumberFormat.prototype;
+  if (typeof OrigNumberFormat.supportedLocalesOf === "function") {
+    CachedNumberFormat.supportedLocalesOf = OrigNumberFormat.supportedLocalesOf.bind(OrigNumberFormat);
+  }
+  CachedNumberFormat._blCached = true;
+  globalThis.Intl.NumberFormat = CachedNumberFormat;
+}
+
+export function patchActorAndRollMicroCaches() {
+  if (_actorMicroCachesPatched) return true;
+  if (isEmpyreaApiActive()) return false;
+
+  installIntlNumberFormatCache();
+  let any = false;
+
+  if (typeof globalThis.foundry?.helpers?.Localization?.prototype?.getListFormatter === "function") {
+    const listCache = new Map();
+    const h = wrapPathMethod(
+      "foundry.helpers.Localization.prototype.getListFormatter",
+      function (wrapped, opts = {}) {
+        if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return wrapped(opts);
+        const { style = "long", type = "conjunction" } = opts || {};
+        const key = `${String(this?.lang ?? "")}|${style}|${type}`;
+        let fmt = listCache.get(key);
+        if (fmt) return fmt;
+        fmt = wrapped({ style, type });
+        if (fmt) {
+          if (listCache.size >= MAX_LIST_FORMAT_CACHE) {
+            const oldest = listCache.keys().next().value;
+            if (oldest !== undefined) listCache.delete(oldest);
+          }
+          listCache.set(key, fmt);
+        }
+        return fmt;
+      },
+      { key: "cpu:listFormatterCache", type: "MIXED", perfMode: "FAST" }
+    );
+    if (h) any = true;
+  }
+
+  if (
+    typeof globalThis.foundry?.dice?.Roll?.parse === "function" &&
+    typeof globalThis.foundry?.dice?.terms?.NumericTerm === "function"
+  ) {
+    const NumericTerm = globalThis.foundry.dice.terms.NumericTerm;
+    const h = wrapPathMethod(
+      "foundry.dice.Roll.parse",
+      function (wrapped, formula, data) {
+        if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && typeof formula === "string") {
+          if (formula.length === 0) {
+            perfStats.rollParseFastHits++;
+            return [];
+          }
+          if (INT_FORMULA_RE.test(formula)) {
+            perfStats.rollParseFastHits++;
+            return [new NumericTerm({ number: Number(formula), options: { flavor: null } })];
+          }
+        }
+        return wrapped(formula, data);
+      },
+      { key: "cpu:rollParseFastPath", type: "MIXED", perfMode: "FAST" }
+    );
+    if (h) any = true;
+  }
+
+  const actorProto = globalThis.CONFIG?.Actor?.documentClass?.prototype;
+  if (typeof actorProto?.applyActiveEffects === "function" && typeof actorProto?.getRollData === "function") {
+    const hApply = wrapPathMethod(
+      "CONFIG.Actor.documentClass.prototype.applyActiveEffects",
+      function (wrapped, phase, ...args) {
+        if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception || phase !== "final") {
+          return wrapped(phase, ...args);
+        }
+        let entry = _finalPhaseRollData.get(this);
+        if (!entry) {
+          entry = { depth: 0, det: null, raw: null };
+          _finalPhaseRollData.set(this, entry);
+        }
+        entry.depth++;
+        try {
+          return wrapped(phase, ...args);
+        } finally {
+          entry.depth--;
+          if (entry.depth <= 0) _finalPhaseRollData.delete(this);
+        }
+      },
+      { key: "cpu:actorApplyFinalScope", type: "WRAPPER", perfMode: "FAST" }
+    );
+    const hRollData = wrapPathMethod(
+      "CONFIG.Actor.documentClass.prototype.getRollData",
+      function (wrapped, options, ...rest) {
+        if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return wrapped(options, ...rest);
+        const entry = rest.length === 0 ? _finalPhaseRollData.get(this) : undefined;
+        if (!entry || entry.depth <= 0 || !isSimpleRollDataOptions(options)) {
+          return wrapped(options, ...rest);
+        }
+        const slot = options?.deterministic ? "det" : "raw";
+        let cached = entry[slot];
+        if (!cached) {
+          cached = wrapped(options);
+          if (cached && typeof cached === "object") entry[slot] = cached;
+          else return cached;
+        } else {
+          perfStats.actorRollDataHits++;
+        }
+        return { ...cached };
+      },
+      { key: "cpu:actorFinalRollDataCache", type: "MIXED", perfMode: "FAST" }
+    );
+    if (hApply && hRollData) any = true;
+  }
+
+  _actorMicroCachesPatched = any;
+  return any;
+}
+
+export function _resetActorMicroCachesForTests() {
+  _actorMicroCachesPatched = false;
+}
+
 export function installCpuPerfEngine() {
   if (_cpuInstalled) return;
   _cpuInstalled = true;
@@ -1537,6 +1848,11 @@ export function installCpuPerfEngine() {
   }
   if (!patchFxMaster() && typeof globalThis.Hooks?.once === "function") {
     Hooks.once("ready", () => { patchFxMaster(); });
+  }
+  if (!isEmpyreaApiActive() && !isAgPerfCoreActive()) {
+    if (!patchActorAndRollMicroCaches() && typeof globalThis.Hooks?.once === "function") {
+      Hooks.once("ready", () => { patchActorAndRollMicroCaches(); });
+    }
   }
   for (const h of ["createWall", "updateWall", "deleteWall", "createRegion", "updateRegion", "deleteRegion", "createRegionBehavior", "updateRegionBehavior", "deleteRegionBehavior", "updateScene", "updateLevel"]) {
     Hooks.on(h, () => { _geometryVer++; });

@@ -21,6 +21,8 @@ let _dsnWarmupTimer = null;
 let _dsnWarmupGen = 0;
 const _dsnWarmedKeys = new Set();
 let _hasStandardCulling = false;
+let _lastCullCam = null;
+let _panCullTrailingTimer = null;
 
 function isStandardSceneActive() {
   if (!globalThis.canvas?.ready || !globalThis.canvas?.scene) return false;
@@ -115,6 +117,7 @@ export function restoreAllStandardCulling() {
   if (!_hasStandardCulling) return;
   _hasStandardCulling = false;
   for (const tile of c.tiles?.placeables ?? []) restoreStdCull(tile.mesh);
+  for (const tok of c.tokens?.placeables ?? []) restoreStdCull(tok.mesh);
   for (const al of c.lighting?.placeables ?? []) restoreStdCull(al.controls ?? al.controlIcon);
   for (const as of c.sounds?.placeables ?? []) restoreStdCull(as.controls ?? as.controlIcon);
   for (const note of c.notes?.placeables ?? []) restoreStdCull(note.controlIcon ?? note.controls);
@@ -130,6 +133,42 @@ export function restoreAllStandardCulling() {
     if (ds) ds._blStdCulled = false;
     restoreStdCull(ds.layers?.darkness?.mesh);
   }
+  restoreStandardDepthMaskAutoRender();
+}
+
+export function syncStandardDepthMaskOnDemand() {
+  const dm = globalThis.canvas?.masks?.depth;
+  if (!dm || dm.destroyed) return false;
+  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling || !isStandardSceneActive()) {
+    restoreStandardDepthMaskAutoRender();
+    return false;
+  }
+  if (dm._blStdOrigAutoRender === undefined) {
+    dm._blStdOrigAutoRender = Boolean(dm.autoRender);
+  }
+  if (dm.autoRender !== false) {
+    dm.autoRender = false;
+    dm.renderDirty = true;
+  }
+  return true;
+}
+
+export function restoreStandardDepthMaskAutoRender() {
+  const dm = globalThis.canvas?.masks?.depth;
+  if (!dm || dm.destroyed || dm._blStdOrigAutoRender === undefined) return false;
+  dm.autoRender = dm._blStdOrigAutoRender;
+  dm.renderDirty = true;
+  delete dm._blStdOrigAutoRender;
+  return true;
+}
+
+export function markStandardDepthMaskDirty() {
+  const dm = globalThis.canvas?.masks?.depth;
+  if (!dm || dm.destroyed || dm._blStdOrigAutoRender === undefined) return false;
+  if (!isStandardSceneActive()) return false;
+  dm.renderDirty = true;
+  perfStats.depthMaskMarkedDirty++;
+  return true;
 }
 
 export function updateStandardSceneCulling() {
@@ -141,10 +180,16 @@ export function updateStandardSceneCulling() {
   _hasStandardCulling = true;
 
   const c = globalThis.canvas;
+  const pivot = c.stage?.pivot;
+  const scale = Number(c.stage?.scale?.x) || 1;
+  if (pivot && Number.isFinite(pivot.x) && Number.isFinite(pivot.y)) {
+    _lastCullCam = { x: pivot.x, y: pivot.y, scale };
+  }
   const vp = computeExpandedViewport(c.stage, c.app?.renderer?.screen, 0.45, 420);
   if (!vp) return;
 
   let culledTiles = 0;
+  let culledTokenMeshes = 0;
   let culledLights = 0;
   let culledSounds = 0;
 
@@ -185,6 +230,44 @@ export function updateStandardSceneCulling() {
     }
   } else {
     for (let i = 0; i < tiles.length; i++) restoreStdCull(tiles[i].mesh);
+  }
+
+  // Off-screen Token primary meshes (also skips expensive per-token mesh filters like CorpseHolesFilter)
+  const tokens = c.tokens?.placeables ?? [];
+  const tokensHi = Boolean(c.tokens?.highlightObjects);
+  let shouldCullTokens = tokens.length >= 4;
+  if (!shouldCullTokens) {
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i]?.mesh?.filters?.length) { shouldCullTokens = true; break; }
+    }
+  }
+  if (shouldCullTokens) {
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      const mesh = tok?.mesh;
+      if (!mesh || mesh.destroyed) continue;
+      if (
+        tokensHi ||
+        tok.controlled ||
+        tok.hover ||
+        tok.isPreview ||
+        tok.movementAnimationPromise ||
+        (tok.animationContexts?.size > 0)
+      ) {
+        restoreStdCull(mesh);
+        continue;
+      }
+      const w = Number(tok.w ?? tok.bounds?.width ?? 100) || 100;
+      const h = Number(tok.h ?? tok.bounds?.height ?? 100) || 100;
+      const x0 = Number(tok.bounds?.x ?? tok.x ?? tok.document?.x ?? 0);
+      const y0 = Number(tok.bounds?.y ?? tok.y ?? tok.document?.y ?? 0);
+      // Generous pad for 2x Dynamic Token Ring pop-out scale & shader padding
+      const pad = Math.max(w, h) * 0.85;
+      const inView = rectsIntersect(x0 - pad, y0 - pad, x0 + w + pad, y0 + h + pad, vp);
+      if (applyStdCull(mesh, inView)) culledTokenMeshes++;
+    }
+  } else {
+    for (let i = 0; i < tokens.length; i++) restoreStdCull(tokens[i]?.mesh);
   }
 
   // Light control icons
@@ -268,11 +351,12 @@ export function updateStandardSceneCulling() {
     for (let i = 0; i < doors.length; i++) restoreStdCull(doors[i]);
   }
 
-  // WallsLayer frustum culling
+  // WallsLayer frustum culling (tight margin so off-screen walls don't flood the walls layer)
   const walls = c.walls?.placeables ?? [];
   const wallsVisible = c.walls?.objects?.visible !== false && c.walls?.visible !== false;
   const wallsHi = Boolean(c.walls?.highlightObjects);
-  if (wallsVisible && walls.length >= 100) {
+  if (wallsVisible && walls.length >= 60) {
+    const wallVp = computeExpandedViewport(c.stage, c.app?.renderer?.screen, 0.08, 60) ?? vp;
     for (let i = 0; i < walls.length; i++) {
       const w = walls[i];
       if (!w || w.destroyed) continue;
@@ -286,15 +370,17 @@ export function updateStandardSceneCulling() {
       const maxX = coords[0] > coords[2] ? coords[0] : coords[2];
       const minY = coords[1] < coords[3] ? coords[1] : coords[3];
       const maxY = coords[1] > coords[3] ? coords[1] : coords[3];
-      applyStdCull(w, rectsIntersect(minX, minY, maxX, maxY, vp));
+      applyStdCull(w, rectsIntersect(minX, minY, maxX, maxY, wallVp));
     }
   } else if (wallsVisible) {
     for (let i = 0; i < walls.length; i++) restoreStdCull(walls[i]);
   }
 
   const culledLightMeshes = updateStandardLightMeshCulling();
+  syncStandardDepthMaskOnDemand();
 
   perfStats.autoCulledTiles = culledTiles;
+  perfStats.autoCulledTokenMeshes = culledTokenMeshes;
   perfStats.autoCulledLights = culledLights;
   perfStats.autoCulledLightMeshes = culledLightMeshes;
   perfStats.autoCulledDoors = culledDoors;
@@ -406,6 +492,34 @@ export function patchLightSourceAnimate() {
 
 export function _resetLightAnimatePatchForTests() {
   _lightAnimPatched = false;
+}
+
+export function shouldRunPanStandardCulling(stage, lastCam, minMovePx = 140, minScaleDelta = 0.06) {
+  if (!lastCam) return true;
+  const px = Number(stage?.pivot?.x);
+  const py = Number(stage?.pivot?.y);
+  const sc = Number(stage?.scale?.x) || 1;
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return true;
+  const dx = px - lastCam.x;
+  const dy = py - lastCam.y;
+  if ((dx * dx + dy * dy) >= minMovePx * minMovePx) return true;
+  const prevSc = lastCam.scale > 0 ? lastCam.scale : 1;
+  return Math.abs(sc - prevSc) / prevSc >= minScaleDelta;
+}
+
+function scheduleStandardCullingOnPan() {
+  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
+  const stage = globalThis.canvas?.stage;
+  if (shouldRunPanStandardCulling(stage, _lastCullCam)) {
+    if (_panCullTrailingTimer) { clearTimeout(_panCullTrailingTimer); _panCullTrailingTimer = null; }
+    scheduleStandardCulling(true);
+    return;
+  }
+  if (_panCullTrailingTimer) clearTimeout(_panCullTrailingTimer);
+  _panCullTrailingTimer = setTimeout(() => {
+    _panCullTrailingTimer = null;
+    if (isStandardSceneActive()) scheduleStandardCulling(false);
+  }, 140);
 }
 
 function scheduleStandardCulling(immediateFrame = false) {
@@ -692,6 +806,8 @@ export function cancelAutoPerfTimers() {
   if (_vramTimer) { clearTimeout(_vramTimer); _vramTimer = null; }
   if (_prewarmTimer) { clearTimeout(_prewarmTimer); _prewarmTimer = null; }
   if (_dsnWarmupTimer) { clearTimeout(_dsnWarmupTimer); _dsnWarmupTimer = null; }
+  if (_panCullTrailingTimer) { clearTimeout(_panCullTrailingTimer); _panCullTrailingTimer = null; }
+  _lastCullCam = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -756,10 +872,11 @@ export async function runDiceSoNiceWarmupStep(gen = _dsnWarmupGen, delayBetweenM
   let warmed = 0;
   const scene = diceScene?.scene ?? box?.scene ?? null;
   const camera = diceScene?.camera ?? box?.camera ?? null;
-  let shaderCompiled = false;
+  let pipelineWarmed = false;
 
   for (let aIdx = 0; aIdx < appearances.length; aIdx++) {
     const { app, sig } = appearances[aIdx];
+    let compiledThisSkin = false;
     for (let i = 0; i < DSN_WARMUP_DICE_TYPES.length; i++) {
       if (gen !== _dsnWarmupGen || !PERF_CONFIG.perfEnabled) return warmed;
       const dieType = DSN_WARMUP_DICE_TYPES[i];
@@ -781,13 +898,27 @@ export async function runDiceSoNiceWarmupStep(gen = _dsnWarmupGen, delayBetweenM
         if (mesh) {
           warmed++;
           perfStats.dsnDiceWarmed++;
-          if (!shaderCompiled && renderer && camera && scene) {
-            shaderCompiled = true;
+          const shadows = Boolean(factory.shadows);
+          mesh.castShadow = shadows;
+          mesh.receiveShadow = shadows;
+          if (!compiledThisSkin && renderer && camera && scene) {
+            compiledThisSkin = true;
             if (typeof renderer.compileAsync === "function") {
               await renderer.compileAsync(mesh, camera, scene).catch(() => {});
             } else if (typeof renderer.compile === "function") {
               renderer.compile(mesh, camera, scene);
             }
+          }
+          if (!pipelineWarmed && !box.isVisible && !box.rolling && !box.running && renderer && camera && scene) {
+            pipelineWarmed = true;
+            try {
+              if (typeof diceScene?.render === "function") {
+                diceScene.render();
+              } else if (typeof renderer.render === "function") {
+                renderer.render(scene, camera);
+              }
+              renderer.clear?.();
+            } catch {}
           }
         }
       } catch {
@@ -802,18 +933,25 @@ export async function runDiceSoNiceWarmupStep(gen = _dsnWarmupGen, delayBetweenM
   return warmed;
 }
 
-export function scheduleDiceSoNiceWarmup(initialDelayMs = 3500) {
+export function scheduleDiceSoNiceWarmup(initialDelayMs = 3500, retryOnMissingBox = true) {
   if (_dsnWarmupTimer) { clearTimeout(_dsnWarmupTimer); _dsnWarmupTimer = null; }
   _dsnWarmupGen++;
   const gen = _dsnWarmupGen;
   if (!PERF_CONFIG.perfEnabled) return;
   const profile = _controllerRef?.texMgr?.effectiveProfile ?? _controllerRef?.texMgr?.vramProfile ?? _controllerRef?.vramProfile;
   if (profile === "low") return;
-  if (!globalThis.game?.dice3d?.box) return;
+  const hasDsn = Boolean(globalThis.game?.dice3d || globalThis.game?.modules?.get?.("dice-so-nice")?.active);
+  if (!hasDsn) return;
 
   _dsnWarmupTimer = setTimeout(() => {
     _dsnWarmupTimer = null;
     if (gen !== _dsnWarmupGen || !PERF_CONFIG.perfEnabled) return;
+    const box = globalThis.game?.dice3d?.box;
+    const scopedCache = (box?.diceScene?.renderer ?? box?.renderer)?.scopedTextureCache;
+    if (!box || !scopedCache) {
+      if (retryOnMissingBox) scheduleDiceSoNiceWarmup(3000, false);
+      return;
+    }
     runDiceSoNiceWarmupStep(gen).catch(() => {});
   }, initialDelayMs);
 }
@@ -851,14 +989,36 @@ export function installAutoPerfEngine(controller) {
     scheduleDiceSoNiceWarmup();
   });
 
+  Hooks.on("diceSoNiceReady", () => {
+    scheduleDiceSoNiceWarmup(1800, true);
+  });
+
   Hooks.on("canvasPan", () => {
     if (!isStandardSceneActive()) return;
-    scheduleStandardCulling(true);
+    markStandardDepthMaskDirty();
+    scheduleStandardCullingOnPan();
   });
 
   Hooks.on("canvasResize", () => {
     if (!isStandardSceneActive()) return;
+    markStandardDepthMaskDirty();
     scheduleStandardCulling(true);
+  });
+
+  for (const h of [
+    "refreshToken", "createToken", "deleteToken",
+    "visibilityRefresh", "sightRefresh",
+    "createRegion", "updateRegion", "deleteRegion",
+    "updateScene", "updateLevel"
+  ]) {
+    Hooks.on(h, (obj) => {
+      if (h === "createToken" && obj?.object?.mesh) restoreStdCull(obj.object.mesh);
+      markStandardDepthMaskDirty();
+    });
+  }
+
+  Hooks.on("controlToken", (tok, controlled) => {
+    if (controlled && tok?.mesh) restoreStdCull(tok.mesh);
   });
 
   for (const h of [
@@ -876,11 +1036,14 @@ export function installAutoPerfEngine(controller) {
     "activateWallsLayer", "activateLightingLayer", "activateSoundsLayer", "activateNotesLayer", "activateTilesLayer"
   ]) {
     Hooks.on(h, () => {
-      if (isStandardSceneActive()) scheduleStandardCulling(true);
+      if (isStandardSceneActive()) {
+        markStandardDepthMaskDirty();
+        scheduleStandardCulling(true);
+      }
     });
   }
 
-  for (const h of ["hoverTile", "hoverAmbientLight", "hoverAmbientSound", "hoverNote", "hoverWall"]) {
+  for (const h of ["hoverTile", "hoverToken", "hoverAmbientLight", "hoverAmbientSound", "hoverNote", "hoverWall"]) {
     Hooks.on(h, (obj, hovered) => {
       if (!hovered || !obj || obj.destroyed || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling || !isStandardSceneActive()) return;
       restoreStdCull(obj.mesh);
@@ -890,11 +1053,19 @@ export function installAutoPerfEngine(controller) {
   }
 
   Hooks.on("lightingRefresh", () => {
-    if (isStandardSceneActive()) scheduleLightMeshCulling();
+    if (isStandardSceneActive()) {
+      markStandardDepthMaskDirty();
+      scheduleLightMeshCulling();
+    }
   });
 
   Hooks.on("updateToken", (doc, changes) => {
     if (!isStandardSceneActive()) return;
+    markStandardDepthMaskDirty();
+    if (changes && ("x" in changes || "y" in changes || "width" in changes || "height" in changes || "level" in changes || "hidden" in changes)) {
+      restoreStdCull(doc?.object?.mesh);
+      scheduleStandardCulling(false);
+    }
     if ((globalThis.canvas?.effects?.lightSources?.size ?? 0) < 4 && (globalThis.canvas?.effects?.darknessSources?.size ?? 0) < 4) return;
     if (changes && ("light" in changes || ((doc?.object?.light?.active || doc?.light?.negative) && ("x" in changes || "y" in changes || "level" in changes)))) {
       scheduleLightMeshCulling();
@@ -902,6 +1073,7 @@ export function installAutoPerfEngine(controller) {
   });
 
   Hooks.on("canvasTearDown", () => {
+    restoreStandardDepthMaskAutoRender();
     cancelAutoPerfTimers();
     _hasStandardCulling = false;
   });

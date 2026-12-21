@@ -40,6 +40,7 @@ export const PERF_CONFIG = {
   perfWallSprites: true,
   perfControlIconCache: true,
   perfLightingScale: "auto", // "auto" | "full" | "balanced" | "performance"
+  perfAntiAliasing: "auto", // "auto" | "smaa" | "fxaa"
   perfDisableUiBlur: false,
   perfVideoCulling: true,
 
@@ -81,10 +82,12 @@ export const perfStats = {
   tokenBarsCached: 0,
   tokenEffectsCached: 0,
   wallSpritesUpdated: 0,
+  wallsBatchedFrames: 0,
+  wallsCulledRender: 0,
+  sequencerEmptySkipped: 0,
   controlIconsBatched: 0,
   videoPaused: 0,
   videoResumed: 0,
-  videoMipmapsDisabled: 0,
 
   // CPU
   fogCommitted: 0,
@@ -103,6 +106,7 @@ export const perfStats = {
   visPointsHits: 0,
   visPointsMisses: 0,
   visibilityDiffSkipped: 0,
+  tokenStateBroadcastSkipped: 0,
   animSourcesRun: 0,
   animSourcesSkipped: 0,
   animSourcesFlushed: 0,
@@ -123,6 +127,8 @@ export const perfStats = {
   healthEstimateSkipped: 0,
   fxmasterSkipped: 0,
   fxmasterCrashPrevented: 0,
+  rollParseFastHits: 0,
+  actorRollDataHits: 0,
 
   // UI & Sheets & Chat & Uploads
   sheetRendersMerged: 0,
@@ -134,6 +140,7 @@ export const perfStats = {
 
   // Auto-optimizer (standard scenes)
   autoCulledTiles: 0,
+  autoCulledTokenMeshes: 0,
   autoCulledLights: 0,
   autoCulledLightMeshes: 0,
   autoCulledLightAnims: 0,
@@ -142,7 +149,8 @@ export const perfStats = {
   vramTexturesDisposed: 0,
   vramBytesFreed: 0,
   standardLevelsPrewarmed: 0,
-  dsnDiceWarmed: 0
+  dsnDiceWarmed: 0,
+  depthMaskMarkedDirty: 0
 };
 
 export function resetPerfStats() {
@@ -155,6 +163,10 @@ export function isPrimePerfActive() {
 
 export function isAgPerfCoreActive() {
   return Boolean(globalThis.game?.modules?.get?.("ag-perf-core")?.active);
+}
+
+export function isEmpyreaApiActive() {
+  return Boolean(globalThis.game?.modules?.get?.("empyrea-api")?.active);
 }
 
 export function isAgPerfCoreIdleFpsActive() {

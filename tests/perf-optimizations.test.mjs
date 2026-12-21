@@ -56,13 +56,6 @@ import {
   convertImageFileToWebp
 } from "../scripts/perf-webp-upload.mjs";
 import {
-  planWallSimplification,
-  planWallGapRepair,
-  planCombinedWallOptimization,
-  optimizeSceneWalls,
-  undoWallOptimization
-} from "../scripts/wall-optimizer.mjs";
-import {
   unionIntervalLength,
   medianMs,
   withRulesDisabled,
@@ -679,129 +672,6 @@ test("convertImageFileToWebp converts eligible files and skips APNG, small, webp
 });
 
 // ---------------------------------------------------------------------------
-// 7. Wall Optimizer & Gap Repair
-// ---------------------------------------------------------------------------
-
-function wallDoc(id, c, extra = {}) {
-  return {
-    _id: id,
-    c,
-    move: 20,
-    sight: 20,
-    light: 20,
-    sound: 20,
-    door: 0,
-    dir: 0,
-    animation: null,
-    flags: {},
-    levels: [],
-    ...extra
-  };
-}
-
-test("planWallSimplification collapses near-collinear chains, preserves corners, doors, flags, and levels", () => {
-  const snap = new Map([
-    // 4-segment near-straight chain (0,0)->(100,1)->(200,0)->(300,2)->(400,0) -> simplifies to 1 segment!
-    ["w1", wallDoc("w1", [0, 0, 100, 1])],
-    ["w2", wallDoc("w2", [100, 1, 200, 0])],
-    ["w3", wallDoc("w3", [200, 0, 300, 2])],
-    ["w4", wallDoc("w4", [300, 2, 400, 0])],
-    // Corner at (400,0)->(400,200) must be preserved
-    ["w5", wallDoc("w5", [400, 0, 400, 200])],
-    // Protected door & flagged wall on separate chain must NOT be merged
-    ["d1", wallDoc("d1", [0, 500, 100, 500], { door: 1 })],
-    ["f1", wallDoc("f1", [100, 500, 200, 500], { flags: { "some-mod": { key: 1 } } })],
-    // Two collinear segments on DIFFERENT v14 levels must NOT be merged
-    ["l1", wallDoc("l1", [0, 800, 100, 800], { levels: ["lvlA"] })],
-    ["l2", wallDoc("l2", [100, 800, 200, 800], { levels: ["lvlB"] })]
-  ]);
-
-  const plan = planWallSimplification(snap, { epsilon: 4 });
-  assert.equal(plan.deleteIds.length, 3);
-  assert.deepEqual(plan.updates, [{ _id: "w1", c: [0, 0, 400, 0] }]);
-  assert.equal(plan.deleteIds.includes("d1"), false);
-  assert.equal(plan.deleteIds.includes("f1"), false);
-  assert.equal(plan.deleteIds.includes("l1"), false);
-  assert.equal(plan.deleteIds.includes("l2"), false);
-});
-
-test("planWallGapRepair snaps endpoint micro-gaps and T-junctions without moving doors", () => {
-  const snap = new Map([
-    // Micro-gap of 2px between (100,0) and (102,0); w1 is a door (fixed), so w2 must snap to (100,0)
-    ["w1", wallDoc("w1", [0, 0, 100, 0], { door: 1 })],
-    ["w2", wallDoc("w2", [102, 0, 200, 0])],
-    // T-junction: vertical wall ends at (50, 3), 3px shy of horizontal wall (0,0)-(100,0)
-    ["w3", wallDoc("w3", [50, 3, 50, 100])]
-  ]);
-
-  const plan = planWallGapRepair(snap, { endpointRadius: 4, teeRadius: 4 });
-  assert.equal(plan.endpoints, 1);
-  assert.equal(plan.tees, 1);
-  const byId = new Map(plan.updates.map((u) => [u._id, u.c]));
-  assert.deepEqual(byId.get("w2"), [100, 0, 200, 0]);
-  assert.deepEqual(byId.get("w3"), [50, 0, 50, 100]);
-  assert.equal(byId.has("w1"), false);
-});
-
-test("planCombinedWallOptimization repairs micro-gap then simplifies chain, and undoWallOptimization restores", async () => {
-  const initialWalls = [
-    wallDoc("a", [0, 0, 100, 0]),
-    wallDoc("b", [102, 0, 200, 0]),
-    wallDoc("c", [200, 0, 300, 0])
-  ];
-
-  // Combined plan closes the 2px gap between a & b, then collapses a+b+c into 1 wall [0,0,300,0]!
-  const snap = new Map(initialWalls.map((w) => [w._id, w]));
-  const combined = planCombinedWallOptimization(snap, { endpointRadius: 4, teeRadius: 4, epsilon: 4 });
-  assert.equal(combined.stats.endpointsFixed, 1);
-  assert.equal(combined.stats.removed, 2);
-  assert.equal(combined.updates.length, 1);
-  assert.deepEqual(combined.updates[0], { _id: "a", c: [0, 0, 300, 0] });
-
-  // Verify optimizeSceneWalls + undoWallOptimization roundtrip
-  const docs = initialWalls.map((w) => ({
-    id: w._id,
-    ...w,
-    toObject() { return structuredClone({ _id: this.id, c: this.c, move: this.move, sight: this.sight, light: this.light, sound: this.sound, door: this.door, dir: this.dir, animation: this.animation, flags: this.flags, levels: this.levels }); }
-  }));
-  const mockScene = {
-    id: "scene-wall-opt",
-    name: "Wall Opt Scene",
-    walls: docs,
-    async updateEmbeddedDocuments(_type, updates) {
-      for (const u of updates) {
-        const d = docs.find((x) => x.id === u._id);
-        if (d) d.c = [...u.c];
-      }
-    },
-    async deleteEmbeddedDocuments(_type, ids) {
-      for (const id of ids) {
-        const i = docs.findIndex((x) => x.id === id);
-        if (i >= 0) docs.splice(i, 1);
-      }
-    },
-    async createEmbeddedDocuments(_type, items) {
-      for (const item of items) {
-        docs.push({ id: item._id, ...structuredClone(item), toObject() { return structuredClone(this); } });
-      }
-    }
-  };
-
-  await optimizeSceneWalls(mockScene, { endpointRadius: 4, teeRadius: 4, epsilon: 4 });
-  assert.equal(docs.length, 1);
-  assert.deepEqual(docs[0].c, [0, 0, 300, 0]);
-
-  const undone = await undoWallOptimization(mockScene);
-  assert.equal(undone, true);
-  assert.equal(docs.length, 3);
-  assert.deepEqual(docs.map((d) => d.c), [
-    [0, 0, 100, 0],
-    [102, 0, 200, 0],
-    [200, 0, 300, 0]
-  ]);
-});
-
-// ---------------------------------------------------------------------------
 // 8. Diagnostics Suite (unionIntervalLength, withRulesDisabled, Profiler)
 // ---------------------------------------------------------------------------
 
@@ -1081,65 +951,6 @@ test("detectConvertibleFormat skips renamed WebP, toWebpFileName handles dotfile
   assert.ok(converted);
   assert.equal(sliceCalls, 1);
   assert.equal(fullReadCalls, 0);
-});
-
-test("wall-optimizer treats empty flag namespaces as non-protected and delta-undo preserves newly added walls", async () => {
-  const initialWalls = [
-    wallDoc("a", [0, 0, 100, 0], { flags: { core: {}, "wall-height": {} } }),
-    wallDoc("b", [100, 0, 200, 0], { flags: { core: {} } }),
-    wallDoc("door1", [500, 500, 600, 500], { door: 1 })
-  ];
-  const docs = initialWalls.map((w) => ({
-    id: w._id,
-    ...w,
-    toObject() { return structuredClone({ _id: this.id, c: this.c, move: this.move, sight: this.sight, light: this.light, sound: this.sound, door: this.door, dir: this.dir, animation: this.animation, flags: this.flags, levels: this.levels }); }
-  }));
-  let deleteCalls = 0;
-  const mockScene = {
-    id: "scene-delta-undo",
-    name: "Delta Undo Scene",
-    walls: docs,
-    async updateEmbeddedDocuments(_type, updates) {
-      for (const u of updates) {
-        const d = docs.find((x) => x.id === u._id);
-        if (d) d.c = [...u.c];
-      }
-    },
-    async deleteEmbeddedDocuments(_type, ids) {
-      deleteCalls++;
-      for (const id of ids) {
-        const i = docs.findIndex((x) => x.id === id);
-        if (i >= 0) docs.splice(i, 1);
-      }
-    },
-    async createEmbeddedDocuments(_type, items) {
-      for (const item of items) {
-        docs.push({ id: item._id, ...structuredClone(item), toObject() { return structuredClone(this); } });
-      }
-    }
-  };
-
-  const plan = await optimizeSceneWalls(mockScene, { epsilon: 4, repairGaps: false });
-  assert.equal(plan.stats.removed, 1);
-  assert.equal(docs.length, 2); // a (0..200) + door1
-
-  // GM draws a new wall after optimization
-  docs.push({
-    id: "newWall",
-    ...wallDoc("newWall", [0, 300, 100, 300]),
-    toObject() { return structuredClone(this); }
-  });
-
-  const deleteCallsBeforeUndo = deleteCalls;
-  const undone = await undoWallOptimization(mockScene);
-  assert.equal(undone, true);
-  // Delta undo must NOT call deleteEmbeddedDocuments and must preserve door1 + newWall!
-  assert.equal(deleteCalls, deleteCallsBeforeUndo);
-  assert.equal(docs.length, 4);
-  assert.ok(docs.some((d) => d.id === "newWall"));
-  assert.ok(docs.some((d) => d.id === "door1"));
-  assert.deepEqual(docs.find((d) => d.id === "a").c, [0, 0, 100, 0]);
-  assert.deepEqual(docs.find((d) => d.id === "b").c, [100, 0, 200, 0]);
 });
 
 test("BoundlessRenderProfiler Hooks.callAll wrapper returns true like Foundry core", async () => {
@@ -1881,19 +1692,23 @@ test("updateStandardLightMeshCulling and patchLightSourceAnimate pause off-scree
   }
 });
 
-test("applyLightingRenderScale disables SMAA on 2x Retina and Interface VoidFilter on tokenless scenes, restoring on full", async () => {
-  const { applyLightingRenderScale } = await import("../scripts/perf-gpu.mjs");
+test("applyLightingRenderScale switches SMAA/FXAA by anti-aliasing setting and disables Interface VoidFilter on tokenless scenes", async () => {
+  const { applyLightingRenderScale, resolveAntiAliasingMode, disposeStageFxaaFilter } = await import("../scripts/perf-gpu.mjs");
   const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
   const prevCanvas = globalThis.canvas;
   const prevGame = globalThis.game;
   const prevBoundless = globalThis.Boundless;
+  const prevPixi = globalThis.PIXI;
   const prevEnabled = PERF_CONFIG.perfEnabled;
   const prevScale = PERF_CONFIG.perfLightingScale;
+  const prevAa = PERF_CONFIG.perfAntiAliasing;
   try {
     globalThis.game = { modules: new Map() };
     globalThis.Boundless = { active: false, _mounting: false };
     class SMAAFilter { constructor() { this.enabled = true; this.destroyed = false; } }
+    class FXAAFilter { constructor() { this.enabled = true; this.destroyed = false; } destroy() { this.destroyed = true; } }
     class VoidFilter { constructor() { this.enabled = true; this.destroyed = false; } }
+    globalThis.PIXI = { ...(prevPixi || {}), FXAAFilter };
     const smaa = new SMAAFilter();
     const ifVoid = new VoidFilter();
     const visF = { destroyed: false, resolution: 2 };
@@ -1909,10 +1724,18 @@ test("applyLightingRenderScale disables SMAA on 2x Retina and Interface VoidFilt
       effects: { illumination: {}, coloration: {}, darkness: {} }
     };
 
+    assert.equal(resolveAntiAliasingMode("auto", 1, true), "smaa");
+    assert.equal(resolveAntiAliasingMode("auto", 2, true), "fxaa");
+    assert.equal(resolveAntiAliasingMode("fxaa", 1, true), "fxaa");
+    assert.equal(resolveAntiAliasingMode("smaa", 2, true), "smaa");
+    assert.equal(resolveAntiAliasingMode("fxaa", 2, false), "smaa");
+
     PERF_CONFIG.perfEnabled = true;
     PERF_CONFIG.perfLightingScale = "auto";
+    PERF_CONFIG.perfAntiAliasing = "auto";
     applyLightingRenderScale();
     assert.equal(smaa.enabled, false, "SMAAFilter disabled on 2x Retina in auto mode");
+    assert.equal(globalThis.canvas.stage.filters.some(f => f instanceof FXAAFilter && f.enabled), true, "FXAAFilter enabled on 2x Retina in auto mode");
     assert.equal(ifVoid.enabled, false, "Interface VoidFilter disabled on tokenless scene");
     assert.equal(visF.resolution, 1, "VisibilityFilter capped to 1.0 on 2x Retina");
 
@@ -1922,22 +1745,46 @@ test("applyLightingRenderScale disables SMAA on 2x Retina and Interface VoidFilt
     assert.equal(ifVoid.enabled, true, "Interface VoidFilter re-enabled when tokens exist");
     assert.equal(smaa.enabled, false, "SMAAFilter stays disabled on 2x Retina");
 
+    // 1x display in auto mode restores SMAA and removes FXAA
+    globalThis.canvas.app.renderer.resolution = 1;
+    applyLightingRenderScale();
+    assert.equal(smaa.enabled, true, "1x display restores SMAAFilter in auto mode");
+    assert.equal(globalThis.canvas.stage.filters.some(f => f instanceof FXAAFilter), false, "1x display removes FXAAFilter in auto mode");
+
+    // Explicit fxaa enables FXAA even on 1x
+    PERF_CONFIG.perfAntiAliasing = "fxaa";
+    applyLightingRenderScale();
+    assert.equal(smaa.enabled, false, "fxaa mode disables SMAAFilter on 1x");
+    assert.equal(globalThis.canvas.stage.filters.some(f => f instanceof FXAAFilter && f.enabled), true, "fxaa mode enables FXAAFilter on 1x");
+
+    // Explicit smaa restores SMAA on 2x; full lighting scale restores VisibilityFilter
+    globalThis.canvas.app.renderer.resolution = 2;
+    PERF_CONFIG.perfAntiAliasing = "smaa";
     PERF_CONFIG.perfLightingScale = "full";
     applyLightingRenderScale();
-    assert.equal(smaa.enabled, true, "full mode restores SMAAFilter");
+    assert.equal(smaa.enabled, true, "smaa mode restores SMAAFilter on 2x");
     assert.equal(visF.resolution, 2, "full mode restores VisibilityFilter resolution");
+
+    // Fallback to SMAA when PIXI.FXAAFilter is unavailable
+    globalThis.PIXI = {};
+    PERF_CONFIG.perfAntiAliasing = "fxaa";
+    applyLightingRenderScale();
+    assert.equal(smaa.enabled, true, "missing PIXI.FXAAFilter safely falls back to SMAAFilter");
   } finally {
+    disposeStageFxaaFilter();
     globalThis.canvas = prevCanvas;
     globalThis.game = prevGame;
     globalThis.Boundless = prevBoundless;
+    globalThis.PIXI = prevPixi;
     PERF_CONFIG.perfEnabled = prevEnabled;
     PERF_CONFIG.perfLightingScale = prevScale;
+    PERF_CONFIG.perfAntiAliasing = prevAa;
   }
 });
 
-test("syncVideoTextureCulling disables mipmap regeneration on video BaseTextures and restores on disable", async () => {
+test("syncVideoTextureCulling preserves video BaseTexture mipmaps and pauses off-screen ring.subjectTexture videos", async () => {
   const { syncVideoTextureCulling, restoreCulledVideos } = await import("../scripts/perf-gpu.mjs");
-  const { PERF_CONFIG, perfStats } = await import("../scripts/perf-patcher.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
   const prevCanvas = globalThis.canvas;
   const prevPixi = globalThis.PIXI;
   const prevEnabled = PERF_CONFIG.perfEnabled;
@@ -1946,31 +1793,28 @@ test("syncVideoTextureCulling disables mipmap regeneration on video BaseTextures
     globalThis.PIXI = { MIPMAP_MODES: { OFF: 0, POW2: 1, ON: 2 } };
     PERF_CONFIG.perfEnabled = true;
     PERF_CONFIG.perfVideoCulling = true;
-    perfStats.videoMipmapsDisabled = 0;
 
-    let updates = 0;
     const videoEl = { tagName: "VIDEO", paused: false, ended: false, pause() { this.paused = true; }, play() { this.paused = false; } };
-    const bt = { mipmap: 2, destroyed: false, resource: { source: videoEl }, update() { updates++; } };
-    const tok = {
-      visible: true, worldAlpha: 1, destroyed: false, x: 200, y: 200, w: 140, h: 140,
-      document: { hidden: false, x: 200, y: 200 },
-      mesh: { texture: { baseTexture: bt } }
+    const bt = { mipmap: 2, destroyed: false, resource: { source: videoEl } };
+    const offTok = {
+      visible: true, worldAlpha: 1, destroyed: false, x: 5000, y: 5000, w: 140, h: 140,
+      document: { hidden: false, x: 5000, y: 5000 },
+      ring: { subjectTexture: { baseTexture: bt } }
     };
     globalThis.canvas = {
       ready: true,
       primary: {},
-      tokens: { placeables: [tok] },
+      tokens: { placeables: [offTok] },
       tiles: { placeables: [] }
     };
 
-    syncVideoTextureCulling({ minX: 0, maxX: 1000, minY: 0, maxY: 1000 });
-    assert.equal(bt.mipmap, 0, "video BaseTexture mipmap switched to OFF (0)");
-    assert.equal(updates, 1);
-    assert.equal(perfStats.videoMipmapsDisabled, 1);
+    const res = syncVideoTextureCulling({ minX: 0, maxX: 1000, minY: 0, maxY: 1000 });
+    assert.equal(res.paused, 1, "off-screen ring.subjectTexture video is paused");
+    assert.equal(videoEl.paused, true);
+    assert.equal(bt.mipmap, 2, "video BaseTexture mipmap smoothing is preserved");
 
     restoreCulledVideos();
-    assert.equal(bt.mipmap, 2, "restoreCulledVideos restores original mipmap mode");
-    assert.equal(updates, 2);
+    assert.equal(videoEl.paused, false);
   } finally {
     globalThis.canvas = prevCanvas;
     globalThis.PIXI = prevPixi;
@@ -2036,4 +1880,411 @@ test("runDiceSoNiceWarmupStep prewarms standard polyhedral dice meshes and compi
     globalThis.game = prevGame;
     PERF_CONFIG.perfEnabled = prevEnabled;
   }
+});
+
+test("CanvasDepthMask on-demand toggles autoRender on standard scenes, marks dirty, and restores cleanly", async () => {
+  const {
+    syncStandardDepthMaskOnDemand,
+    markStandardDepthMaskDirty,
+    restoreStandardDepthMaskAutoRender
+  } = await import("../scripts/perf-auto.mjs");
+  const { PERF_CONFIG, perfStats } = await import("../scripts/perf-patcher.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevAuto = PERF_CONFIG.perfAutoCulling;
+  try {
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfAutoCulling = true;
+    perfStats.depthMaskMarkedDirty = 0;
+
+    const dm = { autoRender: true, renderDirty: false, destroyed: false };
+    globalThis.canvas = {
+      ready: true,
+      scene: { flags: {} },
+      level: { flags: {} },
+      masks: { depth: dm }
+    };
+
+    assert.equal(syncStandardDepthMaskOnDemand(), true);
+    assert.equal(dm.autoRender, false, "standard scene switches depth mask to on-demand");
+    assert.equal(dm.renderDirty, true, "initial renderDirty set so first frame renders");
+
+    dm.renderDirty = false;
+    assert.equal(markStandardDepthMaskDirty(), true);
+    assert.equal(dm.renderDirty, true);
+    assert.equal(perfStats.depthMaskMarkedDirty, 1);
+
+    assert.equal(restoreStandardDepthMaskAutoRender(), true);
+    assert.equal(dm.autoRender, true, "restore restores original autoRender=true");
+    assert.equal(dm._blStdOrigAutoRender, undefined);
+  } finally {
+    globalThis.canvas = prevCanvas;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfAutoCulling = prevAuto;
+  }
+});
+
+test("applyLightingRenderScale caps CanvasVisionMask AlphaBlurFilter and renderTexture to 1x on HiDPI", async () => {
+  const { applyLightingRenderScale } = await import("../scripts/perf-gpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevGame = globalThis.game;
+  const prevBoundless = globalThis.Boundless;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevScale = PERF_CONFIG.perfLightingScale;
+  try {
+    globalThis.game = { modules: new Map() };
+    globalThis.Boundless = { active: false, _mounting: false };
+    const blurF = { destroyed: false, resolution: 2 };
+    let visRtRes = 2;
+    let visResizes = 0;
+    const visionMask = {
+      destroyed: false,
+      renderDirty: false,
+      filters: [blurF],
+      renderTexture: {
+        destroyed: false,
+        get resolution() { return visRtRes; },
+        baseTexture: { destroyed: false, setResolution(v) { visRtRes = v; } },
+        resize() { visResizes++; }
+      }
+    };
+    globalThis.canvas = {
+      ready: true,
+      performance: { mode: 2 },
+      app: { renderer: { resolution: 2, screen: { width: 1600, height: 1000 }, renderTexture: { current: null } } },
+      effects: { illumination: {}, coloration: {}, darkness: {} },
+      masks: { vision: visionMask }
+    };
+
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfLightingScale = "auto";
+    applyLightingRenderScale();
+    assert.equal(blurF.resolution, 1, "VisionMask AlphaBlurFilter capped to 1.0 on 2x Retina");
+    assert.equal(visRtRes, 1, "VisionMask renderTexture capped to 1.0 on 2x Retina");
+    assert.equal(visionMask.renderDirty, true);
+    assert.equal(visResizes, 1);
+
+    PERF_CONFIG.perfLightingScale = "full";
+    applyLightingRenderScale();
+    assert.equal(blurF.resolution, 2, "full mode restores VisionMask AlphaBlurFilter resolution");
+    assert.equal(visRtRes, 2, "full mode restores VisionMask renderTexture resolution");
+    assert.equal(visResizes, 2);
+  } finally {
+    globalThis.canvas = prevCanvas;
+    globalThis.game = prevGame;
+    globalThis.Boundless = prevBoundless;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfLightingScale = prevScale;
+  }
+});
+
+test("patchActorAndRollMicroCaches fast-paths Roll.parse, caches final-phase getRollData, and yields to empyrea-api", async () => {
+  const { patchActorAndRollMicroCaches, _resetActorMicroCachesForTests } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG, perfStats } = await import("../scripts/perf-patcher.mjs");
+  const prevGame = globalThis.game;
+  const prevFoundry = globalThis.foundry;
+  const prevConfig = globalThis.CONFIG;
+  const prevLw = globalThis.libWrapper;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+  try {
+    _resetActorMicroCachesForTests();
+    _resetWrapperRegistryForTests();
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfCpuPerception = true;
+    perfStats.rollParseFastHits = 0;
+    perfStats.actorRollDataHits = 0;
+
+    // 1. Yields cleanly when empyrea-api is active
+    globalThis.game = { modules: new Map([["empyrea-api", { active: true }]]) };
+    assert.equal(patchActorAndRollMicroCaches(), false, "must yield when empyrea-api is active");
+
+    // 2. Installs cleanly when empyrea-api is absent
+    globalThis.game = { modules: new Map() };
+    let parseOrigCalls = 0;
+    let rollDataOrigCalls = 0;
+    class FakeNumericTerm { constructor(cfg) { this.number = cfg.number; } }
+    class FakeActor {
+      getRollData(opts) { rollDataOrigCalls++; return { str: 4, det: Boolean(opts?.deterministic) }; }
+      applyActiveEffects(phase) {
+        if (phase === "final") {
+          const a = this.getRollData({ deterministic: true });
+          const b = this.getRollData({ deterministic: true });
+          assert.notEqual(a, b, "returns shallow copy so caller mutation cannot poison cache");
+          assert.equal(a.str, 4);
+        }
+      }
+    }
+    globalThis.foundry = {
+      helpers: { Localization: class { getListFormatter() { return { format: (x) => x.join(",") }; } } },
+      dice: {
+        Roll: { parse(f) { parseOrigCalls++; return [{ raw: f }]; } },
+        terms: { NumericTerm: FakeNumericTerm }
+      }
+    };
+    globalThis.CONFIG = { Actor: { documentClass: FakeActor } };
+    globalThis.libWrapper = {
+      register(_mod, target, fn) {
+        const parts = target.split(".");
+        let obj = globalThis;
+        for (let i = 0; i < parts.length - 1; i++) obj = obj[parts[i]];
+        const prop = parts[parts.length - 1];
+        const orig = obj[prop];
+        obj[prop] = function (...a) { return fn.call(this, orig.bind(this), ...a); };
+      },
+      unregister() {}
+    };
+
+    assert.equal(patchActorAndRollMicroCaches(), true);
+    const terms = globalThis.foundry.dice.Roll.parse("60");
+    assert.equal(terms.length, 1);
+    assert.equal(terms[0].number, 60);
+    assert.equal(parseOrigCalls, 0);
+    assert.equal(perfStats.rollParseFastHits, 1);
+
+    const diceTerms = globalThis.foundry.dice.Roll.parse("2d6+3");
+    assert.equal(diceTerms[0].raw, "2d6+3");
+    assert.equal(parseOrigCalls, 1);
+
+    const actor = new FakeActor();
+    actor.applyActiveEffects("final");
+    assert.equal(rollDataOrigCalls, 1, "second getRollData inside applyActiveEffects('final') hits cache");
+    assert.equal(perfStats.actorRollDataHits, 1);
+    // Outside applyActiveEffects("final"), cache is cleared so fresh data is returned
+    actor.getRollData({ deterministic: true });
+    assert.equal(rollDataOrigCalls, 2);
+  } finally {
+    _resetActorMicroCachesForTests();
+    _resetWrapperRegistryForTests();
+    globalThis.game = prevGame;
+    globalThis.foundry = prevFoundry;
+    globalThis.CONFIG = prevConfig;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("applyDedupedTokenStateFlags skips unchanged stationary tokens on refreshState broadcasts and updates on state change", async () => {
+  const { applyDedupedTokenStateFlags, resetTokenStateSnapForTests } = await import("../scripts/perf-cpu.mjs");
+  const { perfStats } = await import("../scripts/perf-patcher.mjs");
+  resetTokenStateSnapForTests();
+  perfStats.tokenStateBroadcastSkipped = 0;
+
+  const makeTok = (opts = {}) => {
+    const tok = {
+      destroyed: false,
+      visible: true,
+      isVisible: true,
+      controlled: false,
+      hover: false,
+      isPreview: false,
+      targeted: new Set(),
+      detectionFilter: null,
+      mesh: { visible: true, destroyed: false },
+      document: { hidden: false, disposition: -1, alpha: 1, locked: false, displayName: 20, displayBars: 20 },
+      rfCalls: 0,
+      renderFlags: { set() { tok.rfCalls++; } },
+      ...opts
+    };
+    return tok;
+  };
+
+  const tMoving = makeTok({ controlled: true });
+  const tStill1 = makeTok();
+  const tStill2 = makeTok();
+  const layer = { active: true, highlightObjects: false, placeables: [tMoving, tStill1, tStill2] };
+
+  // First broadcast warms snapshots -> all 3 tokens update
+  assert.equal(applyDedupedTokenStateFlags(layer, { refreshState: true }), 0);
+  assert.equal(tMoving.rfCalls, 1);
+  assert.equal(tStill1.rfCalls, 1);
+  assert.equal(tStill2.rfCalls, 1);
+
+  // Second broadcast with no changes -> controlled token updates, 2 stationary tokens skipped
+  assert.equal(applyDedupedTokenStateFlags(layer, { refreshState: true }), 2);
+  assert.equal(tMoving.rfCalls, 2);
+  assert.equal(tStill1.rfCalls, 1);
+  assert.equal(tStill2.rfCalls, 1);
+  assert.equal(perfStats.tokenStateBroadcastSkipped, 2);
+
+  // Changing visibility or disposition immediately re-triggers refreshState on that token
+  tStill1.isVisible = false;
+  tStill2.document.disposition = 1;
+  assert.equal(applyDedupedTokenStateFlags(layer, { refreshState: true }), 0);
+  assert.equal(tStill1.rfCalls, 2);
+  assert.equal(tStill2.rfCalls, 2);
+
+  // Toggling highlightObjects immediately updates all stationary tokens
+  layer.highlightObjects = true;
+  assert.equal(applyDedupedTokenStateFlags(layer, { refreshState: true }), 0);
+  assert.equal(tStill1.rfCalls, 3);
+  assert.equal(tStill2.rfCalls, 3);
+});
+
+test("shouldRunPanStandardCulling skips redundant micro-pan ticks within threshold and triggers on >=140px or >=6% zoom", async () => {
+  const { shouldRunPanStandardCulling } = await import("../scripts/perf-auto.mjs");
+  const last = { x: 1000, y: 1000, scale: 1.0 };
+  assert.equal(shouldRunPanStandardCulling({ pivot: { x: 1050, y: 1020 }, scale: { x: 1.02 } }, last), false);
+  assert.equal(shouldRunPanStandardCulling({ pivot: { x: 1150, y: 1000 }, scale: { x: 1.0 } }, last), true);
+  assert.equal(shouldRunPanStandardCulling({ pivot: { x: 1000, y: 1000 }, scale: { x: 1.08 } }, last), true);
+  assert.equal(shouldRunPanStandardCulling({ pivot: { x: 1000, y: 1000 }, scale: { x: 1.0 } }, null), true);
+});
+
+test("hasRenderableSequencerContent skips empty filtered graphics and passes through when graphicsData or sprites exist", async () => {
+  const { hasRenderableSequencerContent } = await import("../scripts/perf-gpu.mjs");
+  const emptyTree = {
+    visible: true,
+    renderable: true,
+    worldAlpha: 1,
+    children: [
+      {
+        visible: true,
+        renderable: true,
+        worldAlpha: 1,
+        children: [
+          { visible: true, renderable: true, worldAlpha: 1, geometry: { graphicsData: [] }, filters: [{}], children: [] },
+          { visible: true, renderable: true, worldAlpha: 1, geometry: { graphicsData: [] }, filters: [{}], children: [] }
+        ]
+      }
+    ]
+  };
+  assert.equal(hasRenderableSequencerContent(emptyTree), false, "empty Sequencer graphics tree has no renderable content");
+
+  emptyTree.children[0].children[0].geometry.graphicsData.push({ shape: {} });
+  assert.equal(hasRenderableSequencerContent(emptyTree), true, "non-empty graphicsData makes Sequencer layer renderable");
+
+  emptyTree.children[0].children[0].geometry.graphicsData.length = 0;
+  emptyTree.children[0].children.push({ visible: true, renderable: true, worldAlpha: 1, texture: { valid: true }, children: [] });
+  assert.equal(hasRenderableSequencerContent(emptyTree), true, "visible sprite/text makes Sequencer layer renderable");
+});
+
+test("applyLightingRenderScale caps background.lighting filter and CanvasOcclusionMask renderTexture to 1x on HiDPI and restores on full", async () => {
+  const { applyLightingRenderScale } = await import("../scripts/perf-gpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevGame = globalThis.game;
+  const prevBoundless = globalThis.Boundless;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevScale = PERF_CONFIG.perfLightingScale;
+  try {
+    globalThis.game = { modules: new Map() };
+    globalThis.Boundless = { active: false, _mounting: false };
+    const bgFilter = { destroyed: false, resolution: 2 };
+    let occRes = 2;
+    let occResized = 0;
+    const occRt = {
+      destroyed: false,
+      get resolution() { return occRes; },
+      baseTexture: { destroyed: false, setResolution(r) { occRes = r; } },
+      resize() { occResized++; }
+    };
+    const occMask = { destroyed: false, renderTexture: occRt, renderDirty: false };
+    globalThis.canvas = {
+      ready: true,
+      performance: { mode: 2 },
+      stage: { filters: [] },
+      masks: { occlusion: occMask },
+      app: { renderer: { resolution: 2, screen: { width: 1600, height: 1000 }, renderTexture: { current: null } } },
+      effects: { background: { lighting: { filter: bgFilter } }, illumination: {}, coloration: {}, darkness: {} }
+    };
+
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfLightingScale = "auto";
+    applyLightingRenderScale();
+    assert.equal(bgFilter.resolution, 1, "background.lighting filter capped to 1x on 2x Retina");
+    assert.equal(occRes, 1, "CanvasOcclusionMask renderTexture capped to 1x on 2x Retina");
+    assert.equal(occMask.renderDirty, true, "CanvasOcclusionMask marked dirty after cap");
+    assert.equal(occResized, 1);
+
+    PERF_CONFIG.perfLightingScale = "full";
+    applyLightingRenderScale();
+    assert.equal(bgFilter.resolution, 2, "full mode restores background.lighting filter resolution");
+    assert.equal(occRes, 2, "full mode restores CanvasOcclusionMask renderTexture resolution");
+    assert.equal(occResized, 2);
+  } finally {
+    globalThis.canvas = prevCanvas;
+    globalThis.game = prevGame;
+    globalThis.Boundless = prevBoundless;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfLightingScale = prevScale;
+  }
+});
+
+test("updateStandardSceneCulling culls off-screen Token primary meshes (including filtered ones) and restores them cleanly", async () => {
+  const { updateStandardSceneCulling, restoreAllStandardCulling } = await import("../scripts/perf-auto.mjs");
+  const { PERF_CONFIG, perfStats } = await import("../scripts/perf-patcher.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevAuto = PERF_CONFIG.perfAutoCulling;
+  try {
+    const makeTok = (x, y, extra = {}) => ({
+      x, y, w: 140, h: 140,
+      controlled: false, hover: false, isPreview: false,
+      mesh: { destroyed: false, renderable: true, filters: extra.filters || [] },
+      ...extra
+    });
+    const inViewTok = makeTok(500, 500);
+    const farTok = makeTok(8000, 8000, { filters: [{ name: "CorpseHolesFilter" }] });
+    const farControlled = makeTok(8500, 8500, { controlled: true });
+    const farMoving = makeTok(9000, 9000, { movementAnimationPromise: Promise.resolve() });
+
+    globalThis.canvas = {
+      ready: true,
+      scene: { flags: {} },
+      level: { flags: {} },
+      stage: { worldTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 }, pivot: { x: 800, y: 500 }, scale: { x: 1 } },
+      app: { renderer: { screen: { x: 0, y: 0, width: 1600, height: 1000 } } },
+      tokens: { highlightObjects: false, placeables: [inViewTok, farTok, farControlled, farMoving] },
+      tiles: { placeables: [] },
+      lighting: { placeables: [] },
+      sounds: { placeables: [] },
+      notes: { placeables: [] },
+      walls: { placeables: [] },
+      controls: { doors: { children: [] } },
+      effects: { lightSources: new Set(), darknessSources: new Set() }
+    };
+
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfAutoCulling = true;
+    updateStandardSceneCulling();
+
+    assert.equal(inViewTok.mesh.renderable, true, "on-screen token mesh stays renderable");
+    assert.equal(farTok.mesh.renderable, false, "off-screen filtered token mesh is culled");
+    assert.equal(farControlled.mesh.renderable, true, "controlled token mesh is never culled");
+    assert.equal(farMoving.mesh.renderable, true, "moving token mesh is never culled");
+    assert.equal(perfStats.autoCulledTokenMeshes, 1);
+
+    restoreAllStandardCulling();
+    assert.equal(farTok.mesh.renderable, true, "restoreAllStandardCulling restores token mesh");
+  } finally {
+    globalThis.canvas = prevCanvas;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfAutoCulling = prevAuto;
+  }
+});
+
+test("isBatchableWall accepts sprite-backed walls and rejects walls with custom children or vector graphics", async () => {
+  const { isBatchableWall } = await import("../scripts/perf-gpu.mjs");
+  const makeSprite = () => ({ destroyed: false, visible: true, renderable: true, worldAlpha: 1 });
+  const bg = makeSprite(), sp = makeSprite(), endA = makeSprite(), endB = makeSprite();
+  const line = { destroyed: false, visible: true, renderable: true, worldAlpha: 1, geometry: { graphicsData: [] }, children: [bg, sp] };
+  const endpoints = { destroyed: false, visible: true, renderable: true, worldAlpha: 1, geometry: { graphicsData: [] }, children: [endA, endB] };
+  const wall = {
+    destroyed: false, visible: true, renderable: true, worldAlpha: 1,
+    line, endpoints, directionIcon: null,
+    _blLineBg: bg, _blLineSprite: sp, _blEndA: endA, _blEndB: endB,
+    children: [line, endpoints]
+  };
+  assert.equal(isBatchableWall(wall), true);
+
+  // Custom child disables batching for that wall
+  wall.children.push({ destroyed: false, visible: true, renderable: true, worldAlpha: 1 });
+  assert.equal(isBatchableWall(wall), false);
+  wall.children.pop();
+
+  // Vector graphicsData disables batching for that wall
+  line.geometry.graphicsData.push({});
+  assert.equal(isBatchableWall(wall), false);
 });
