@@ -108,6 +108,7 @@ export const perfStats = {
   measureHits: 0,
   measureRuns: 0,
   panHoverDeferred: 0,
+  healthEstimateSkipped: 0,
 
   // Adaptive FPS & UI & Sheets & Chat & Uploads
   fpsThrottleTransitions: 0,

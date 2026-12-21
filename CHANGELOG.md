@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.1
+
+- Short-circuit Health Estimate `refreshToken` overlay checks when tokens are not hovered, avoiding redundant visibility raycasts and combat list iterations during token movement
+
 ## 1.3.0
 
 - Add performance suite with adaptive and custom max FPS limiter, lazy chat DOM history, D&D 5e and Tidy 5e sheet render coalescing, lightweight window drag and resize, low-spec UI mode, automatic WebP upload conversion, wall optimizer, and centralized wrapper/diagnostics

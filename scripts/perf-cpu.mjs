@@ -3,7 +3,8 @@ import {
   PERF_CONFIG,
   perfStats,
   isAgPerfCoreActive,
-  wrapFoundryMethod
+  wrapFoundryMethod,
+  wrapPathMethod
 } from "./perf-patcher.mjs";
 
 /**
@@ -808,12 +809,79 @@ export function resetCpuCaches({ flushPending = false } = {}) {
   _panDeferrer?.finish(false);
 }
 
+let _healthEstimatePatched = false;
+
+/**
+ * Short-circuit Health Estimate's per-refreshToken work when an estimate is not shown.
+ * In Health Estimate's `_handleOverlay`, `token.isVisible` runs before `hovered`, causing
+ * full visibility raycasts for every token on every `refreshToken` frame during movement.
+ * `showCondition` also allocates `[...game.combats]` even when `!hovered && display !== "always"`.
+ */
+export function patchHealthEstimate() {
+  if (_healthEstimatePatched) return true;
+  const he = globalThis.game?.healthEstimate;
+  if (!he || !globalThis.game?.modules?.get?.("healthEstimate")?.active) return false;
+  const proto = he.constructor?.prototype;
+  if (!proto || typeof proto._handleOverlay !== "function") return false;
+
+  const regOverlay = wrapPathMethod(
+    "game.healthEstimate.constructor.prototype._handleOverlay",
+    function (wrapped, token, hovered) {
+      if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
+        return wrapped(token, hovered);
+      }
+      if (!hovered) {
+        const estimate = token?.id ? this._cache?.[token.id] : null;
+        if (estimate) {
+          if (estimate.visible) estimate.visible = false;
+          if (globalThis.game?.Levels3DPreview?._active) {
+            const token3d = globalThis.game.Levels3DPreview.tokens?.[token.id];
+            if (token3d?.healthEstimate) token3d.healthEstimate.visible = false;
+          }
+        }
+        perfStats.healthEstimateSkipped++;
+        return;
+      }
+      return wrapped(token, hovered);
+    },
+    { key: "cpu:healthEstimateOverlay", type: "MIXED", perfMode: "FAST" }
+  );
+
+  let regShow = null;
+  if (typeof proto.showCondition === "function") {
+    regShow = wrapPathMethod(
+      "game.healthEstimate.constructor.prototype.showCondition",
+      function (wrapped, hovered) {
+        if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
+          return wrapped(hovered);
+        }
+        const display = this.settings?.display;
+        if (display === "disabled") return false;
+        if (display !== "always" && !hovered) return false;
+        if (!this.combatOnly) return true;
+        return wrapped(hovered);
+      },
+      { key: "cpu:healthEstimateShowCondition", type: "MIXED", perfMode: "FAST" }
+    );
+  }
+
+  _healthEstimatePatched = Boolean(regOverlay || regShow);
+  return _healthEstimatePatched;
+}
+
+export function _resetHealthEstimatePatchForTests() {
+  _healthEstimatePatched = false;
+}
+
 export function installCpuPerfEngine() {
   if (_cpuInstalled) return;
   _cpuInstalled = true;
 
   if (globalThis.game?.settings?.get?.("core", "noCanvas")) return;
   installPanDeferHover();
+  if (!patchHealthEstimate() && typeof globalThis.Hooks?.once === "function") {
+    Hooks.once("ready", () => { patchHealthEstimate(); });
+  }
   if (isAgPerfCoreActive()) {
     console.info(`${MODULE_ID} | AG Perf Core detected; yielding overlapping CPU perception patches.`);
     return;

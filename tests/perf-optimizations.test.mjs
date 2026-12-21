@@ -11,7 +11,13 @@ import {
   isAgPerfCoreIdleFpsActive,
   getPerfStatus
 } from "../scripts/perf-patcher.mjs";
-import { createPanHoverDeferrer, setEnrichObserver } from "../scripts/perf-cpu.mjs";
+import {
+  createPanHoverDeferrer,
+  setEnrichObserver,
+  patchHealthEstimate,
+  _resetHealthEstimatePatchForTests
+} from "../scripts/perf-cpu.mjs";
+import { _resetWrapperRegistryForTests } from "../scripts/wrapper.mjs";
 import {
   computeAdaptiveFpsTarget,
   createHighFpsScheduler,
@@ -1196,5 +1202,113 @@ test("BoundlessRenderProfiler Hooks.callAll wrapper returns true like Foundry co
     Hooks.callAll = prevCallAll;
     Hooks.events = prevEvents;
     globalThis.libWrapper = prevLibWrapper;
+  }
+});
+
+test("patchHealthEstimate skips token.isVisible raycast and combats iteration when not hovered", () => {
+  const prevLibWrapper = globalThis.libWrapper;
+  const prevHe = game.healthEstimate;
+  const prevMods = game.modules;
+  const prevCombats = game.combats;
+  const prevPerfEnabled = PERF_CONFIG.perfEnabled;
+  const prevPerfCpu = PERF_CONFIG.perfCpuPerception;
+
+  const wrappers = new Map();
+  globalThis.libWrapper = {
+    register(_mod, target, fn) { wrappers.set(target, fn); },
+    unregister(_mod, target) { wrappers.delete(target); }
+  };
+
+  let origOverlayCalls = 0;
+  let origShowCalls = 0;
+  let combatReads = 0;
+  class MockHealthEstimate {
+    constructor() {
+      this._cache = {};
+      this.settings = { display: "default" };
+      this.combatOnly = false;
+    }
+    _handleOverlay(token, hovered) {
+      origOverlayCalls++;
+      return Boolean(token.isVisible && hovered);
+    }
+    showCondition(hovered) {
+      origShowCalls++;
+      return hovered;
+    }
+  }
+
+  const he = new MockHealthEstimate();
+  game.healthEstimate = he;
+  game.modules = new Map([["healthEstimate", { active: true }]]);
+  game.combats = {
+    [Symbol.iterator]() {
+      combatReads++;
+      return [][Symbol.iterator]();
+    }
+  };
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfCpuPerception = true;
+  _resetWrapperRegistryForTests();
+  _resetHealthEstimatePatchForTests();
+
+  try {
+    assert.equal(patchHealthEstimate(), true);
+    const overlayWrap = wrappers.get("game.healthEstimate.constructor.prototype._handleOverlay");
+    const showWrap = wrappers.get("game.healthEstimate.constructor.prototype.showCondition");
+    assert.equal(typeof overlayWrap, "function");
+    assert.equal(typeof showWrap, "function");
+
+    // 1. Not hovered + no cached overlay -> skips wrapped & never touches token.isVisible
+    let visReads = 0;
+    const tok = {
+      id: "tok1",
+      get isVisible() { visReads++; return true; }
+    };
+    const origOverlay = MockHealthEstimate.prototype._handleOverlay.bind(he);
+    overlayWrap.call(he, origOverlay, tok, false);
+    assert.equal(visReads, 0);
+    assert.equal(origOverlayCalls, 0);
+
+    // 2. Not hovered + visible cached overlay -> hides it without calling token.isVisible
+    he._cache.tok1 = { visible: true };
+    overlayWrap.call(he, origOverlay, tok, false);
+    assert.equal(he._cache.tok1.visible, false);
+    assert.equal(visReads, 0);
+    assert.equal(origOverlayCalls, 0);
+
+    // 3. Hovered -> delegates to original
+    overlayWrap.call(he, origOverlay, tok, true);
+    assert.equal(visReads, 1);
+    assert.equal(origOverlayCalls, 1);
+
+    // 4. showCondition(false) under display="default" -> short-circuits without touching game.combats
+    const origShow = MockHealthEstimate.prototype.showCondition.bind(he);
+    assert.equal(showWrap.call(he, origShow, false), false);
+    assert.equal(origShowCalls, 0);
+    assert.equal(combatReads, 0);
+
+    // 5. showCondition(true) without combatOnly -> returns true directly
+    assert.equal(showWrap.call(he, origShow, true), true);
+    assert.equal(origShowCalls, 0);
+
+    // 6. combatOnly=true + hovered=true -> delegates to original
+    he.combatOnly = true;
+    assert.equal(showWrap.call(he, origShow, true), true);
+    assert.equal(origShowCalls, 1);
+
+    // 7. Disabled PERF_CONFIG -> delegates cleanly
+    PERF_CONFIG.perfEnabled = false;
+    overlayWrap.call(he, origOverlay, tok, false);
+    assert.equal(origOverlayCalls, 2);
+  } finally {
+    PERF_CONFIG.perfEnabled = prevPerfEnabled;
+    PERF_CONFIG.perfCpuPerception = prevPerfCpu;
+    game.healthEstimate = prevHe;
+    game.modules = prevMods;
+    game.combats = prevCombats;
+    globalThis.libWrapper = prevLibWrapper;
+    _resetWrapperRegistryForTests();
+    _resetHealthEstimatePatchForTests();
   }
 });
