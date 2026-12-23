@@ -51,9 +51,6 @@ export const PERF_CONFIG = {
   perfEnrichCache: true,
   perfPanDeferHover: true,
 
-  // Custom Max FPS Cap (0 = follow Foundry core)
-  perfMaxFps: 0,
-
   // Sheet & Chat & UI Engine
   perfSheetRenderMerge: true,
   perfSheetDeferMinimized: true,
@@ -61,7 +58,6 @@ export const PERF_CONFIG = {
   perfLazyChatKeep: 30,
   perfLazyChatLoadOnScroll: true,
   perfDragResize: true,
-  perfReduceUiEffects: false,
 
   // Asset Upload Optimizer
   perfWebpUpload: false,
@@ -89,6 +85,11 @@ export const perfStats = {
   controlIconsBatched: 0,
   videoPaused: 0,
   videoResumed: 0,
+  videoBudgetPaused: 0,
+  videoUpdatesRun: 0,
+  videoUpdatesThrottled: 0,
+  videoUpdatesDeferred: 0,
+  interfaceVoidFilterSkipped: 0,
 
   // CPU
   fogCommitted: 0,
@@ -103,6 +104,7 @@ export const perfStats = {
   occObjSkipped: 0,
   occObjTrailing: 0,
   occlusionGuardSkipped: 0,
+  animPerceptionSkipped: 0,
   flagsDeduped: 0,
   visPointsHits: 0,
   visPointsMisses: 0,
@@ -112,7 +114,13 @@ export const perfStats = {
   animSourcesSkipped: 0,
   animSourcesFlushed: 0,
   offscreenTokenAnimSkipped: 0,
+  offscreenVisDeferred: 0,
   sweepSkipped: 0,
+  lightSourcesRefreshSkipped: 0,
+  fastSweepEdgesRuns: 0,
+  visionWorkerSyncs: 0,
+  visionWorkerDispatched: 0,
+  visionWorkerHits: 0,
   cellVisHits: 0,
   cellVisMisses: 0,
   cellFogHits: 0,
@@ -132,6 +140,8 @@ export const perfStats = {
   rollParseFastHits: 0,
   actorRollDataHits: 0,
   compatWarningsDeduped: 0,
+  startupItemsDeferred: 0,
+  startupItemsFlushed: 0,
 
   // UI & Sheets & Chat & Uploads
   sheetRendersMerged: 0,
@@ -150,6 +160,8 @@ export const perfStats = {
   autoCulledLights: 0,
   autoCulledLightMeshes: 0,
   autoCulledLightAnims: 0,
+  autoThrottledLightAnims: 0,
+  autoCulledTransformsSkipped: 0,
   autoCulledDoors: 0,
   autoCulledSounds: 0,
   autoCulledAuxSprites: 0,
@@ -157,6 +169,7 @@ export const perfStats = {
   vramBytesFreed: 0,
   standardLevelsPrewarmed: 0,
   tileTexturesPrewarmed: 0,
+  visionShadersPrewarmed: 0,
   dsnDiceWarmed: 0,
   depthMaskMarkedDirty: 0
 };

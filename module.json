@@ -2,7 +2,7 @@
   "id": "boundless",
   "title": "Boundless",
   "description": "All-in-one Foundry VTT v14 performance and seamless giant-world engine: zero-config GPU render batching (tokens, walls, icons, light shaders), CPU perception and drag optimization, automatic standard-scene culling and VRAM cleanup, plus Quadtree pyramid streaming and GPU light batching for massive multi-level maps.",
-  "version": "1.3.5",
+  "version": "1.4.0",
   "compatibility": {
     "minimum": "14",
     "verified": "14"
@@ -25,7 +25,7 @@
   ],
   "url": "https://github.com/SweetyHake/Boundless",
   "manifest": "https://github.com/SweetyHake/Boundless/releases/latest/download/module.json",
-  "download": "https://github.com/SweetyHake/Boundless/releases/download/1.3.5/boundless.zip",
+  "download": "https://github.com/SweetyHake/Boundless/releases/download/1.4.0/boundless.zip",
   "esmodules": [
     "scripts/boundless.mjs"
   ],

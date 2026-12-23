@@ -2,16 +2,12 @@ import { PERF_CONFIG } from "./perf-patcher.mjs";
 
 /**
  * Boundless UI & Window Performance Optimizer (Foundry VTT v14+).
- *  1. Window drag & resize optimization: disables hit-testing on `.window-content` and hints `will-change: transform`
- *     during active drag/resize gestures (plus `content-visibility: hidden` when low-spec UI mode is enabled).
- *  2. Optional reduced UI effects mode: 0.01ms CSS animations/transitions (keeping spinners & `*end` events intact),
- *     and lightweight Tidy 5e styling (drops expensive per-card drop-shadows and `transition: all`).
+ *  - Window drag & resize optimization: disables hit-testing on `.window-content` and hints `will-change: transform`
+ *    during active drag/resize gestures.
  */
 
 const DRAG_CLASS = "boundless-dragging";
 const RESIZE_CLASS = "boundless-resizing";
-const HIDE_CLASS = "boundless-hide-content";
-const REDUCE_EFFECTS_CLASS = "boundless-reduce-ui-effects";
 
 const HEADER_SELECTOR = ".window-header";
 const RESIZE_SELECTOR = ".window-resize-handle, .window-resizable-handle, .resize-handle";
@@ -23,7 +19,6 @@ export function createWindowDragOptimizer({
   doc = globalThis.document,
   win = globalThis.window,
   isEnabled = () => Boolean(PERF_CONFIG.perfEnabled && PERF_CONFIG.perfDragResize),
-  shouldHideContent = () => Boolean(PERF_CONFIG.perfEnabled && PERF_CONFIG.perfReduceUiEffects),
   safetyTimeoutMs = SAFETY_TIMEOUT_MS
 } = {}) {
   const activeGestures = new Set();
@@ -44,9 +39,8 @@ export function createWindowDragOptimizer({
     const app = (header ?? resize).closest(APP_SELECTOR);
     if (!app?.classList) return;
 
-    const classes = [header ? DRAG_CLASS : RESIZE_CLASS];
-    if (shouldHideContent()) classes.push(HIDE_CLASS);
-    app.classList.add(...classes);
+    const cls = header ? DRAG_CLASS : RESIZE_CLASS;
+    app.classList.add(cls);
 
     let timerId = null;
     const finish = () => {
@@ -54,7 +48,7 @@ export function createWindowDragOptimizer({
         clearTimeout(timerId);
         timerId = null;
       }
-      app.classList.remove(...classes);
+      app.classList.remove(cls);
       doc?.removeEventListener?.("pointerup", finish, true);
       doc?.removeEventListener?.("pointercancel", finish, true);
       win?.removeEventListener?.("blur", finish);
@@ -78,7 +72,7 @@ export function createWindowDragOptimizer({
       for (const finish of Array.from(activeGestures)) finish();
       if (typeof doc?.querySelectorAll === "function") {
         doc.querySelectorAll(`.${DRAG_CLASS}, .${RESIZE_CLASS}`).forEach((el) => {
-          el.classList.remove(DRAG_CLASS, RESIZE_CLASS, HIDE_CLASS);
+          el.classList.remove(DRAG_CLASS, RESIZE_CLASS);
         });
       }
     },
@@ -97,14 +91,7 @@ export function createWindowDragOptimizer({
 let _uiInstalled = false;
 let _dragOptimizer = null;
 
-export function applyUiPerfClasses() {
-  if (typeof document === "undefined" || !document.body) return;
-  const reduceEffects = Boolean(PERF_CONFIG.perfEnabled && PERF_CONFIG.perfReduceUiEffects);
-  document.body.classList.toggle(REDUCE_EFFECTS_CLASS, reduceEffects);
-}
-
 export function refreshUiPerfSettings() {
-  applyUiPerfClasses();
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfDragResize) {
     _dragOptimizer?.clearAll();
   }
@@ -114,11 +101,6 @@ export function installUiPerfEngine() {
   if (_uiInstalled) return;
   _uiInstalled = true;
 
-  applyUiPerfClasses();
   _dragOptimizer = createWindowDragOptimizer();
   _dragOptimizer.attach();
-
-  Hooks.once("ready", () => {
-    applyUiPerfClasses();
-  });
 }

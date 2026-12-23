@@ -1658,6 +1658,54 @@ export function syncStageAntiAliasing(
   return "fxaa";
 }
 
+let _interfaceVoidPatched = false;
+
+export function hasVisibleTokenVoidMesh(tokens = globalThis.canvas?.tokens?.placeables) {
+  if (!tokens?.length) return false;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (!t || t.destroyed || !t.visible || !t.renderable) continue;
+    const vm = t.voidMesh;
+    if (vm && !vm.destroyed && vm.visible && vm.renderable) return true;
+  }
+  return false;
+}
+
+export function patchInterfaceVoidFilter() {
+  if (_interfaceVoidPatched) return true;
+  const handle = wrapPathMethod(
+    "foundry.canvas.groups.InterfaceCanvasGroup.prototype.render",
+    function (wrapped, renderer) {
+      if (!PERF_CONFIG.perfEnabled || globalThis.Boundless?.active || globalThis.Boundless?._mounting) {
+        return wrapped(renderer);
+      }
+      const filters = this.filters;
+      const singleVoid = filters?.length === 1 && filters[0]?.constructor?.name === "VoidFilter" && filters[0].enabled;
+      if (singleVoid && !hasVisibleTokenVoidMesh()) {
+        const vf = filters[0];
+        vf.enabled = false;
+        perfStats.interfaceVoidFilterSkipped++;
+        try {
+          return wrapped(renderer);
+        } finally {
+          vf.enabled = true;
+        }
+      }
+      return wrapped(renderer);
+    },
+    { type: "WRAPPER", key: "gpu:interfaceVoidFilterBypass", perfMode: "FAST" }
+  );
+  if (handle) {
+    _interfaceVoidPatched = true;
+    return true;
+  }
+  return false;
+}
+
+export function _resetInterfaceVoidPatchForTests() {
+  _interfaceVoidPatched = false;
+}
+
 function syncHiDpiStageFilters(mode) {
   if (globalThis.Boundless?.active || globalThis.Boundless?._mounting) return;
   const c = globalThis.canvas;
@@ -1691,12 +1739,179 @@ export function applyDisableUiBlur() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Lossless Off-Screen & Hidden Video Token/Tile Culling
+// 7. Lossless Off-Screen, Fog/Tab Culling & Adaptive Video Texture Budget
 // ---------------------------------------------------------------------------
 
 const _culledVideos = new Set();
 let _videoCullTimer = null;
 let _videoCullLastRun = 0;
+
+// Adaptive video upload throttling (screen-size LOD, per-frame stagger budget, active decoder cap)
+const VIDEO_FRAME_WINDOW_MS = 6;
+const VIDEO_UPLOAD_BUDGET_PER_FRAME = 2;
+const MIN_VISIBLE_VIDEO_TOKEN_PX = 36;
+const MAX_ACTIVE_VIDEO_TOKENS = 6;
+const MAX_ACTIVE_SMALL_VIDEO_TOKENS = 4;
+
+/** @type {WeakMap<HTMLVideoElement, { minIntervalMs: number, screenPx: number, protected: boolean }>} */
+let _videoLodMeta = new WeakMap();
+/** @type {WeakMap<object, number>} VideoResource -> last upload timestamp (ms) */
+let _videoLastUploadAt = new WeakMap();
+/** @type {WeakMap<object, { mode: string, val: number }>} VideoResource -> last uploaded decoded video frame stamp */
+let _videoLastFrameStamp = new WeakMap();
+/** @type {Set<object>} Deferred VideoResource instances waiting for next animation frame */
+const _deferredVideoUpdates = new Set();
+let _deferredVideoRafId = null;
+let _videoBudgetWindowStart = -Infinity;
+let _videoBudgetUsed = 0;
+let _videoUploadPatched = false;
+let _videoVisibilityBound = false;
+
+export function resolveVideoMinIntervalMs(screenPx) {
+  if (!Number.isFinite(screenPx) || screenPx >= 120) return 0;
+  if (screenPx >= 75) return 62;   // ~12-15 fps at medium zoom (-50% uploads)
+  if (screenPx >= 42) return 95;   // ~8-10 fps at distant zoom (-65% uploads)
+  return 180;                      // ~5 fps at world overview (-80% uploads)
+}
+
+function clearDeferredVideoQueue() {
+  _deferredVideoUpdates.clear();
+  if (_deferredVideoRafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
+    globalThis.cancelAnimationFrame(_deferredVideoRafId);
+  }
+  _deferredVideoRafId = null;
+  _videoBudgetUsed = 0;
+  _videoBudgetWindowStart = -Infinity;
+}
+
+function flushDeferredVideoUpdates() {
+  _deferredVideoRafId = null;
+  if (!_deferredVideoUpdates.size) return;
+  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVideoCulling) {
+    _deferredVideoUpdates.clear();
+    return;
+  }
+  const now = performance.now();
+  // Start a fresh frame budget window for this rAF flush
+  _videoBudgetWindowStart = now;
+  _videoBudgetUsed = 0;
+  const batch = Array.from(_deferredVideoUpdates);
+  _deferredVideoUpdates.clear();
+  for (let i = 0; i < batch.length; i++) {
+    const res = batch[i];
+    if (!res || res.destroyed) continue;
+    const src = res.source;
+    if (!src || src.paused || src.ended) continue;
+    try {
+      res.update?.();
+    } catch {}
+  }
+}
+
+function scheduleDeferredVideoFlush() {
+  if (_deferredVideoRafId !== null) return;
+  if (typeof globalThis.requestAnimationFrame !== "function") return;
+  _deferredVideoRafId = globalThis.requestAnimationFrame(flushDeferredVideoUpdates);
+}
+
+export function shouldAllowVideoResourceUpdate(resource, now = performance.now()) {
+  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVideoCulling) return "allow";
+  if (!resource || resource.destroyed) return "allow";
+  // Never block initial frame upload (`!valid`) or seeked updates while paused.
+  if (resource.valid === false) return "allow";
+  const src = resource.source;
+  if (!src || src.tagName !== "VIDEO" || src.paused || src.ended) return "allow";
+
+  // Only govern scene token/tile videos tracked by syncVideoTextureCulling
+  // (leaves Sequencer FX, scene backgrounds, and UI videos completely untouched).
+  const meta = _videoLodMeta.get(src);
+  if (!meta || meta.protected) return "allow";
+
+  // 0. Off-screen pending pause or unchanged decoded video frame (prevents re-uploading the same
+  // 24-30fps frame 5x/sec at 144Hz, saving gl.texImage2D stalls with zero visual frame loss).
+  // Note: Chromium interpolates `video.currentTime` smoothly every 6.94ms between decoded frames,
+  // so `getVideoPlaybackQuality().totalVideoFrames` MUST take precedence over `currentTime`.
+  if (meta.screenPx <= 0) {
+    perfStats.videoUpdatesThrottled++;
+    return "skip";
+  }
+  let stampMode = "";
+  let stampVal = -1;
+  if (!src.seeking && (src.readyState === undefined || src.readyState >= 2)) {
+    const rawQf = src.getVideoPlaybackQuality?.()?.totalVideoFrames;
+    if (typeof rawQf === "number" && Number.isFinite(rawQf) && rawQf > 0) {
+      stampMode = "qf";
+      stampVal = rawQf;
+    } else {
+      const rawCt = src.currentTime;
+      if (typeof rawCt === "number" && Number.isFinite(rawCt) && rawCt > 0) {
+        stampMode = "ct";
+        stampVal = rawCt;
+      }
+    }
+    if (stampMode) {
+      const prevStamp = _videoLastFrameStamp.get(resource);
+      if (prevStamp && prevStamp.mode === stampMode && prevStamp.val === stampVal) {
+        perfStats.videoUpdatesThrottled++;
+        return "skip";
+      }
+    }
+  }
+
+  // 1. Screen-size adaptive FPS LOD
+  const lastAt = _videoLastUploadAt.get(resource) ?? -Infinity;
+  if (meta.minIntervalMs > 0 && (now - lastAt) < meta.minIntervalMs) {
+    perfStats.videoUpdatesThrottled++;
+    return "skip";
+  }
+
+  // 2. Per-frame upload budget (staggers coincident 24fps updates across adjacent frames)
+  if ((now - _videoBudgetWindowStart) >= VIDEO_FRAME_WINDOW_MS) {
+    _videoBudgetWindowStart = now;
+    _videoBudgetUsed = 0;
+  }
+  const maxDim = Math.max(Number(src.videoWidth) || 0, Number(src.videoHeight) || 0);
+  const weight = maxDim >= 1024 ? 2 : 1;
+  if (_videoBudgetUsed > 0 && (_videoBudgetUsed + weight) > VIDEO_UPLOAD_BUDGET_PER_FRAME) {
+    _deferredVideoUpdates.add(resource);
+    scheduleDeferredVideoFlush();
+    perfStats.videoUpdatesDeferred++;
+    return "defer";
+  }
+
+  _videoBudgetUsed += weight;
+  _videoLastUploadAt.set(resource, now);
+  if (stampMode) {
+    const prevStamp = _videoLastFrameStamp.get(resource);
+    if (prevStamp) {
+      prevStamp.mode = stampMode;
+      prevStamp.val = stampVal;
+    } else {
+      _videoLastFrameStamp.set(resource, { mode: stampMode, val: stampVal });
+    }
+  }
+  perfStats.videoUpdatesRun++;
+  return "allow";
+}
+
+function patchVideoResourceUpdates() {
+  if (_videoUploadPatched) return;
+  const proto = globalThis.PIXI?.VideoResource?.prototype;
+  if (!proto || typeof proto.update !== "function") return;
+  const reg = wrapPathMethod("PIXI.VideoResource.prototype.update", function (wrapped, ...args) {
+    const decision = shouldAllowVideoResourceUpdate(this);
+    if (decision !== "allow") return;
+    return wrapped(...args);
+  }, { key: "gpu:videoResourceBudget", type: "MIXED", perfMode: "FAST" });
+  if (reg) _videoUploadPatched = true;
+}
+
+export function _resetVideoBudgetStateForTests() {
+  clearDeferredVideoQueue();
+  _videoLodMeta = new WeakMap();
+  _videoLastUploadAt = new WeakMap();
+  _videoLastFrameStamp = new WeakMap();
+}
 
 function extractVideoSources(obj) {
   const out = [];
@@ -1715,7 +1930,15 @@ function isObjectVisibleInViewport(obj, vp, isToken = false) {
   if (!obj || obj.destroyed || !obj.visible || obj.worldAlpha <= 0 || obj.document?.hidden) {
     return false;
   }
-  if (isToken && (obj.controlled || obj.hover || obj.isPreview)) return true;
+  const isPriorityToken = isToken && (obj.controlled || obj.hover || obj.isPreview);
+  if (!isPriorityToken) {
+    const mesh = obj.mesh;
+    if (mesh) {
+      if (mesh.visible === false || mesh.renderable === false) return false;
+      if (typeof mesh.worldAlpha === "number" && mesh.worldAlpha <= 0) return false;
+    }
+  }
+  if (isPriorityToken) return true;
   if (!vp) return true;
 
   const w = Number(obj.w ?? obj.document?.width ?? obj.bounds?.width ?? 100) || 100;
@@ -1742,6 +1965,7 @@ export function restoreCulledVideos() {
     clearTimeout(_videoCullTimer);
     _videoCullTimer = null;
   }
+  clearDeferredVideoQueue();
   for (const video of _culledVideos) {
     try {
       if (video.paused && !video.ended) {
@@ -1776,32 +2000,75 @@ function getCameraViewportWorldRect(padWorld = 320) {
 export function syncVideoTextureCulling(viewportOverride = undefined) {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVideoCulling) {
     if (_culledVideos.size) restoreCulledVideos();
+    else clearDeferredVideoQueue();
     return { paused: 0, resumed: 0, tracked: 0 };
   }
   const c = globalThis.canvas;
   if (!c?.ready) return { paused: 0, resumed: 0, tracked: 0 };
 
   const vp = viewportOverride !== undefined ? viewportOverride : getCameraViewportWorldRect(320);
+  const tabHidden = Boolean(globalThis.document?.hidden);
+  const stageScale = Math.max(
+    Math.abs(Number(c.stage?.scale?.x) || 0),
+    Math.abs(Number(c.stage?.scale?.y) || 0)
+  ) || 1;
 
   // Never cull scene-level background/foreground videos
   const protectedVideos = new Set();
   for (const layerObj of [c.primary?.background, c.primary?.foreground]) {
-    for (const v of extractVideoSources(layerObj)) protectedVideos.add(v);
+    for (const v of extractVideoSources(layerObj)) {
+      protectedVideos.add(v);
+      _videoLodMeta.set(v, { minIntervalMs: 0, screenPx: Infinity, protected: true });
+    }
   }
 
-  const ownership = new Map(); // HTMLVideoElement -> boolean (anyVisibleInView)
+  const vpCenterX = vp ? (vp.minX + vp.maxX) * 0.5 : 0;
+  const vpCenterY = vp ? (vp.minY + vp.maxY) * 0.5 : 0;
+
+  // HTMLVideoElement -> { inView, screenPx, priority, distSq, isToken }
+  const ownership = new Map();
   const visitPlaceables = (list, isToken) => {
     if (!list?.length) return;
     for (let i = 0; i < list.length; i++) {
       const obj = list[i];
       const vids = extractVideoSources(obj);
       if (!vids.length) continue;
-      const inView = isObjectVisibleInViewport(obj, vp, isToken);
+      const inView = !tabHidden && isObjectVisibleInViewport(obj, vp, isToken);
+      const isPriority = Boolean(isToken && (obj.controlled || obj.hover || obj.isPreview));
+      let screenPx = 0;
+      let distSq = Infinity;
+      if (inView) {
+        const w = Number(obj.w ?? obj.document?.width ?? obj.bounds?.width ?? 100) || 100;
+        const h = Number(obj.h ?? obj.document?.height ?? obj.bounds?.height ?? 100) || 100;
+        const cx = Number(obj.bounds?.x ?? obj.x ?? obj.document?.x ?? 0) + w * 0.5;
+        const cy = Number(obj.bounds?.y ?? obj.y ?? obj.document?.y ?? 0) + h * 0.5;
+        const dx = cx - vpCenterX;
+        const dy = cy - vpCenterY;
+        distSq = Number.isFinite(dx) && Number.isFinite(dy) ? (dx * dx + dy * dy) : 0;
+        if (isToken && (obj.hover || obj.isPreview)) {
+          screenPx = Infinity;
+        } else {
+          const ringBoost = (isToken && obj.document?.ring?.enabled)
+            ? Math.min(1.4, Math.max(1, Number(obj.document?.ring?.subject?.scale) || 1))
+            : 1;
+          screenPx = Math.max(w, h) * stageScale * ringBoost;
+        }
+      }
       for (let j = 0; j < vids.length; j++) {
         const v = vids[j];
         if (protectedVideos.has(v)) continue;
         const prev = ownership.get(v);
-        ownership.set(v, Boolean(prev || inView));
+        if (!prev) {
+          ownership.set(v, { inView, screenPx, priority: isPriority, distSq, isToken });
+        } else {
+          prev.inView = Boolean(prev.inView || inView);
+          prev.priority = Boolean(prev.priority || isPriority);
+          if (!isToken) prev.isToken = false; // Shared with a tile -> treat as tile
+          if (inView) {
+            if (screenPx > prev.screenPx) prev.screenPx = screenPx;
+            if (distSq < prev.distSq) prev.distSq = distSq;
+          }
+        }
       }
     }
   };
@@ -1809,10 +2076,44 @@ export function syncVideoTextureCulling(viewportOverride = undefined) {
   visitPlaceables(c.tokens?.placeables, true);
   visitPlaceables(c.tiles?.placeables, false);
 
+  // Enforce concurrent active video-token budget so distant/dense scenes do not saturate the HW video decoder
+  const tokenCandidates = [];
+  let smallCandidateCount = 0;
+  for (const [video, info] of ownership.entries()) {
+    if (!info.inView || !info.isToken || info.priority) continue;
+    if (info.screenPx < MIN_VISIBLE_VIDEO_TOKEN_PX) {
+      info.budgetCulled = true;
+      continue;
+    }
+    if (info.screenPx < 72) smallCandidateCount++;
+    tokenCandidates.push([video, info]);
+  }
+  const activeBudget = (tokenCandidates.length > MAX_ACTIVE_SMALL_VIDEO_TOKENS && smallCandidateCount === tokenCandidates.length)
+    ? MAX_ACTIVE_SMALL_VIDEO_TOKENS
+    : MAX_ACTIVE_VIDEO_TOKENS;
+  if (tokenCandidates.length > activeBudget) {
+    tokenCandidates.sort((a, b) => {
+      const bucketA = Math.floor(a[1].screenPx / 32);
+      const bucketB = Math.floor(b[1].screenPx / 32);
+      if (bucketB !== bucketA) return bucketB - bucketA;
+      return a[1].distSq - b[1].distSq;
+    });
+    for (let i = activeBudget; i < tokenCandidates.length; i++) {
+      tokenCandidates[i][1].budgetCulled = true;
+    }
+  }
+
   let paused = 0;
   let resumed = 0;
-  for (const [video, shouldPlay] of ownership.entries()) {
+  for (const [video, info] of ownership.entries()) {
+    const shouldPlay = Boolean(info.inView && !info.budgetCulled);
     if (shouldPlay) {
+      const maxPx = info.screenPx ?? Infinity;
+      _videoLodMeta.set(video, {
+        minIntervalMs: resolveVideoMinIntervalMs(maxPx),
+        screenPx: maxPx,
+        protected: false
+      });
       if (_culledVideos.has(video)) {
         _culledVideos.delete(video);
         try {
@@ -1823,13 +2124,17 @@ export function syncVideoTextureCulling(viewportOverride = undefined) {
           }
         } catch {}
       }
-    } else if (!video.paused && !video.ended) {
-      try {
-        video.pause?.();
-        _culledVideos.add(video);
-        perfStats.videoPaused++;
-        paused++;
-      } catch {}
+    } else {
+      _videoLodMeta.set(video, { minIntervalMs: 0, screenPx: 0, protected: false });
+      if (!video.paused && !video.ended) {
+        try {
+          video.pause?.();
+          _culledVideos.add(video);
+          perfStats.videoPaused++;
+          if (info.budgetCulled) perfStats.videoBudgetPaused++;
+          paused++;
+        } catch {}
+      }
     }
   }
 
@@ -1841,8 +2146,20 @@ export function syncVideoTextureCulling(viewportOverride = undefined) {
   return { paused, resumed, tracked: ownership.size };
 }
 
-function scheduleVideoCullingSync(delayMs = 80) {
+function scheduleVideoCullingSync(delayMs = 80, trailingDebounce = false) {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVideoCulling) return;
+  if (trailingDebounce) {
+    if (_videoCullTimer !== null) {
+      clearTimeout(_videoCullTimer);
+      _videoCullTimer = null;
+    }
+    _videoCullTimer = setTimeout(() => {
+      _videoCullTimer = null;
+      _videoCullLastRun = performance.now();
+      syncVideoTextureCulling();
+    }, Math.max(16, delayMs));
+    return;
+  }
   if (_videoCullTimer !== null) return;
   const now = performance.now();
   const wait = Math.max(16, delayMs - Math.max(0, now - _videoCullLastRun));
@@ -1875,7 +2192,16 @@ export function installGpuPerfEngine() {
     patchTokenUiSprites();
   }
 
+  patchVideoResourceUpdates();
+  if (!_videoVisibilityBound && typeof globalThis.document?.addEventListener === "function") {
+    _videoVisibilityBound = true;
+    globalThis.document.addEventListener("visibilitychange", () => {
+      syncVideoTextureCulling();
+    });
+  }
+
   Hooks.once("ready", () => {
+    patchVideoResourceUpdates();
     patchSequencerEmptyLayer();
     if (!isPrimePerfActive()) {
       patchDnd5eMapLocationIcons();
@@ -1889,6 +2215,7 @@ export function installGpuPerfEngine() {
     if (!isPrimePerfActive()) {
       patchDnd5eMapLocationIcons();
       patchDnd5eHpBars();
+      patchInterfaceVoidFilter();
       attachTokenUiBatcher();
       attachWallsBatcher();
       applyLightingRenderScale();
@@ -1899,7 +2226,11 @@ export function installGpuPerfEngine() {
     setTimeout(() => syncVideoTextureCulling(), 300);
   });
 
-  Hooks.on("canvasPan", () => scheduleVideoCullingSync(140));
+  Hooks.on("canvasPan", () => {
+    scheduleVideoCullingSync(180, true);
+  });
+  Hooks.on("hoverToken", () => scheduleVideoCullingSync(16));
+  Hooks.on("controlToken", () => scheduleVideoCullingSync(16));
   Hooks.on("visibilityRefresh", () => scheduleVideoCullingSync(120));
   Hooks.on("refreshToken", () => scheduleVideoCullingSync(150));
   Hooks.on("updateToken", () => scheduleVideoCullingSync(100));

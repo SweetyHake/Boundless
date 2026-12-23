@@ -2,13 +2,22 @@ import { installLazyTokenLayerPatch } from "./token-streamer.mjs";
 import { installGlobalSelectionPatches } from "./boundless-selection.mjs";
 import { PERF_CONFIG } from "./perf-patcher.mjs";
 import { installGpuPerfEngine, refreshGpuPerfSettings } from "./perf-gpu.mjs";
-import { installCpuPerfEngine, resetCpuCaches } from "./perf-cpu.mjs";
+import { installCpuPerfEngine, installThirdPartyHookFilters, resetCpuCaches, installDeferredStartupItemDerived, flushDeferredWorldItemsSync } from "./perf-cpu.mjs";
 import { installAutoPerfEngine, updateStandardSceneCulling, restoreAllStandardCulling, cancelAutoPerfTimers, syncTextureLoaderCacheTtl } from "./perf-auto.mjs";
-import { installMaxFpsEngine, refreshMaxFps } from "./perf-fps.mjs";
 import { installSheetPerfEngine, refreshSheetPerfSettings } from "./perf-sheets.mjs";
 import { installLazyChatEngine, refreshLazyChatSettings } from "./perf-chat.mjs";
 import { installUiPerfEngine, refreshUiPerfSettings } from "./perf-ui.mjs";
 import { installWebpUploadEngine } from "./perf-webp-upload.mjs";
+import {
+  installWorldOptimizerUi,
+  openWorldOptimizer,
+  installAutoUnpackEngine,
+  installActivityTracker,
+  scheduleAutoArchiveCheck,
+  SETTING_AUTO_CONFIG,
+  SETTING_ACTIVITY_MAP,
+  DEFAULT_AUTOMATION_CONFIG
+} from "./world-optimizer.mjs";
 import { MAX_LOS_RADIUS_PX } from "./boundless-lighting.mjs";
 import { MODULE_ID } from "./utils.mjs";
 import { registerWrapper } from "./wrapper.mjs";
@@ -170,11 +179,9 @@ export function syncPerfConfigFromSettings() {
   PERF_CONFIG.perfFogOcclusionThrottle = cpu;
   PERF_CONFIG.perfEnrichCache = cpu;
   PERF_CONFIG.perfPanDeferHover = cpu;
-  PERF_CONFIG.perfMaxFps = Math.max(0, Math.min(240, Math.round(Number(read("perfMaxFps", 0)) || 0)));
   PERF_CONFIG.perfSheetRenderMerge = Boolean(read("perfSheetRenderMerge", true));
   PERF_CONFIG.perfLazyChat = Boolean(read("perfLazyChat", true));
   PERF_CONFIG.perfDragResize = Boolean(read("perfDragResize", true));
-  PERF_CONFIG.perfReduceUiEffects = Boolean(read("perfReduceUiEffects", false));
   PERF_CONFIG.perfWebpUpload = Boolean(read("perfWebpUpload", false));
   PERF_CONFIG.perfAutoCulling = auto;
   PERF_CONFIG.perfVramCleanup = auto;
@@ -186,9 +193,11 @@ export function registerBoundlessHooks(controller) {
     if (game.settings?.register) {
       const onPerfChange = () => {
         syncPerfConfigFromSettings();
+        if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
+          flushDeferredWorldItemsSync();
+        }
         resetCpuCaches({ flushPending: true });
         refreshGpuPerfSettings();
-        refreshMaxFps();
         refreshSheetPerfSettings();
         refreshLazyChatSettings();
         refreshUiPerfSettings();
@@ -287,16 +296,6 @@ export function registerBoundlessHooks(controller) {
         default: false,
         onChange: onPerfChange
       });
-      game.settings.register(MODULE_ID, "perfMaxFps", {
-        name: "BOUNDLESS.Perf.MaxFps",
-        hint: "BOUNDLESS.Perf.MaxFpsHint",
-        scope: "client",
-        config: true,
-        type: Number,
-        range: { min: 0, max: 240, step: 1 },
-        default: 0,
-        onChange: onPerfChange
-      });
       game.settings.register(MODULE_ID, "perfSheetRenderMerge", {
         name: "BOUNDLESS.Perf.SheetRenderMerge",
         hint: "BOUNDLESS.Perf.SheetRenderMergeHint",
@@ -324,15 +323,6 @@ export function registerBoundlessHooks(controller) {
         default: true,
         onChange: onPerfChange
       });
-      game.settings.register(MODULE_ID, "perfReduceUiEffects", {
-        name: "BOUNDLESS.Perf.ReduceUiEffects",
-        hint: "BOUNDLESS.Perf.ReduceUiEffectsHint",
-        scope: "client",
-        config: true,
-        type: Boolean,
-        default: false,
-        onChange: onPerfChange
-      });
       game.settings.register(MODULE_ID, "perfWebpUpload", {
         name: "BOUNDLESS.Perf.WebpUpload",
         hint: "BOUNDLESS.Perf.WebpUploadHint",
@@ -358,9 +348,23 @@ export function registerBoundlessHooks(controller) {
         default: "auto",
         onChange: (value) => controller.applyVramProfile(value)
       });
+      game.settings.register(MODULE_ID, SETTING_AUTO_CONFIG, {
+        scope: "world",
+        config: false,
+        type: Object,
+        default: { ...DEFAULT_AUTOMATION_CONFIG, autoPackTypes: { ...DEFAULT_AUTOMATION_CONFIG.autoPackTypes } }
+      });
+      game.settings.register(MODULE_ID, SETTING_ACTIVITY_MAP, {
+        scope: "world",
+        config: false,
+        type: Object,
+        default: {}
+      });
     }
     syncPerfConfigFromSettings();
     controller.applyVramProfile();
+    installDeferredStartupItemDerived();
+    installThirdPartyHookFilters();
   });
 
   Hooks.once("setup", () => {
@@ -374,17 +378,21 @@ export function registerBoundlessHooks(controller) {
     installGpuPerfEngine();
     installCpuPerfEngine();
     installAutoPerfEngine(controller);
-    installMaxFpsEngine();
     installSheetPerfEngine();
     installLazyChatEngine();
     installUiPerfEngine();
     installWebpUploadEngine();
+    installWorldOptimizerUi();
+    installAutoUnpackEngine();
+    installActivityTracker();
+    if (controller) controller.openWorldOptimizer = openWorldOptimizer;
   });
 
   Hooks.once("ready", () => {
     const mod = game.modules?.get?.(MODULE_ID);
     if (mod) mod.api = controller;
     controller._ensureSocket();
+    scheduleAutoArchiveCheck();
   });
 
   Hooks.on("canvasReady", (c) => {

@@ -18,7 +18,12 @@ let _vramTimer = null;
 let _prewarmTimer = null;
 let _prewarmGen = 0;
 let _tilePrewarmTimer = null;
+let _tilePrewarmFollowupTimer = null;
+let _pinnedTexKeepAliveTimer = null;
 let _tilePrewarmGen = 0;
+const _pinnedSceneBaseTextures = new Set();
+let _shaderPrewarmTimer = null;
+let _shaderPrewarmGen = 0;
 let _dsnWarmupTimer = null;
 let _dsnWarmupGen = 0;
 const _dsnWarmedKeys = new Set();
@@ -120,17 +125,27 @@ export function restoreAllStandardCulling() {
   if (!c) return;
   if (!_hasStandardCulling) return;
   _hasStandardCulling = false;
-  for (const tile of c.tiles?.placeables ?? []) restoreStdCull(tile.mesh);
+  for (const tile of c.tiles?.placeables ?? []) {
+    restoreStdCull(tile.mesh);
+    restoreStdCull(tile);
+  }
   for (const child of c.primary?.children ?? []) {
     if (child?._blStdCulled && typeof child.name === "string" && child.name.startsWith("empyrea-parallax-")) {
       restoreStdCull(child);
     }
   }
   for (const d of c.drawings?.placeables ?? []) restoreStdCull(d.shape);
-  for (const tok of c.tokens?.placeables ?? []) restoreStdCull(tok.mesh);
+  for (const tok of c.tokens?.placeables ?? []) {
+    restoreStdCull(tok.mesh);
+    restoreStdCull(tok);
+  }
   for (const al of c.lighting?.placeables ?? []) restoreStdCull(al.controls ?? al.controlIcon);
   for (const as of c.sounds?.placeables ?? []) restoreStdCull(as.controls ?? as.controlIcon);
-  for (const note of c.notes?.placeables ?? []) restoreStdCull(note.controlIcon ?? note.controls);
+  restoreStdCull(c.notes?.objects);
+  for (const note of c.notes?.placeables ?? []) {
+    restoreStdCull(note.controlIcon ?? note.controls);
+    restoreStdCull(note);
+  }
   for (const door of c.controls?.doors?.children ?? []) restoreStdCull(door);
   for (const wall of c.walls?.placeables ?? []) restoreStdCull(wall);
   for (const ls of c.effects?.lightSources ?? []) {
@@ -207,7 +222,6 @@ export function updateStandardSceneCulling() {
 
   // Tiles: only engage when scene has >= 12 tiles
   const tiles = c.tiles?.placeables ?? [];
-  const tilesHi = Boolean(c.tiles?.highlightObjects);
   let tileInViewById = null;
   if (tiles.length >= 12) {
     tileInViewById = new Map();
@@ -215,8 +229,9 @@ export function updateStandardSceneCulling() {
       const t = tiles[i];
       const mesh = t.mesh;
       if (!mesh || mesh.destroyed) continue;
-      if (tilesHi || t.controlled || t.hover || t.isPreview) {
+      if (t.controlled || t.hover || t.isPreview) {
         restoreStdCull(mesh);
+        restoreStdCull(t);
         if (t.id) tileInViewById.set(t.id, true);
         continue;
       }
@@ -243,9 +258,13 @@ export function updateStandardSceneCulling() {
       }
       if (t.id) tileInViewById.set(t.id, inView);
       if (applyStdCull(mesh, inView)) culledTiles++;
+      applyStdCull(t, inView);
     }
   } else {
-    for (let i = 0; i < tiles.length; i++) restoreStdCull(tiles[i].mesh);
+    for (let i = 0; i < tiles.length; i++) {
+      restoreStdCull(tiles[i].mesh);
+      restoreStdCull(tiles[i]);
+    }
   }
 
   // Sync culling for Empyrea parallax auxiliary shadow/under sprites attached directly to PrimaryCanvasGroup
@@ -270,13 +289,12 @@ export function updateStandardSceneCulling() {
 
   // Drawings in PrimaryCanvasGroup: engage when scene has >= 4 drawings
   const drawings = c.drawings?.placeables ?? [];
-  const drawingsHi = Boolean(c.drawings?.highlightObjects);
   if (drawings.length >= 4) {
     for (let i = 0; i < drawings.length; i++) {
       const d = drawings[i];
       const shape = d?.shape;
       if (!shape || shape.destroyed) continue;
-      if (drawingsHi || d.controlled || d.hover || d.isPreview) {
+      if (d.controlled || d.hover || d.isPreview) {
         restoreStdCull(shape);
         continue;
       }
@@ -299,9 +317,8 @@ export function updateStandardSceneCulling() {
     for (let i = 0; i < drawings.length; i++) restoreStdCull(drawings[i]?.shape);
   }
 
-  // Off-screen Token primary meshes (also skips expensive per-token mesh filters like CorpseHolesFilter)
+  // Off-screen Token primary meshes & Token containers (highlightObjects never needs off-screen tokens)
   const tokens = c.tokens?.placeables ?? [];
-  const tokensHi = Boolean(c.tokens?.highlightObjects);
   let shouldCullTokens = tokens.length >= 4;
   if (!shouldCullTokens) {
     for (let i = 0; i < tokens.length; i++) {
@@ -314,14 +331,15 @@ export function updateStandardSceneCulling() {
       const mesh = tok?.mesh;
       if (!mesh || mesh.destroyed) continue;
       if (
-        tokensHi ||
         tok.controlled ||
         tok.hover ||
         tok.isPreview ||
         tok.movementAnimationPromise ||
-        (tok.animationContexts?.size > 0)
+        (tok.animationContexts?.size > 0) ||
+        (tok.targeted?.size > 0)
       ) {
         restoreStdCull(mesh);
+        restoreStdCull(tok);
         continue;
       }
       const w = Number(tok.w ?? tok.bounds?.width ?? 100) || 100;
@@ -332,21 +350,24 @@ export function updateStandardSceneCulling() {
       const pad = Math.max(w, h) * 0.85;
       const inView = rectsIntersect(x0 - pad, y0 - pad, x0 + w + pad, y0 + h + pad, vp);
       if (applyStdCull(mesh, inView)) culledTokenMeshes++;
+      applyStdCull(tok, inView);
     }
   } else {
-    for (let i = 0; i < tokens.length; i++) restoreStdCull(tokens[i]?.mesh);
+    for (let i = 0; i < tokens.length; i++) {
+      restoreStdCull(tokens[i]?.mesh);
+      restoreStdCull(tokens[i]);
+    }
   }
 
-  // Light control icons
+  // Light control icons (only iterate when lighting layer is active or highlighted)
   const lights = c.lighting?.placeables ?? [];
-  const lightsVisible = c.lighting?.objects?.visible !== false && c.lighting?.visible !== false;
-  const lightsHi = Boolean(c.lighting?.highlightObjects);
+  const lightsVisible = Boolean(c.lighting?.active || c.lighting?.highlightObjects) && c.lighting?.objects?.visible !== false && c.lighting?.visible !== false;
   if (lightsVisible && lights.length >= 20) {
     for (let i = 0; i < lights.length; i++) {
       const al = lights[i];
       const icon = al.controls ?? al.controlIcon;
       if (!icon || icon.destroyed) continue;
-      if (lightsHi || al.controlled || al.hover || al.isPreview) {
+      if (al.controlled || al.hover || al.isPreview) {
         restoreStdCull(icon);
         continue;
       }
@@ -360,16 +381,15 @@ export function updateStandardSceneCulling() {
     for (let i = 0; i < lights.length; i++) restoreStdCull(lights[i].controls ?? lights[i].controlIcon);
   }
 
-  // Sound control icons
+  // Sound control icons (only iterate when sounds layer is active or highlighted)
   const sounds = c.sounds?.placeables ?? [];
-  const soundsVisible = c.sounds?.objects?.visible !== false && c.sounds?.visible !== false;
-  const soundsHi = Boolean(c.sounds?.highlightObjects);
+  const soundsVisible = Boolean(c.sounds?.active || c.sounds?.highlightObjects) && c.sounds?.objects?.visible !== false && c.sounds?.visible !== false;
   if (soundsVisible && sounds.length >= 20) {
     for (let i = 0; i < sounds.length; i++) {
       const as = sounds[i];
       const icon = as.controls ?? as.controlIcon;
       if (!icon || icon.destroyed) continue;
-      if (soundsHi || as.controlled || as.hover || as.isPreview) {
+      if (as.controlled || as.hover || as.isPreview) {
         restoreStdCull(icon);
         continue;
       }
@@ -383,25 +403,35 @@ export function updateStandardSceneCulling() {
     for (let i = 0; i < sounds.length; i++) restoreStdCull(sounds[i].controls ?? sounds[i].controlIcon);
   }
 
-  // Note control icons
+  // Note containers & control icons (cull whole Note + skip hidden NotesLayer objects subtree)
   const notes = c.notes?.placeables ?? [];
-  const notesVisible = c.notes?.visible !== false && c.notes?.objects?.visible !== false;
-  const notesHi = Boolean(c.notes?.highlightObjects);
-  if (notesVisible && notes.length >= 8) {
-    for (let i = 0; i < notes.length; i++) {
-      const n = notes[i];
-      const icon = n.controlIcon ?? n.controls;
-      if (!icon || icon.destroyed) continue;
-      if (notesHi || n.controlled || n.hover || n.isPreview) {
-        restoreStdCull(icon);
-        continue;
+  const notesToggleOn = Boolean(globalThis.game?.settings?.get?.("core", "notesDisplayToggle"));
+  const notesVisible = Boolean(c.notes?.active || c.notes?.highlightObjects || notesToggleOn) && c.notes?.visible !== false && c.notes?.objects?.visible !== false;
+  if (!notesVisible && notes.length >= 8) {
+    applyStdCull(c.notes?.objects, false);
+  } else {
+    restoreStdCull(c.notes?.objects);
+    if (notesVisible && notes.length >= 8) {
+      for (let i = 0; i < notes.length; i++) {
+        const n = notes[i];
+        const icon = n.controlIcon ?? n.controls;
+        if (n.controlled || n.hover || n.isPreview) {
+          restoreStdCull(icon);
+          restoreStdCull(n);
+          continue;
+        }
+        const x = n.document?.x ?? 0;
+        const y = n.document?.y ?? 0;
+        const inView = x >= vp.minX && x <= vp.maxX && y >= vp.minY && y <= vp.maxY;
+        if (icon && !icon.destroyed) applyStdCull(icon, inView);
+        applyStdCull(n, inView);
       }
-      const x = n.document?.x ?? 0;
-      const y = n.document?.y ?? 0;
-      applyStdCull(icon, x >= vp.minX && x <= vp.maxX && y >= vp.minY && y <= vp.maxY);
+    } else if (notesVisible) {
+      for (let i = 0; i < notes.length; i++) {
+        restoreStdCull(notes[i].controlIcon ?? notes[i].controls);
+        restoreStdCull(notes[i]);
+      }
     }
-  } else if (notesVisible) {
-    for (let i = 0; i < notes.length; i++) restoreStdCull(notes[i].controlIcon ?? notes[i].controls);
   }
 
   // DoorControl icons
@@ -411,23 +441,33 @@ export function updateStandardSceneCulling() {
     for (let i = 0; i < doors.length; i++) {
       const d = doors[i];
       if (!d || d.destroyed) continue;
+      const wasCulled = Boolean(d._blStdCulled);
       const inView = d.x >= vp.minX && d.x <= vp.maxX && d.y >= vp.minY && d.y <= vp.maxY;
       if (applyStdCull(d, inView)) culledDoors++;
+      else if (wasCulled) {
+        try { d.visible = d.isVisible; } catch {}
+      }
     }
   } else {
-    for (let i = 0; i < doors.length; i++) restoreStdCull(doors[i]);
+    for (let i = 0; i < doors.length; i++) {
+      const d = doors[i];
+      const wasCulled = Boolean(d?._blStdCulled);
+      restoreStdCull(d);
+      if (wasCulled && d && !d.destroyed) {
+        try { d.visible = d.isVisible; } catch {}
+      }
+    }
   }
 
-  // WallsLayer frustum culling (tight margin so off-screen walls don't flood the walls layer)
+  // WallsLayer frustum culling (only when WallsLayer is actually active/highlighted; skips 2000+ walls on token pan)
   const walls = c.walls?.placeables ?? [];
-  const wallsVisible = c.walls?.objects?.visible !== false && c.walls?.visible !== false;
-  const wallsHi = Boolean(c.walls?.highlightObjects);
+  const wallsVisible = Boolean(c.walls?.active || c.walls?.highlightObjects) && c.walls?.objects?.visible !== false && c.walls?.visible !== false;
   if (wallsVisible && walls.length >= 60) {
     const wallVp = computeExpandedViewport(c.stage, c.app?.renderer?.screen, 0.08, 60) ?? vp;
     for (let i = 0; i < walls.length; i++) {
       const w = walls[i];
       if (!w || w.destroyed) continue;
-      if (wallsHi || w.controlled || w.hover || w.isPreview) {
+      if (w.controlled || w.hover || w.isPreview) {
         restoreStdCull(w);
         continue;
       }
@@ -534,7 +574,32 @@ export function updateStandardLightMeshCulling(vp = null) {
   return culledLightMeshes;
 }
 
+const LIGHT_ANIM_MIN_INTERVAL_MS = 15.5; // ~60 Hz light shader animation cap on 144/240 Hz monitors
 let _lightAnimPatched = false;
+let _culledTransformPatched = false;
+
+export function shouldStepLightAnimation(source, dt, now = performance.now(), minIntervalMs = LIGHT_ANIM_MIN_INTERVAL_MS) {
+  if (!source || source.isPreview || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) {
+    return { run: true, dt };
+  }
+  const numDt = Number(dt) || 0;
+  // On <= 64 Hz displays (dt >= 15.5 ms), always step immediately with any accumulated remainder.
+  if (numDt >= minIntervalMs) {
+    const acc = (source._blLightAnimAccDt || 0) + numDt;
+    source._blLightAnimAccDt = 0;
+    source._blLightAnimLastAt = now;
+    return { run: true, dt: acc };
+  }
+  const lastAt = source._blLightAnimLastAt;
+  const acc = (source._blLightAnimAccDt || 0) + numDt;
+  if (lastAt === undefined || (now - lastAt) >= minIntervalMs) {
+    source._blLightAnimAccDt = 0;
+    source._blLightAnimLastAt = now;
+    return { run: true, dt: acc };
+  }
+  source._blLightAnimAccDt = acc;
+  return { run: false, dt: 0 };
+}
 
 export function patchLightSourceAnimate() {
   if (_lightAnimPatched) return true;
@@ -548,7 +613,12 @@ export function patchLightSourceAnimate() {
         perfStats.autoCulledLightAnims++;
         return;
       }
-      return wrapped(dt);
+      const step = shouldStepLightAnimation(this, dt, performance.now());
+      if (!step.run) {
+        perfStats.autoThrottledLightAnims++;
+        return;
+      }
+      return wrapped(step.dt);
     },
     { type: "MIXED", key: "auto:cullLightAnimate", perfMode: "FAST" }
   );
@@ -561,6 +631,41 @@ export function patchLightSourceAnimate() {
 
 export function _resetLightAnimatePatchForTests() {
   _lightAnimPatched = false;
+}
+
+export function patchCulledUpdateTransform() {
+  if (_culledTransformPatched) return true;
+  const targets = [
+    ["foundry.canvas.placeables.Token.prototype.updateTransform", "auto:skipCulledTokenTransform"],
+    ["foundry.canvas.placeables.Tile.prototype.updateTransform", "auto:skipCulledTileTransform"],
+    ["foundry.canvas.placeables.Note.prototype.updateTransform", "auto:skipCulledNoteTransform"],
+    ["foundry.canvas.placeables.Wall.prototype.updateTransform", "auto:skipCulledWallTransform"],
+    ["foundry.canvas.containers.DoorControl.prototype.updateTransform", "auto:skipCulledDoorTransform"]
+  ];
+  let installed = 0;
+  for (const [path, key] of targets) {
+    const h = wrapPathMethod(
+      path,
+      function (wrapped) {
+        if (this._blStdCulled && PERF_CONFIG.perfEnabled && PERF_CONFIG.perfAutoCulling) {
+          perfStats.autoCulledTransformsSkipped++;
+          return;
+        }
+        return wrapped();
+      },
+      { type: "MIXED", key, perfMode: "FAST" }
+    );
+    if (h) installed++;
+  }
+  if (installed > 0) {
+    _culledTransformPatched = true;
+    return true;
+  }
+  return false;
+}
+
+export function _resetCulledTransformPatchForTests() {
+  _culledTransformPatched = false;
 }
 
 export function shouldRunPanStandardCulling(stage, lastCam, minMovePx = 140, minScaleDelta = 0.06) {
@@ -904,6 +1009,7 @@ function scheduleStandardLevelPrewarm() {
 export function cancelAutoPerfTimers() {
   _prewarmGen++;
   _tilePrewarmGen++;
+  _shaderPrewarmGen++;
   _dsnWarmupGen++;
   if (_cullTimer) { clearTimeout(_cullTimer); _cullTimer = null; }
   if (_cullRaf !== null && typeof globalThis.cancelAnimationFrame === "function") {
@@ -917,9 +1023,170 @@ export function cancelAutoPerfTimers() {
   if (_vramTimer) { clearTimeout(_vramTimer); _vramTimer = null; }
   if (_prewarmTimer) { clearTimeout(_prewarmTimer); _prewarmTimer = null; }
   if (_tilePrewarmTimer) { clearTimeout(_tilePrewarmTimer); _tilePrewarmTimer = null; }
+  if (_tilePrewarmFollowupTimer) { clearTimeout(_tilePrewarmFollowupTimer); _tilePrewarmFollowupTimer = null; }
+  if (_pinnedTexKeepAliveTimer) { clearInterval(_pinnedTexKeepAliveTimer); _pinnedTexKeepAliveTimer = null; }
+  _pinnedSceneBaseTextures.clear();
+  if (_shaderPrewarmTimer) { clearTimeout(_shaderPrewarmTimer); _shaderPrewarmTimer = null; }
   if (_dsnWarmupTimer) { clearTimeout(_dsnWarmupTimer); _dsnWarmupTimer = null; }
   if (_panCullTrailingTimer) { clearTimeout(_panCullTrailingTimer); _panCullTrailingTimer = null; }
   _lastCullCam = null;
+}
+
+// ---------------------------------------------------------------------------
+// 3c. Quiet Idle 1x1 GPU Shader Pre-warming for Vision & Effects Pipelines
+// ---------------------------------------------------------------------------
+
+export function collectUncompiledVisionShaders() {
+  const queue = [];
+  const seenProgs = new Set();
+  const isCompiled = (prog) => Boolean(prog?.glPrograms && Object.keys(prog.glPrograms).length > 0);
+  const addShader = (shader, owned = false) => {
+    const prog = shader?.program;
+    if (!prog || seenProgs.has(prog) || isCompiled(prog)) return;
+    seenProgs.add(prog);
+    queue.push({ shader, owned });
+  };
+  const addShaderClass = (cls) => {
+    if (!cls || typeof cls.create !== "function") return;
+    if (cls._program && (seenProgs.has(cls._program) || isCompiled(cls._program))) return;
+    try {
+      const sh = cls.create();
+      if (sh?.program) addShader(sh, true);
+    } catch {}
+  };
+
+  // 1. Core PointVisionSource shaders (compiled lazily on GM's first token selection -> 350-500ms ANGLE D3D11 stall)
+  const pvsLayers = globalThis.foundry?.canvas?.sources?.PointVisionSource?._layers;
+  if (pvsLayers && typeof pvsLayers === "object") {
+    for (const layer of Object.values(pvsLayers)) {
+      if (layer?.defaultShader) addShaderClass(layer.defaultShader);
+    }
+  }
+  const coreShaders = globalThis.foundry?.canvas?.rendering?.shaders;
+  if (coreShaders) {
+    for (const name of ["BackgroundVisionShader", "IlluminationVisionShader", "ColorationVisionShader"]) {
+      if (coreShaders[name]) addShaderClass(coreShaders[name]);
+    }
+  }
+  for (const mode of Object.values(globalThis.CONFIG?.Canvas?.visionModes ?? {})) {
+    if (mode?.lighting?.background?.shader) addShaderClass(mode.lighting.background.shader);
+    if (mode?.lighting?.illumination?.shader) addShaderClass(mode.lighting.illumination.shader);
+    if (mode?.lighting?.coloration?.shader) addShaderClass(mode.lighting.coloration.shader);
+    if (mode?.vision?.shader) addShaderClass(mode.vision.shader);
+  }
+
+  // 2. Existing custom effect mesh shaders (e.g. empyrea-api darkLos*).
+  // NEVER bind live `PIXI.Filter` instances (VisibilityFilter, AlphaBlurFilter, VisualEffectsMaskingFilter)
+  // outside `FilterSystem.applyFilter`: calling `renderer.shader.bind(filter)` before its first filter pass
+  // injects `uniforms.globals` before `filterGlobals`/`uSampler` and caches a broken uniform sync with
+  // `outputFrame = (0,0,0,0)`, permanently blanking Fog of War / VisibilityFilter until reload!
+  // Also never bind live `node.shader` objects directly — wrap uncompiled mesh programs in a disposable PIXI.Shader.
+  const c = globalThis.canvas;
+  const PixiShader = globalThis.PIXI?.Shader;
+  const PixiFilter = globalThis.PIXI?.Filter;
+  const visitNode = (node, depth = 0) => {
+    if (!node || node.destroyed || depth > 3) return;
+    const sh = node.shader;
+    if (sh?.program && !(PixiFilter && sh instanceof PixiFilter)) {
+      if (typeof PixiShader === "function") {
+        try {
+          addShader(new PixiShader(sh.program), true);
+        } catch {}
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (let i = 0; i < node.children.length; i++) visitNode(node.children[i], depth + 1);
+    }
+  };
+  visitNode(c?.effects);
+  visitNode(c?.visibility);
+  visitNode(c?.masks?.vision);
+
+  // 3. Prewarm animated light & darkness shaders that were culled off-screen at canvasReady
+  //    so panning into a new district never hits a 100-200ms synchronous GLSL compile stall.
+  if (typeof PixiShader === "function") {
+    const addLightMeshProg = (mesh) => {
+      const sh = mesh?.shader;
+      if (!sh?.program || (PixiFilter && sh instanceof PixiFilter)) return;
+      try { addShader(new PixiShader(sh.program), true); } catch {}
+    };
+    for (const ls of c?.effects?.lightSources ?? []) {
+      if (!ls?.layers) continue;
+      addLightMeshProg(ls.layers.background?.mesh);
+      addLightMeshProg(ls.layers.illumination?.mesh);
+      addLightMeshProg(ls.layers.coloration?.mesh);
+    }
+    for (const ds of c?.effects?.darknessSources ?? []) {
+      if (!ds?.layers) continue;
+      addLightMeshProg(ds.layers.darkness?.mesh);
+    }
+  }
+  return queue;
+}
+
+export function scheduleVisionShaderPrewarm(initialDelayMs = 200) {
+  if (_shaderPrewarmTimer) { clearTimeout(_shaderPrewarmTimer); _shaderPrewarmTimer = null; }
+  _shaderPrewarmGen++;
+  const gen = _shaderPrewarmGen;
+
+  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
+  if (!globalThis.canvas?.ready) return;
+
+  _shaderPrewarmTimer = setTimeout(async () => {
+    _shaderPrewarmTimer = null;
+    if (gen !== _shaderPrewarmGen || !globalThis.canvas?.ready || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
+    const renderer = globalThis.canvas?.app?.renderer;
+    const PIXI_NS = globalThis.PIXI;
+    if (!renderer?.shader?.bind || !renderer?.renderTexture?.bind || !renderer?.geometry?.bind || !PIXI_NS?.RenderTexture || !PIXI_NS?.Geometry) {
+      return;
+    }
+
+    const queue = collectUncompiledVisionShaders();
+    if (!queue.length) return;
+
+    let rt = null;
+    let geom = null;
+    try {
+      rt = PIXI_NS.RenderTexture.create({ width: 1, height: 1, resolution: 1 });
+      geom = new PIXI_NS.Geometry()
+        .addAttribute("aVertexPosition", [0, 0, 1, 0, 0, 1], 2)
+        .addAttribute("aTextureCoord", [0, 0, 1, 0, 0, 1], 2)
+        .addAttribute("aDepthValue", [0, 0, 0], 1);
+
+      for (let i = 0; i < queue.length; i++) {
+        await waitIdleSlot(800, 24);
+        if (gen !== _shaderPrewarmGen || !globalThis.canvas?.ready || !PERF_CONFIG.perfEnabled) break;
+        const { shader } = queue[i];
+        const prog = shader?.program;
+        if (!prog || (prog.glPrograms && Object.keys(prog.glPrograms).length > 0)) continue;
+        try {
+          renderer.renderTexture.bind(rt);
+          renderer.shader.bind(shader);
+          renderer.geometry.bind(geom, shader);
+          renderer.geometry.draw(PIXI_NS.DRAW_MODES?.TRIANGLES ?? 4, 3, 0);
+          perfStats.visionShadersPrewarmed++;
+        } catch {
+          // Fallback: binding alone still triggers gl.compileShader + gl.linkProgram in WebGL
+          try {
+            renderer.shader.bind(shader);
+            perfStats.visionShadersPrewarmed++;
+          } catch {}
+        } finally {
+          try { renderer.geometry.reset?.(); } catch {}
+          try { renderer.shader.reset?.(); } catch {}
+          try { renderer.renderTexture.bind(null); } catch {}
+        }
+        // Yield briefly between shader compilations so idle frames stay responsive
+        await new Promise((r) => setTimeout(r, 16));
+      }
+    } finally {
+      try { renderer.geometry.reset?.(); } catch {}
+      try { renderer.shader.reset?.(); } catch {}
+      try { renderer.renderTexture.bind(null); } catch {}
+      try { geom?.dispose?.(); } catch {}
+      try { rt?.destroy?.(true); } catch {}
+    }
+  }, initialDelayMs);
 }
 
 // ---------------------------------------------------------------------------
@@ -957,8 +1224,146 @@ export function collectUnuploadedStaticTileBaseTextures(tiles, maxBytesBudget = 
   return selected;
 }
 
-export function scheduleStandardTileTexturePrewarm(initialDelayMs = 850) {
+export function collectSceneStaticBaseTextures(canvasObj, maxBytesBudget = 512 * 1024 * 1024) {
+  if (!canvasObj) return [];
+  const seen = new Set();
+  const candidates = [];
+  const consider = (tex) => {
+    const bt = tex?.baseTexture;
+    if (!bt || bt.destroyed || !bt.valid || seen.has(bt)) return;
+    const srcEl = bt.resource?.source;
+    if (srcEl && srcEl.tagName === "VIDEO") return;
+    const w = bt.realWidth || bt.width || 0;
+    const h = bt.realHeight || bt.height || 0;
+    if (w <= 0 || h <= 0) return;
+    seen.add(bt);
+    const estBytes = Math.round(w * h * 4 * (bt.mipmap ? 1.33 : 1));
+    candidates.push({ bt, w, h, estBytes });
+  };
+
+  const tiles = canvasObj.tiles?.placeables;
+  if (Array.isArray(tiles)) {
+    for (let i = 0; i < tiles.length; i++) consider(tiles[i]?.mesh?.texture);
+  }
+  const primaryChildren = canvasObj.primary?.children;
+  if (Array.isArray(primaryChildren)) {
+    for (let i = 0; i < primaryChildren.length; i++) consider(primaryChildren[i]?.texture);
+  }
+  const tokens = canvasObj.tokens?.placeables;
+  if (Array.isArray(tokens)) {
+    for (let i = 0; i < tokens.length; i++) {
+      consider(tokens[i]?.mesh?.texture);
+      consider(tokens[i]?.ring?.subjectTexture);
+    }
+  }
+
+  candidates.sort((a, b) => b.estBytes - a.estBytes);
+  const selected = [];
+  let accBytes = 0;
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (accBytes + c.estBytes > maxBytesBudget) continue;
+    accBytes += c.estBytes;
+    selected.push(c);
+  }
+  return selected;
+}
+
+export function touchPinnedSceneTextures(renderer = globalThis.canvas?.app?.renderer) {
+  const gc = renderer?.textureGC;
+  if (!gc || typeof gc.count !== "number" || !_pinnedSceneBaseTextures.size) return 0;
+  const count = gc.count;
+  let touched = 0;
+  for (const bt of Array.from(_pinnedSceneBaseTextures)) {
+    if (!bt || bt.destroyed) {
+      _pinnedSceneBaseTextures.delete(bt);
+      continue;
+    }
+    if (bt._glTextures && Object.keys(bt._glTextures).length > 0) {
+      bt.touched = count;
+      touched++;
+    }
+  }
+  return touched;
+}
+
+export function _pinSceneBaseTextureForTests(bt) {
+  if (bt) _pinnedSceneBaseTextures.add(bt);
+}
+
+export function _getPinnedSceneTextureCountForTests() {
+  return _pinnedSceneBaseTextures.size;
+}
+
+function ensurePinnedTextureKeepAlive() {
+  if (_pinnedTexKeepAliveTimer) return;
+  // PixiJS TextureGCSystem defaults to maxIdle=3600 frames (only 25s at 144Hz!),
+  // which evicts culled off-screen tile textures and causes 60-200ms mid-pan re-uploads.
+  // Refreshing `bt.touched` every 12s keeps current-scene static textures resident until canvasTearDown.
+  _pinnedTexKeepAliveTimer = setInterval(() => {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling || !isStandardSceneActive()) {
+      clearInterval(_pinnedTexKeepAliveTimer);
+      _pinnedTexKeepAliveTimer = null;
+      _pinnedSceneBaseTextures.clear();
+      return;
+    }
+    touchPinnedSceneTextures();
+  }, 12000);
+}
+
+async function runStaticTexturePrewarmPass(gen, maxBytes) {
+  if (gen !== _tilePrewarmGen || !isStandardSceneActive() || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
+  const c = globalThis.canvas;
+  const renderer = c?.app?.renderer;
+  const texSys = renderer?.texture;
+  if (!texSys || typeof texSys.bind !== "function") return;
+
+  const sceneStatic = collectSceneStaticBaseTextures(c, maxBytes);
+  const toUpload = [];
+  for (let i = 0; i < sceneStatic.length; i++) {
+    const item = sceneStatic[i];
+    _pinnedSceneBaseTextures.add(item.bt);
+    const glMap = item.bt._glTextures;
+    if (!glMap || Object.keys(glMap).length === 0) {
+      toUpload.push(item);
+    }
+  }
+  if (_pinnedSceneBaseTextures.size) {
+    touchPinnedSceneTextures(renderer);
+    ensurePinnedTextureKeepAlive();
+  }
+  if (!toUpload.length) return;
+
+  let smallBatch = 0;
+  for (let i = 0; i < toUpload.length; i++) {
+    const item = toUpload[i];
+    const isLarge = item.w >= 1024 || item.h >= 1024;
+    if (isLarge || smallBatch === 0) {
+      await waitIdleSlot(1200, 32);
+      if (gen !== _tilePrewarmGen || !isStandardSceneActive() || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
+    }
+    const bt = item.bt;
+    if (!bt || bt.destroyed || !bt.valid) continue;
+    if (bt._glTextures && Object.keys(bt._glTextures).length > 0) continue;
+    try {
+      texSys.bind(bt);
+      if (typeof renderer?.textureGC?.count === "number") bt.touched = renderer.textureGC.count;
+      perfStats.tileTexturesPrewarmed++;
+    } catch {}
+    if (isLarge) {
+      smallBatch = 0;
+      if (item.w >= 2048 || item.h >= 2048) {
+        await new Promise((r) => setTimeout(r, 24));
+      }
+    } else {
+      smallBatch = (smallBatch + 1) % 4;
+    }
+  }
+}
+
+export function scheduleStandardTileTexturePrewarm(initialDelayMs = 250) {
   if (_tilePrewarmTimer) { clearTimeout(_tilePrewarmTimer); _tilePrewarmTimer = null; }
+  if (_tilePrewarmFollowupTimer) { clearTimeout(_tilePrewarmFollowupTimer); _tilePrewarmFollowupTimer = null; }
   _tilePrewarmGen++;
   const gen = _tilePrewarmGen;
 
@@ -967,33 +1372,17 @@ export function scheduleStandardTileTexturePrewarm(initialDelayMs = 850) {
 
   const profile = _controllerRef?.texMgr?.effectiveProfile ?? _controllerRef?.texMgr?.vramProfile ?? _controllerRef?.vramProfile;
   if (profile === "low") return;
-  const maxBytes = profile === "medium" ? 256 * 1024 * 1024 : 640 * 1024 * 1024;
+  const maxBytes = profile === "medium" ? 512 * 1024 * 1024 : 1536 * 1024 * 1024;
 
   _tilePrewarmTimer = setTimeout(async () => {
     _tilePrewarmTimer = null;
+    await runStaticTexturePrewarmPass(gen, maxBytes);
+    // Second quiet sweep catches late-loading remote/parallax textures that became valid after initialDelayMs.
     if (gen !== _tilePrewarmGen || !isStandardSceneActive() || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
-    const renderer = globalThis.canvas?.app?.renderer;
-    const texSys = renderer?.texture;
-    if (!texSys || typeof texSys.bind !== "function") return;
-    const queue = collectUnuploadedStaticTileBaseTextures(globalThis.canvas?.tiles?.placeables, maxBytes);
-    if (!queue.length) return;
-
-    for (let i = 0; i < queue.length; i++) {
-      await waitIdleSlot(1200, 40);
-      if (gen !== _tilePrewarmGen || !isStandardSceneActive() || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
-      const item = queue[i];
-      const bt = item.bt;
-      if (!bt || bt.destroyed || !bt.valid) continue;
-      if (bt._glTextures && Object.keys(bt._glTextures).length > 0) continue;
-      try {
-        texSys.bind(bt);
-        perfStats.tileTexturesPrewarmed++;
-      } catch {}
-      // Give the GPU driver a brief breather after large (>= 2048px) texture uploads.
-      if (item.w >= 2048 || item.h >= 2048) {
-        await new Promise((r) => setTimeout(r, 32));
-      }
-    }
+    _tilePrewarmFollowupTimer = setTimeout(() => {
+      _tilePrewarmFollowupTimer = null;
+      runStaticTexturePrewarmPass(gen, maxBytes);
+    }, 3000);
   }, initialDelayMs);
 }
 
@@ -1150,6 +1539,86 @@ export function _resetDsnWarmupForTests() {
 }
 
 // ---------------------------------------------------------------------------
+// 2c. TextureLoader Concurrency Cap & Stall Recovery (eliminates 38% hang on 100+ asset scenes)
+// ---------------------------------------------------------------------------
+
+const DEFAULT_TEXTURE_LOAD_CONCURRENCY = 12;
+const TEXTURE_LOAD_STALL_TIMEOUT_MS = 15_000;
+const TEXTURE_LOAD_RETRY_TIMEOUT_MS = 10_000;
+let _textureLoadPatched = false;
+
+export function resolveTextureLoadOptions(sources, options) {
+  if (!PERF_CONFIG.perfEnabled) return options;
+  if (options && Number(options.maxConcurrent) > 0) return options;
+  let count = 0;
+  if (Array.isArray(sources)) count = sources.length;
+  else if (sources && typeof sources.size === "number") count = sources.size;
+  if (count < 16) return options;
+  return { ...(options && typeof options === "object" ? options : {}), maxConcurrent: DEFAULT_TEXTURE_LOAD_CONCURRENCY };
+}
+
+function patchTextureLoaderConcurrency() {
+  if (_textureLoadPatched) return false;
+  const TL = globalThis.foundry?.canvas?.TextureLoader;
+  if (!TL?.prototype?.load) return false;
+
+  const okLoad = wrapPathMethod("foundry.canvas.TextureLoader.prototype.load", function (wrapped, sources, options) {
+    return wrapped(sources, resolveTextureLoadOptions(sources, options));
+  }, { key: "auto:textureLoadConcurrency", type: "WRAPPER", perfMode: "FAST" });
+
+  if (typeof TL.prototype.loadTexture === "function") {
+    wrapPathMethod("foundry.canvas.TextureLoader.prototype.loadTexture", function (wrapped, src) {
+      if (!PERF_CONFIG.perfEnabled || !src || typeof src !== "string") {
+        return wrapped(src);
+      }
+      const primary = Promise.resolve().then(() => wrapped(src));
+      let stallTimer = null;
+      const timeoutSentinel = Symbol("texStall");
+      const raced = Promise.race([
+        primary,
+        new Promise((resolve) => {
+          stallTimer = setTimeout(() => resolve(timeoutSentinel), TEXTURE_LOAD_STALL_TIMEOUT_MS);
+        })
+      ]);
+      return raced.then(async (res) => {
+        if (stallTimer !== null) {
+          clearTimeout(stallTimer);
+          stallTimer = null;
+        }
+        if (res !== timeoutSentinel) return res;
+        // Suppress late unhandled rejections from the stalled original promise
+        primary.catch(() => {});
+        console.warn(`${MODULE_ID} | TextureLoader stalled >${TEXTURE_LOAD_STALL_TIMEOUT_MS}ms, retrying with cache-bust: ${src}`);
+        const bustFn = globalThis.foundry?.utils?.getCacheBustURL;
+        const bustSrc = typeof bustFn === "function" ? bustFn(src) : `${src}${src.includes("?") ? "&" : "?"}bl=${Date.now()}`;
+        let retryTimer = null;
+        try {
+          const retryProm = Promise.resolve().then(() => wrapped(bustSrc));
+          retryProm.catch(() => {});
+          const retryRes = await Promise.race([
+            retryProm,
+            new Promise((resolve) => {
+              retryTimer = setTimeout(() => resolve(null), TEXTURE_LOAD_RETRY_TIMEOUT_MS);
+            })
+          ]);
+          if (retryRes && typeof this?.setCache === "function") {
+            try { this.setCache(src, retryRes); } catch {}
+          }
+          return retryRes ?? null;
+        } catch {
+          return null;
+        } finally {
+          if (retryTimer !== null) clearTimeout(retryTimer);
+        }
+      });
+    }, { key: "auto:textureLoadStallGuard", type: "WRAPPER", perfMode: "FAST" });
+  }
+
+  if (okLoad) _textureLoadPatched = true;
+  return Boolean(okLoad);
+}
+
+// ---------------------------------------------------------------------------
 // Lifecycle Installer
 // ---------------------------------------------------------------------------
 
@@ -1167,13 +1636,16 @@ export function installAutoPerfEngine(controller) {
   }
 
   syncTextureLoaderCacheTtl();
+  patchTextureLoaderConcurrency();
 
   if (globalThis.game?.settings?.get?.("core", "noCanvas")) return;
 
   Hooks.on("canvasReady", () => {
     syncTextureLoaderCacheTtl();
     patchLightSourceAnimate();
+    patchCulledUpdateTransform();
     updateStandardSceneCulling();
+    scheduleVisionShaderPrewarm();
     scheduleStandardTileTexturePrewarm();
     scheduleVramCleanup();
     scheduleStandardLevelPrewarm();
@@ -1209,7 +1681,10 @@ export function installAutoPerfEngine(controller) {
   }
 
   Hooks.on("controlToken", (tok, controlled) => {
-    if (controlled && tok?.mesh) restoreStdCull(tok.mesh);
+    if (controlled && tok) {
+      restoreStdCull(tok.mesh);
+      restoreStdCull(tok);
+    }
   });
 
   for (const h of [
@@ -1257,6 +1732,7 @@ export function installAutoPerfEngine(controller) {
     markStandardDepthMaskDirty();
     if (changes && ("x" in changes || "y" in changes || "width" in changes || "height" in changes || "level" in changes || "hidden" in changes)) {
       restoreStdCull(doc?.object?.mesh);
+      restoreStdCull(doc?.object);
       scheduleStandardCulling(false);
     }
     if ((globalThis.canvas?.effects?.lightSources?.size ?? 0) < 4 && (globalThis.canvas?.effects?.darknessSources?.size ?? 0) < 4) return;

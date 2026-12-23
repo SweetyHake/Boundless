@@ -7,6 +7,14 @@ import {
   wrapFoundryMethod,
   wrapPathMethod
 } from "./perf-patcher.mjs";
+import {
+  coordinateAnimatedVisionWithWorker,
+  clearActiveWorkerApply,
+  installVisionWorkerPatch,
+  invalidateVisionWorkerState,
+  prewarmVisionWorkerForCanvas,
+  teardownVisionWorker
+} from "./perf-vision-worker.mjs";
 
 /**
  * Boundless CPU & Perception Optimizer (Foundry VTT v14+).
@@ -103,7 +111,29 @@ function installPanDeferHover() {
   if (!reg) return;
   _panDeferrer = deferrer;
 
-  Hooks.on("canvasPan", () => deferrer.onPan());
+  Hooks.on("canvasPan", (_canvas, pos) => {
+    deferrer.onPan();
+    if (!_deferredOffscreenVisTokens.size) {
+      _lastOffscreenPanX = NaN;
+      return;
+    }
+    const px = Number(pos?.x ?? globalThis.canvas?.stage?.pivot?.x);
+    const py = Number(pos?.y ?? globalThis.canvas?.stage?.pivot?.y);
+    const ps = Number(pos?.scale ?? globalThis.canvas?.stage?.scale?.x);
+    if (
+      Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(ps) &&
+      Number.isFinite(_lastOffscreenPanX) &&
+      Math.abs(px - _lastOffscreenPanX) < 120 &&
+      Math.abs(py - _lastOffscreenPanY) < 120 &&
+      Math.abs(ps - _lastOffscreenPanScale) < 0.03
+    ) {
+      return;
+    }
+    _lastOffscreenPanX = px;
+    _lastOffscreenPanY = py;
+    _lastOffscreenPanScale = ps;
+    flushDeferredOffscreenTokenVisibility(true);
+  });
   Hooks.on("canvasTearDown", () => deferrer.onTearDown());
   if (typeof globalThis.window?.addEventListener === "function") {
     window.addEventListener("pointerdown", (e) => deferrer.onPointerDown(e), { capture: true, passive: true });
@@ -439,15 +469,62 @@ const _fogThrottle = makeTickerThrottle(
 
 const _occMaskThrottle = makeTickerThrottle(
   "_updateOcclusionMask",
-  () => (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfFogOcclusionThrottle) ? 33 : 0,
+  () => {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfFogOcclusionThrottle) return 0;
+    return hasActiveTokenMoveAnimation() ? 65 : 33;
+  },
   { run: "occlusionRun", skip: "occlusionSkipped", trail: "occlusionTrailing" }
 );
 
 const _occObjThrottle = makeTickerThrottle(
   "_updateOccludedObjects",
-  () => (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfFogOcclusionThrottle) ? 33 : 0,
+  () => {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfFogOcclusionThrottle) return 0;
+    return hasActiveTokenMoveAnimation() ? 65 : 33;
+  },
   { run: "occObjRun", skip: "occObjSkipped", trail: "occObjTrailing" }
 );
+
+let _lastAnimPercUpdateMs = 0;
+const ANIM_PERCEPTION_UPDATE_MIN_MS = 45;
+
+export function isPureAnimOcclusionSoundFlags(flags) {
+  if (!flags || typeof flags !== "object") return false;
+  let hasTarget = false;
+  for (const k in flags) {
+    if (!flags[k]) continue;
+    if (k === "refreshSounds" || k === "refreshOcclusionMask" || k === "refreshOcclusionStates") {
+      hasTarget = true;
+    } else {
+      return false;
+    }
+  }
+  return hasTarget;
+}
+
+export function shouldThrottleAnimPerceptionUpdate(flags, ctx, now = performance.now()) {
+  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfFogOcclusionThrottle) return false;
+  if (!ctx || !ctx.context || !ctx.changed) return false;
+  if (!isPureAnimOcclusionSoundFlags(flags)) return false;
+  const { changed, context } = ctx;
+  if (
+    !(context.duration > 0) ||
+    !(context.time > 0) ||
+    context.time >= context.duration ||
+    ("elevation" in changed) ||
+    ("level" in changed) ||
+    ("width" in changed) ||
+    ("height" in changed) ||
+    ("depth" in changed)
+  ) {
+    return false;
+  }
+  if (_lastAnimPercUpdateMs > 0 && (now - _lastAnimPercUpdateMs) < ANIM_PERCEPTION_UPDATE_MIN_MS) {
+    return true;
+  }
+  _lastAnimPercUpdateMs = now;
+  return false;
+}
 
 function patchFogAndOcclusion() {
   const regFog = wrapFoundryMethod("FogManager", "commit", _fogThrottle.wrapper, {
@@ -483,6 +560,10 @@ function patchFogAndOcclusion() {
       _visGuardToken.visible === _visGuardWasVisible
     ) {
       perfStats.occlusionGuardSkipped++;
+      return;
+    }
+    if (shouldThrottleAnimPerceptionUpdate(flags, _animUpdateCtx)) {
+      perfStats.animPerceptionSkipped++;
       return;
     }
     return wrapped(flags, ...rest);
@@ -536,6 +617,7 @@ function clearDragPending() {
 let _flushingDragDest = false;
 let _activeMoveDestRef = null;
 let _moveCalledDest = false;
+let _inDragMapPointerMove = false;
 
 function flushDragDestination(forceSync = false, overrideEvent = null) {
   if (forceSync) {
@@ -682,6 +764,31 @@ function patchDragAndMovement() {
   const okDragClick = wrapFoundryMethod("Token", "_onDragClickLeft", function (event) {
     flushDragDestination(true, event);
   }, { key: "cpu:dragClickFlush", type: "LISTENER" });
+
+  // Skip full PIXI scene-tree hitTest during 500-1000Hz pointermove storms while actively dragging a token
+  // (MouseInteractionManager receives globalpointermove on stage; pointerdown/pointerup/drop stay untouched).
+  wrapPathMethod("PIXI.EventBoundary.prototype.mapPointerMove", function (wrapped, from) {
+    if (
+      PERF_CONFIG.perfEnabled &&
+      PERF_CONFIG.perfDragCoalesce &&
+      globalThis.canvas?.tokens?._draggedToken
+    ) {
+      _inDragMapPointerMove = true;
+      try {
+        return wrapped(from);
+      } finally {
+        _inDragMapPointerMove = false;
+      }
+    }
+    return wrapped(from);
+  }, { key: "cpu:dragMapPointerMoveTrack", type: "WRAPPER", perfMode: "FAST" });
+
+  wrapPathMethod("PIXI.EventBoundary.prototype.hitTest", function (wrapped, x, y) {
+    if (_inDragMapPointerMove && globalThis.canvas?.stage) {
+      return globalThis.canvas.stage;
+    }
+    return wrapped(x, y);
+  }, { key: "cpu:dragSkipHitTest", type: "MIXED", perfMode: "FAST" });
 
   const okRemoveWp = wrapFoundryMethod("Token", "_removeDragWaypoint", function () {
     flushDragDestination(true);
@@ -958,10 +1065,157 @@ function collectBroadPhaseRanges() {
   return { sources, lights };
 }
 
+const _deferredOffscreenVisTokens = new Map();
+let _deferredOffscreenVisTimer = null;
+let _lastOffscreenPanX = NaN;
+let _lastOffscreenPanY = NaN;
+let _lastOffscreenPanScale = NaN;
+let _lastRestrictVisMs = 0;
+let _lastRestrictVisActive = null;
+let _deferredRestrictVisTimer = null;
+const ANIM_RESTRICT_VIS_MIN_MS = 100;
+const ANIM_RESTRICT_VIS_DENSE_MS = 140;
+
+export function shouldThrottleAnimRestrictVisibility(vis, now = performance.now()) {
+  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return false;
+  if (!hasActiveTokenMoveAnimation()) return false;
+  const curActive = Boolean(vis?.visible);
+  if (_lastRestrictVisActive !== curActive) return false;
+  const tokCount = globalThis.canvas?.tokens?.placeables?.length ?? 0;
+  const minMs = tokCount >= 40 ? ANIM_RESTRICT_VIS_DENSE_MS : ANIM_RESTRICT_VIS_MIN_MS;
+  return _lastRestrictVisMs > 0 && (now - _lastRestrictVisMs) < minMs;
+}
+
+function scheduleDeferredRestrictVisFlush(delayMs = 65) {
+  if (_deferredRestrictVisTimer !== null) clearTimeout(_deferredRestrictVisTimer);
+  _deferredRestrictVisTimer = setTimeout(() => {
+    _deferredRestrictVisTimer = null;
+    if (!globalThis.canvas?.ready || !globalThis.canvas.visibility?.initialized) return;
+    _lastRestrictVisMs = 0;
+    try {
+      globalThis.canvas.visibility.restrictVisibility();
+    } catch {}
+  }, delayMs);
+}
+
+const OFFSCREEN_VIS_FLUSH_BATCH = 4;
+const OFFSCREEN_VIS_PAN_BATCH = 5;
+
+export function flushDeferredOffscreenTokenVisibility(onlyVisibleInViewport = false) {
+  if (!_deferredOffscreenVisTokens.size) {
+    if (_deferredOffscreenVisTimer !== null) {
+      clearTimeout(_deferredOffscreenVisTimer);
+      _deferredOffscreenVisTimer = null;
+    }
+    return 0;
+  }
+  if (!globalThis.canvas?.ready) {
+    _deferredOffscreenVisTokens.clear();
+    if (_deferredOffscreenVisTimer !== null) {
+      clearTimeout(_deferredOffscreenVisTimer);
+      _deferredOffscreenVisTimer = null;
+    }
+    return 0;
+  }
+  const vp = onlyVisibleInViewport ? getOffscreenAnimViewportRect(360) : null;
+  let flushed = 0;
+  for (const [t, savedFlags] of Array.from(_deferredOffscreenVisTokens.entries())) {
+    if (!t || t.destroyed || typeof t.renderFlags?.set !== "function") {
+      _deferredOffscreenVisTokens.delete(t);
+      continue;
+    }
+    if (vp) {
+      const tx = Number(t.x ?? t.document?.x ?? 0);
+      const ty = Number(t.y ?? t.document?.y ?? 0);
+      const tw = Number(t.w ?? t.bounds?.width ?? 100) || 100;
+      const th = Number(t.h ?? t.bounds?.height ?? 100) || 100;
+      const pad = Math.max(tw, th);
+      if (tx + tw + pad < vp.minX || tx - pad > vp.maxX || ty + th + pad < vp.minY || ty - pad > vp.maxY) {
+        continue;
+      }
+    }
+    _deferredOffscreenVisTokens.delete(t);
+    t.renderFlags.set(savedFlags || { refreshVisibility: true });
+    flushed++;
+    const limit = onlyVisibleInViewport ? OFFSCREEN_VIS_PAN_BATCH : OFFSCREEN_VIS_FLUSH_BATCH;
+    if (flushed >= limit) {
+      break;
+    }
+  }
+  if (!_deferredOffscreenVisTokens.size && _deferredOffscreenVisTimer !== null) {
+    clearTimeout(_deferredOffscreenVisTimer);
+    _deferredOffscreenVisTimer = null;
+  } else if (_deferredOffscreenVisTokens.size) {
+    scheduleDeferredOffscreenVisFlush(onlyVisibleInViewport && flushed >= OFFSCREEN_VIS_PAN_BATCH ? 16 : (onlyVisibleInViewport ? 180 : 16));
+  }
+  return flushed;
+}
+
+function scheduleDeferredOffscreenVisFlush(delayMs = 180) {
+  if (_deferredOffscreenVisTimer !== null) clearTimeout(_deferredOffscreenVisTimer);
+  _deferredOffscreenVisTimer = setTimeout(() => {
+    _deferredOffscreenVisTimer = null;
+    if (hasActiveTokenMoveAnimation()) {
+      scheduleDeferredOffscreenVisFlush(160);
+      return;
+    }
+    flushDeferredOffscreenTokenVisibility(false);
+  }, delayMs);
+}
+
+function hasActiveTokenMoveAnimation() {
+  const anims = globalThis.foundry?.canvas?.animation?.CanvasAnimation?.animations;
+  if (!anims || typeof anims !== "object") return false;
+  for (const k in anims) {
+    if (k.startsWith("Token.")) return true;
+  }
+  return false;
+}
+
+const OFFSCREEN_DEFERRABLE_FLAGS = new Set([
+  "refreshVisibility",
+  "refreshState",
+  "refreshTarget",
+  "refreshNameplate",
+  "refreshBorder"
+]);
+
+function detachEmptyRenderFlagsObject(obj, rf) {
+  if (rf && rf.size === 0) {
+    rf.constructor?.OBJECTS?.delete?.(obj);
+  }
+}
+
 export function pruneUnchangedTokenVisibility() {
   const tokens = globalThis.canvas?.tokens?.placeables;
-  if (!tokens?.length) return 0;
   const vis = globalThis.canvas?.visibility;
+  let skipped = 0;
+
+  // Skip Note5e refreshVisibility storm when the Notes toggle/layer is hidden
+  const notesLayer = globalThis.canvas?.notes;
+  const notesVisible = Boolean(
+    notesLayer?.active ||
+    notesLayer?.objects?.visible ||
+    globalThis.game?.settings?.get?.("core", "notesDisplayToggle")
+  );
+  if (!notesVisible && notesLayer?.placeables?.length) {
+    const notes = notesLayer.placeables;
+    for (let i = 0; i < notes.length; i++) {
+      const n = notes[i];
+      const rf = n?.renderFlags;
+      if (rf && rf.size === 1 && rf.has("refreshVisibility")) {
+        rf.delete("refreshVisibility");
+        detachEmptyRenderFlagsObject(n, rf);
+        skipped++;
+      }
+    }
+  }
+
+  if (!tokens?.length) {
+    if (skipped > 0) perfStats.visibilityDiffSkipped += skipped;
+    return skipped;
+  }
+
   const useBroadPhase = Boolean(
     vis?.tokenVision &&
     (!globalThis.game?.user?.isGM || globalThis.canvas?.effects?.visionSources?.some?.((s) => s.active))
@@ -975,12 +1229,60 @@ export function pruneUnchangedTokenVisibility() {
     return false;
   };
 
-  let skipped = 0;
+  // During active token movement animations OR on dense token scenes (>= 24 tokens, e.g. on controlToken),
+  // defer refreshVisibility for far off-screen tokens so vision-5e + 18 refreshToken hooks run immediately
+  // for on-screen tokens and chunk-flush off-screen tokens (14/frame) without a 50-80ms selection freeze.
+  const isTokenMoving = Boolean(_animUpdateCtx) || hasActiveTokenMoveAnimation();
+  const offscreenVp = (isTokenMoving || tokens.length >= 24) ? getOffscreenAnimViewportRect(320) : null;
+  let deferredOffscreen = 0;
+
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
     if (!t || t.destroyed || !t.mesh || t.mesh.destroyed) continue;
     const rf = t.renderFlags;
-    if (!rf || rf.size !== 1 || !rf.has("refreshVisibility")) continue;
+    if (!rf || !rf.has("refreshVisibility")) continue;
+    const onlyVis = rf.size === 1;
+    let onlyDeferrable = onlyVis;
+    if (!onlyDeferrable && rf.size <= OFFSCREEN_DEFERRABLE_FLAGS.size) {
+      onlyDeferrable = true;
+      for (const flag of rf) {
+        if (!OFFSCREEN_DEFERRABLE_FLAGS.has(flag)) {
+          onlyDeferrable = false;
+          break;
+        }
+      }
+    }
+    if (!onlyDeferrable) continue;
+
+    // Fast path 0: far off-screen non-priority token during active movement or dense-scene controlToken
+    if (
+      offscreenVp &&
+      !t.controlled &&
+      !t.hover &&
+      !t.isPreview &&
+      !t.vision?.active &&
+      !(t.targeted?.size > 0)
+    ) {
+      const tx = Number(t.x ?? t.document?.x ?? 0);
+      const ty = Number(t.y ?? t.document?.y ?? 0);
+      const tw = Number(t.w ?? t.bounds?.width ?? 100) || 100;
+      const th = Number(t.h ?? t.bounds?.height ?? 100) || 100;
+      const pad = Math.max(tw, th);
+      if (tx + tw + pad < offscreenVp.minX || tx - pad > offscreenVp.maxX || ty + th + pad < offscreenVp.minY || ty - pad > offscreenVp.maxY) {
+        const saved = _deferredOffscreenVisTokens.get(t) || {};
+        for (const flag of Array.from(rf)) {
+          saved[flag] = true;
+          rf.delete(flag);
+        }
+        detachEmptyRenderFlagsObject(t, rf);
+        _deferredOffscreenVisTokens.set(t, saved);
+        deferredOffscreen++;
+        skipped++;
+        continue;
+      }
+    }
+
+    if (!onlyVis) continue;
 
     // Fast path 1: already hidden token outside all vision & light ranges
     if (
@@ -999,13 +1301,13 @@ export function pruneUnchangedTokenVisibility() {
       (!ranges.lights.length || !anyIn(t.bounds, ranges.lights))
     ) {
       rf.delete("refreshVisibility");
+      detachEmptyRenderFlagsObject(t, rf);
       skipped++;
       continue;
     }
 
-    // vision-5e tracks imprecise detection in `_detectionLevel`/`_detectionFilter` and only resets them
-    // inside `_refreshVisibility()`; calling `t.isVisible` directly clears `t.detectionFilter` without
-    // updating `_detectionLevel`, causing `vision-5e` to fall back to its placeholder SVG mesh.
+    // vision-5e tracks imprecise detection in `_detectionLevel`/`_detectionFilter` and its `isVisible`
+    // getter runs expensive multi-sense raycasts; calling it here would double-pay on state changes.
     if ("_detectionLevel" in t || "_detectionFilter" in t) continue;
 
     // Fast path 2: exact diff check — skip full Token._applyRenderFlags + refreshToken hook storm when nothing changed
@@ -1023,8 +1325,13 @@ export function pruneUnchangedTokenVisibility() {
       t.mesh.visible === Boolean(nextVis && t.renderable)
     ) {
       rf.delete("refreshVisibility");
+      detachEmptyRenderFlagsObject(t, rf);
       skipped++;
     }
+  }
+  if (deferredOffscreen > 0) {
+    perfStats.offscreenVisDeferred += deferredOffscreen;
+    scheduleDeferredOffscreenVisFlush(160);
   }
   if (skipped > 0) perfStats.visibilityDiffSkipped += skipped;
   return skipped;
@@ -1033,14 +1340,33 @@ export function pruneUnchangedTokenVisibility() {
 function clearAnimFlushTimers() {
   for (const id of _animFlushTimers) clearTimeout(id);
   _animFlushTimers.clear();
+  if (_deferredOffscreenVisTimer !== null) {
+    clearTimeout(_deferredOffscreenVisTimer);
+    _deferredOffscreenVisTimer = null;
+  }
+  _deferredOffscreenVisTokens.clear();
+  _lastOffscreenPanX = NaN;
+  _lastOffscreenPanY = NaN;
+  _lastOffscreenPanScale = NaN;
+  _lastAnimPercUpdateMs = 0;
+  if (_deferredRestrictVisTimer !== null) {
+    clearTimeout(_deferredRestrictVisTimer);
+    _deferredRestrictVisTimer = null;
+  }
+  _lastRestrictVisMs = 0;
+  _lastRestrictVisActive = null;
+  _wheLastRunMs = 0;
+  if (_wheTrailingTimer !== null) {
+    clearTimeout(_wheTrailingTimer);
+    _wheTrailingTimer = null;
+  }
 }
 
 export function shouldThrottleAnimInitializeSources(token, ctx, state, now) {
   if (!ctx || ctx.token !== token) return false;
   const { changed, context } = ctx;
   if (!changed || !context) return false;
-  // Never skip start, finish, teleport/elevation/level/size/depth changes, or cone rotation
-  if (!(context.duration > 0) || !(context.time > 0) || context.time >= context.duration) return false;
+  // Never skip teleport/elevation/level/size/depth changes or cone rotation
   if (
     ("elevation" in changed) ||
     ("level" in changed) ||
@@ -1051,13 +1377,21 @@ export function shouldThrottleAnimInitializeSources(token, ctx, state, now) {
   ) {
     return false;
   }
+  if (!(context.duration > 0)) return false;
+  if (context.time >= context.duration) return false;
   if (!state || state.lastMs <= 0) return false;
   const x = token.document?.x ?? token.x ?? 0;
   const y = token.document?.y ?? token.y ?? 0;
   const dx = x - state.lastX;
   const dy = y - state.lastY;
-  // On heavy wall scenes (>= 2.2ms sweep), scale distance cap with grid size so vision doesn't stall 144Hz every 1/3 cell
-  const isHeavySweep = state.lastCostMs >= 2.2;
+  // Deduplicate chained WASD step boundary: end of cell N just computed sources at (x, y),
+  // and 1 frame later start of cell N+1 (`time === 0`) fires at the exact same position.
+  if (!(context.time > 0)) {
+    return (dx * dx + dy * dy) < 9 && (now - state.lastMs) < 120;
+  }
+  // On heavy wall scenes (>= 2.2ms sweep or >= 250 scene walls), scale distance cap with grid size
+  const wallCount = Number(globalThis.canvas?.walls?.placeables?.length) || 0;
+  const isHeavySweep = state.lastCostMs >= 2.2 || wallCount >= 250;
   const gridSz = Number(globalThis.canvas?.grid?.size) || 0;
   const maxDist = (isHeavySweep && gridSz > 0) ? Math.max(45, Math.min(120, gridSz * 0.72)) : 45;
   if ((dx * dx + dy * dy) >= maxDist * maxDist) return false;
@@ -1175,38 +1509,46 @@ function patchAnimVisionThrottle() {
     let state = _animSourceState.get(this);
 
     if (isAnimCall) {
-      const now = performance.now();
-      if (shouldThrottleAnimInitializeSources(this, ctx, state, now)) {
+      const workerGeomVer = _geometryVer + _edgeVer * 1000003;
+      const workerAction = coordinateAnimatedVisionWithWorker(this, ctx, workerGeomVer);
+      if (workerAction === "defer") {
         perfStats.animSourcesSkipped++;
-        if (state && !state.timerId) {
-          const targetWin = state.lastCostMs >= 2.2
-            ? Math.min(72, Math.max(36, state.lastCostMs * 16))
-            : Math.max(22, Math.min(35, state.lastCostMs * 12));
-          const delay = Math.max(24, Math.min(84, Math.ceil(targetWin) + 12));
-          const tok = this;
-          const tid = setTimeout(() => {
-            _animFlushTimers.delete(tid);
-            const cur = _animSourceState.get(tok);
-            if (!cur || cur.timerId !== tid) return;
-            cur.timerId = null;
-            if (!cur.deferred || tok.destroyed || !globalThis.canvas?.ready) return;
-            cur.deferred = false;
-            perfStats.animSourcesFlushed++;
-            const tFlush0 = performance.now();
-            try { tok.initializeSources(); } catch {}
-            const flushCost = performance.now() - tFlush0;
-            cur.lastMs = performance.now();
-            cur.lastX = tok.document?.x ?? tok.x ?? 0;
-            cur.lastY = tok.document?.y ?? tok.y ?? 0;
-            cur.lastCostMs = cur.lastCostMs > 0 ? (cur.lastCostMs * 0.6 + flushCost * 0.4) : flushCost;
-          }, delay);
-          state.timerId = tid;
-          state.deferred = true;
-          _animFlushTimers.add(tid);
-        } else if (state) {
-          state.deferred = true;
-        }
         return;
+      }
+      if (workerAction === "sync") {
+        const now = performance.now();
+        if (shouldThrottleAnimInitializeSources(this, ctx, state, now)) {
+          perfStats.animSourcesSkipped++;
+          if (state && !state.timerId) {
+            const targetWin = state.lastCostMs >= 2.2
+              ? Math.min(72, Math.max(36, state.lastCostMs * 16))
+              : Math.max(22, Math.min(35, state.lastCostMs * 12));
+            const delay = Math.max(24, Math.min(84, Math.ceil(targetWin) + 12));
+            const tok = this;
+            const tid = setTimeout(() => {
+              _animFlushTimers.delete(tid);
+              const cur = _animSourceState.get(tok);
+              if (!cur || cur.timerId !== tid) return;
+              cur.timerId = null;
+              if (!cur.deferred || tok.destroyed || !globalThis.canvas?.ready) return;
+              cur.deferred = false;
+              perfStats.animSourcesFlushed++;
+              const tFlush0 = performance.now();
+              try { tok.initializeSources(); } catch {}
+              const flushCost = performance.now() - tFlush0;
+              cur.lastMs = performance.now();
+              cur.lastX = tok.document?.x ?? tok.x ?? 0;
+              cur.lastY = tok.document?.y ?? tok.y ?? 0;
+              cur.lastCostMs = cur.lastCostMs > 0 ? (cur.lastCostMs * 0.6 + flushCost * 0.4) : flushCost;
+            }, delay);
+            state.timerId = tid;
+            state.deferred = true;
+            _animFlushTimers.add(tid);
+          } else if (state) {
+            state.deferred = true;
+          }
+          return;
+        }
       }
     }
 
@@ -1220,7 +1562,12 @@ function patchAnimVisionThrottle() {
     }
 
     const t0 = isAnimCall ? performance.now() : 0;
-    const res = wrapped(...args);
+    let res;
+    try {
+      res = wrapped(...args);
+    } finally {
+      if (isAnimCall) clearActiveWorkerApply();
+    }
     if (isAnimCall) {
       const cost = performance.now() - t0;
       perfStats.animSourcesRun++;
@@ -1249,27 +1596,137 @@ function isPureRefreshStateFlags(flags) {
   return true;
 }
 
+function isPureRefreshVisibilityFlags(flags) {
+  if (!flags || typeof flags !== "object" || !flags.refreshVisibility) return false;
+  for (const k in flags) {
+    if (k !== "refreshVisibility" && flags[k]) return false;
+  }
+  return true;
+}
+
+let _inRestrictVisibility = false;
+let _restrictVisOffscreenVp = null;
+let _restrictVisNotesHidden = false;
+let _restrictVisDeferred = 0;
+let _restrictVisSkipped = 0;
+let _thirdPartyHookFiltersInstalled = false;
+let _wheLastRunMs = 0;
+let _wheTrailingTimer = null;
+
+export function wrapWallsHaveEarsCallback(hook, origFn) {
+  const gated = function (...args) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
+      return origFn.apply(this, args);
+    }
+    const soundsLen = globalThis.canvas?.sounds?.placeables?.length ?? 0;
+    if (soundsLen <= 0) return;
+
+    if (hook === "refreshToken") {
+      const token = args[0];
+      const flags = args[1];
+      if (flags && typeof flags === "object" && !flags.refreshPosition && !flags.refreshElevation) {
+        return;
+      }
+      if (token && !token.controlled && !token.isOwner) {
+        return;
+      }
+      if (hasActiveTokenMoveAnimation()) {
+        const now = performance.now();
+        if (_wheLastRunMs > 0 && (now - _wheLastRunMs) < 65) {
+          if (_wheTrailingTimer === null) {
+            _wheTrailingTimer = setTimeout(() => {
+              _wheTrailingTimer = null;
+              _wheLastRunMs = performance.now();
+              try { origFn.apply(this, args); } catch {}
+            }, 70);
+          }
+          return;
+        }
+        _wheLastRunMs = now;
+      }
+    } else if (hook === "refreshWall") {
+      const flags = args[1];
+      if (flags && typeof flags === "object" && !flags.refreshState && !flags.refreshLine) {
+        return;
+      }
+    }
+
+    return origFn.apply(this, args);
+  };
+  gated._blWheWrapped = true;
+  return gated;
+}
+
+export function installThirdPartyHookFilters() {
+  if (_thirdPartyHookFiltersInstalled) return false;
+  const targetPath = globalThis.foundry?.helpers?.Hooks?.on
+    ? "foundry.helpers.Hooks.on"
+    : (globalThis.Hooks?.on ? "Hooks.on" : null);
+  if (!targetPath) return false;
+  const ok = wrapPathMethod(targetPath, function (wrapped, hook, fn, ...rest) {
+    if (
+      (hook === "refreshToken" || hook === "refreshWall") &&
+      typeof fn === "function" &&
+      !fn._blWheWrapped &&
+      String(fn).includes("WHEFramework")
+    ) {
+      return wrapped(hook, wrapWallsHaveEarsCallback(hook, fn), ...rest);
+    }
+    return wrapped(hook, fn, ...rest);
+  }, { key: "cpu:thirdPartyHookFilters", type: "WRAPPER", perfMode: "FAST" });
+  if (ok) _thirdPartyHookFiltersInstalled = true;
+  return Boolean(ok);
+}
+
 export function applyDedupedTokenStateFlags(layer, flags) {
   const placeables = layer?.placeables;
   if (!placeables?.length) return 0;
   const layerActive = Boolean(layer.active);
   const highlight = Boolean(layer.highlightObjects);
+  const offscreenVp = placeables.length >= 24 ? getOffscreenAnimViewportRect(320) : null;
   let skipped = 0;
+  let deferredOffscreen = 0;
 
   for (let i = 0; i < placeables.length; i++) {
     const t = placeables[i];
     if (!t || t.destroyed || !t.renderFlags) continue;
 
     const doc = t.document;
-    const isDynamic = Boolean(
+    const isPriority = Boolean(
       t.controlled ||
       t.hover ||
       t.isPreview ||
       (t.targeted?.size > 0) ||
       t.movementAnimationPromise ||
-      (t.animationContexts?.size > 0) ||
-      t.renderFlags.has?.("refreshVisibility")
+      (t.animationContexts?.size > 0)
     );
+
+    // On dense scenes (>= 24 tokens), defer far off-screen non-priority tokens BEFORE checking
+    // `refreshVisibility` (which `Token._onControl` sets alongside `refreshState` on all 140 tokens)
+    // so the very first token selection never spikes 100+ off-screen Token._applyRenderFlags in 1 frame.
+    if (!isPriority && offscreenVp && !t.vision?.active && t.mesh && !t.mesh.destroyed) {
+      const tx = Number(t.x ?? doc?.x ?? 0);
+      const ty = Number(t.y ?? doc?.y ?? 0);
+      const tw = Number(t.w ?? t.bounds?.width ?? 100) || 100;
+      const th = Number(t.h ?? t.bounds?.height ?? 100) || 100;
+      const pad = Math.max(tw, th);
+      if (tx + tw + pad < offscreenVp.minX || tx - pad > offscreenVp.maxX || ty + th + pad < offscreenVp.minY || ty - pad > offscreenVp.maxY) {
+        const saved = _deferredOffscreenVisTokens.get(t) || {};
+        saved.refreshState = true;
+        if (t.renderFlags.has?.("refreshVisibility")) {
+          saved.refreshVisibility = true;
+          t.renderFlags.delete?.("refreshVisibility");
+          detachEmptyRenderFlagsObject(t, t.renderFlags);
+        }
+        _deferredOffscreenVisTokens.set(t, saved);
+        _tokenStateSnap.delete(t);
+        deferredOffscreen++;
+        skipped++;
+        continue;
+      }
+    }
+
+    const isDynamic = Boolean(isPriority || t.renderFlags.has?.("refreshVisibility"));
 
     if (isDynamic || !t.mesh || t.mesh.destroyed) {
       _tokenStateSnap.delete(t);
@@ -1328,9 +1785,32 @@ export function applyDedupedTokenStateFlags(layer, flags) {
         vis, det, detLvl, meshVis, hidden, disp, alpha, locked, dispName, dispBars, layerActive, highlight
       });
     }
+
+    // On dense scenes (>= 24 tokens), defer far off-screen refreshState broadcasts into the chunked queue
+    // so the very first token selection never spikes 120+ off-screen Token._applyRenderFlags in a single frame.
+    if (offscreenVp && !t.vision?.active) {
+      const tx = Number(t.x ?? doc?.x ?? 0);
+      const ty = Number(t.y ?? doc?.y ?? 0);
+      const tw = Number(t.w ?? t.bounds?.width ?? 100) || 100;
+      const th = Number(t.h ?? t.bounds?.height ?? 100) || 100;
+      const pad = Math.max(tw, th);
+      if (tx + tw + pad < offscreenVp.minX || tx - pad > offscreenVp.maxX || ty + th + pad < offscreenVp.minY || ty - pad > offscreenVp.maxY) {
+        const saved = _deferredOffscreenVisTokens.get(t) || {};
+        saved.refreshState = true;
+        _deferredOffscreenVisTokens.set(t, saved);
+        deferredOffscreen++;
+        skipped++;
+        continue;
+      }
+    }
+
     t.renderFlags.set(flags);
   }
 
+  if (deferredOffscreen > 0) {
+    perfStats.offscreenVisDeferred += deferredOffscreen;
+    scheduleDeferredOffscreenVisFlush(160);
+  }
   if (skipped > 0) perfStats.tokenStateBroadcastSkipped += skipped;
   return skipped;
 }
@@ -1342,6 +1822,43 @@ export function resetTokenStateSnapForTests() {
 function patchRenderFlagsAndVisibilityDiff() {
   const okRF = wrapFoundryMethod("RenderFlags", "set", function (wrapped, changes) {
     if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && changes && typeof changes === "object") {
+      // Pre-filter off-screen tokens and hidden notes BEFORE RenderFlags.set adds them to the tick queue
+      // during CanvasVisibility#restrictVisibility(), preventing ~1500 empty Token.applyRenderFlags calls.
+      if (_inRestrictVisibility && isPureRefreshVisibilityFlags(changes)) {
+        const obj = this.object;
+        if (obj) {
+          if (_restrictVisNotesHidden && obj.layer === globalThis.canvas?.notes) {
+            _restrictVisSkipped++;
+            return;
+          }
+          if (
+            _restrictVisOffscreenVp &&
+            obj.layer === globalThis.canvas?.tokens &&
+            !obj.destroyed &&
+            !obj.controlled &&
+            !obj.hover &&
+            !obj.isPreview &&
+            !obj.vision?.active &&
+            !(obj.targeted?.size > 0)
+          ) {
+            const tx = Number(obj.x ?? obj.document?.x ?? 0);
+            const ty = Number(obj.y ?? obj.document?.y ?? 0);
+            const tw = Number(obj.w ?? obj.bounds?.width ?? 100) || 100;
+            const th = Number(obj.h ?? obj.bounds?.height ?? 100) || 100;
+            const pad = Math.max(tw, th);
+            const vp = _restrictVisOffscreenVp;
+            if (tx + tw + pad < vp.minX || tx - pad > vp.maxX || ty + th + pad < vp.minY || ty - pad > vp.maxY) {
+              const saved = _deferredOffscreenVisTokens.get(obj) || {};
+              saved.refreshVisibility = true;
+              _deferredOffscreenVisTokens.set(obj, saved);
+              _restrictVisDeferred++;
+              _restrictVisSkipped++;
+              return;
+            }
+          }
+        }
+      }
+
       let allPresent = true;
       for (const k in changes) {
         if (changes[k] && !this.has(k)) {
@@ -1360,12 +1877,56 @@ function patchRenderFlagsAndVisibilityDiff() {
   const okRV = wrapFoundryMethod("CanvasVisibility", "restrictVisibility", function (wrapped, ...args) {
     _perceptionVer++;
     if (_cellVisCache.size > 0) _cellVisCache.clear();
-    const res = wrapped(...args);
-    if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception) {
+    if (args.length === 0 && shouldThrottleAnimRestrictVisibility(this)) {
+      const tokCount = globalThis.canvas?.tokens?.placeables?.length ?? 0;
+      scheduleDeferredRestrictVisFlush(tokCount >= 40 ? 145 : 105);
+      return;
+    }
+    if (_deferredRestrictVisTimer !== null) {
+      clearTimeout(_deferredRestrictVisTimer);
+      _deferredRestrictVisTimer = null;
+    }
+    _lastRestrictVisMs = performance.now();
+    _lastRestrictVisActive = Boolean(this?.visible);
+
+    const enablePreFilter = Boolean(PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception);
+    let res;
+    if (enablePreFilter) {
+      const notesLayer = globalThis.canvas?.notes;
+      _restrictVisNotesHidden = Boolean(
+        notesLayer?.placeables?.length &&
+        !(
+          notesLayer.active ||
+          notesLayer.objects?.visible ||
+          globalThis.game?.settings?.get?.("core", "notesDisplayToggle")
+        )
+      );
+      const tokLen = globalThis.canvas?.tokens?.placeables?.length ?? 0;
+      const isMoving = Boolean(_animUpdateCtx) || hasActiveTokenMoveAnimation();
+      _restrictVisOffscreenVp = (isMoving || tokLen >= 24) ? getOffscreenAnimViewportRect(320) : null;
+      _restrictVisDeferred = 0;
+      _restrictVisSkipped = 0;
+      _inRestrictVisibility = true;
+      try {
+        res = wrapped(...args);
+      } finally {
+        _inRestrictVisibility = false;
+        _restrictVisOffscreenVp = null;
+        _restrictVisNotesHidden = false;
+        if (_restrictVisDeferred > 0) {
+          perfStats.offscreenVisDeferred += _restrictVisDeferred;
+          scheduleDeferredOffscreenVisFlush(160);
+        }
+        if (_restrictVisSkipped > 0) {
+          perfStats.visibilityDiffSkipped += _restrictVisSkipped;
+        }
+      }
       pruneUnchangedTokenVisibility();
+    } else {
+      res = wrapped(...args);
     }
     return res;
-  }, { key: "cpu:restrictVisibilityDiff", type: "WRAPPER", perfMode: "FAST" });
+  }, { key: "cpu:restrictVisibilityDiff", type: "MIXED", perfMode: "FAST" });
 
   const okSetAll = wrapFoundryMethod("PlaceablesLayer", "setAllRenderFlags", function (wrapped, flags) {
     if (
@@ -1380,7 +1941,33 @@ function patchRenderFlagsAndVisibilityDiff() {
     return wrapped(flags);
   }, { key: "cpu:tokenStateBroadcastDedup", type: "MIXED", perfMode: "FAST" });
 
-  return [Boolean(okRF), Boolean(okRV), Boolean(okSetAll)];
+  // Skip expensive multi-sense raycasts for far off-screen DoorControls while tokens are animating
+  // OR when the door is already frustum-culled by auto-culling on dense door scenes (refreshed on pan-in).
+  const okDoorVis = wrapPathMethod("foundry.canvas.containers.DoorControl.prototype.isVisible", function (wrapped) {
+    if (
+      PERF_CONFIG.perfEnabled &&
+      PERF_CONFIG.perfCpuPerception &&
+      PERF_CONFIG.perfAutoCulling &&
+      !globalThis.canvas?.walls?.active
+    ) {
+      if (this._blStdCulled && (globalThis.canvas?.controls?.doors?.children?.length ?? 0) >= 24) {
+        return Boolean(this.visible);
+      }
+      if (hasActiveTokenMoveAnimation()) {
+        const vp = getOffscreenAnimViewportRect(360);
+        if (vp) {
+          const dx = Number(this.x ?? this.center?.x);
+          const dy = Number(this.y ?? this.center?.y);
+          if (Number.isFinite(dx) && Number.isFinite(dy) && (dx < vp.minX || dx > vp.maxX || dy < vp.minY || dy > vp.maxY)) {
+            return Boolean(this.visible);
+          }
+        }
+      }
+    }
+    return wrapped();
+  }, { key: "cpu:offscreenDoorVisSkip", type: "MIXED", perfMode: "FAST" });
+
+  return [Boolean(okRF), Boolean(okRV), Boolean(okSetAll), Boolean(okDoorVis)];
 }
 
 function patchCellVisibilityAndSweeps() {
@@ -1458,8 +2045,88 @@ function patchCellVisibilityAndSweeps() {
     perfMode: "FAST"
   });
 
-  return [Boolean(okCellVis), Boolean(okCellFog), Boolean(okLightSweep), Boolean(okDarkSweep)];
+  // Skip redundant full-scene `refreshLightSources()` + `LightingLayer#refreshFields()` (core FIXME)
+  // when a vision-only token moves without touching any light/darkness source, geometry, darkness, or visionMode.
+  const okLightRefresh = wrapFoundryMethod("EffectsCanvasGroup", "refreshLightSources", function (wrapped) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
+      _lightSrcGlobalSig = "";
+      return wrapped();
+    }
+    const c = globalThis.canvas;
+    const lightingActive = Boolean(c?.lighting?.active || c?.lighting?.highlightObjects);
+    const visModeId = c?.visibility?.visionModeData?.source?.visionMode?.id ?? "";
+    const globalSig = `${c?.scene?.id ?? ""}|${c?.level?.id ?? ""}|${_geometryVer}|${_edgeVer}|${c?.environment?.darknessLevel ?? ""}|${visModeId}|${c?.visibility?.visible ? 1 : 0}`;
+    if (globalSig !== _lightSrcGlobalSig) {
+      _lightSrcStateCache = new WeakMap();
+      _lightSrcGlobalSig = globalSig;
+      const res = wrapped();
+      if (typeof this.allSources === "function") {
+        for (const src of this.allSources()) {
+          if (!src) continue;
+          _lightSrcStateCache.set(src, {
+            updateId: src.updateId,
+            active: src.active,
+            suppressed: src.suppressed,
+            x: src.x,
+            y: src.y,
+            r: src.radius
+          });
+        }
+      }
+      _lightingFieldsDirty = false;
+      return res;
+    }
+
+    let anyRefreshed = false;
+    if (typeof this.allSources === "function") {
+      for (const src of this.allSources()) {
+        if (!src) continue;
+        const prev = _lightSrcStateCache.get(src);
+        if (
+          !prev ||
+          prev.updateId !== src.updateId ||
+          prev.active !== src.active ||
+          prev.suppressed !== src.suppressed ||
+          prev.x !== src.x ||
+          prev.y !== src.y ||
+          prev.r !== src.radius
+        ) {
+          src.refresh?.();
+          _lightSrcStateCache.set(src, {
+            updateId: src.updateId,
+            active: src.active,
+            suppressed: src.suppressed,
+            x: src.x,
+            y: src.y,
+            r: src.radius
+          });
+          anyRefreshed = true;
+        }
+      }
+    }
+
+    if (anyRefreshed) {
+      if (lightingActive) {
+        c?.lighting?.refreshFields?.();
+        _lightingFieldsDirty = false;
+      } else {
+        _lightingFieldsDirty = true;
+      }
+    } else {
+      perfStats.lightSourcesRefreshSkipped++;
+      if (lightingActive && _lightingFieldsDirty) {
+        c?.lighting?.refreshFields?.();
+        _lightingFieldsDirty = false;
+      }
+    }
+  }, { key: "cpu:skipUnchangedLightSourcesRefresh", type: "MIXED", perfMode: "FAST" });
+
+  return [Boolean(okCellVis), Boolean(okCellFog), Boolean(okLightSweep), Boolean(okDarkSweep), Boolean(okLightRefresh)];
 }
+
+let _lightSrcStateCache = new WeakMap();
+let _lightSrcGlobalSig = "";
+let _lightingFieldsDirty = false;
 
 // ---------------------------------------------------------------------------
 // Lifecycle Installer
@@ -1500,6 +2167,9 @@ export function resetCpuCaches({ flushPending = false } = {}) {
   _cellVisCache.clear();
   _cellFogCache.clear();
   _tokenStateSnap = new WeakMap();
+  _lightSrcStateCache = new WeakMap();
+  _lightSrcGlobalSig = "";
+  _lightingFieldsDirty = false;
   clearAnimFlushTimers();
   _measureCaches = new WeakMap();
   _fogGuardSnap.clear();
@@ -2050,6 +2720,339 @@ export function _resetCompatWarnDedupForTests() {
   _seenCompatWarnings.clear();
 }
 
+// ---------------------------------------------------------------------------
+// 7. Deferred Startup prepareDerivedData for Unattached World Items (F5 boost)
+// ---------------------------------------------------------------------------
+
+let _deferredItemPatched = false;
+let _startupDeferWindowOpen = false;
+const _deferredWorldItems = new Set();
+let _deferredFlushScheduled = false;
+let _deferredFallbackTimer = null;
+
+export function ensureItemDerivedPrepared(item) {
+  if (!item || !item._blDeferredDerived) return false;
+  item._blDeferredDerived = false;
+  _deferredWorldItems.delete(item);
+  if (item._blFlushingDeferred) return false;
+  item._blFlushingDeferred = true;
+  try {
+    if (typeof item.prepareDerivedData === "function") {
+      item.prepareDerivedData();
+      perfStats.startupItemsFlushed++;
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    item._blFlushingDeferred = false;
+  }
+}
+
+export function flushDeferredWorldItemsSync() {
+  _startupDeferWindowOpen = false;
+  if (_deferredFallbackTimer) {
+    clearTimeout(_deferredFallbackTimer);
+    _deferredFallbackTimer = null;
+  }
+  _deferredFlushScheduled = false;
+  for (const item of Array.from(_deferredWorldItems)) {
+    ensureItemDerivedPrepared(item);
+  }
+  _deferredWorldItems.clear();
+}
+
+function scheduleDeferredWorldItemFlush(initialDelayMs = 120) {
+  if (_deferredFlushScheduled || !_deferredWorldItems.size) return;
+  _deferredFlushScheduled = true;
+
+  const runChunk = () => {
+    if (!_deferredWorldItems.size) {
+      _deferredFlushScheduled = false;
+      return;
+    }
+    const t0 = performance.now();
+    const budgetMs = 6;
+    for (const item of _deferredWorldItems) {
+      ensureItemDerivedPrepared(item);
+      if ((performance.now() - t0) >= budgetMs) break;
+    }
+    if (_deferredWorldItems.size > 0) {
+      if (typeof globalThis.requestIdleCallback === "function") {
+        globalThis.requestIdleCallback(() => runChunk(), { timeout: 250 });
+      } else {
+        setTimeout(runChunk, 16);
+      }
+    } else {
+      _deferredFlushScheduled = false;
+    }
+  };
+
+  setTimeout(() => {
+    if (typeof globalThis.requestIdleCallback === "function") {
+      globalThis.requestIdleCallback(() => runChunk(), { timeout: 300 });
+    } else {
+      runChunk();
+    }
+  }, Math.max(0, initialDelayMs));
+}
+
+export function installDeferredStartupItemDerived() {
+  if (_deferredItemPatched) return true;
+  const itemProto = globalThis.CONFIG?.Item?.documentClass?.prototype;
+  if (typeof itemProto?.prepareDerivedData !== "function") return false;
+
+  _startupDeferWindowOpen = !globalThis.game?.ready;
+
+  const hDer = wrapPathMethod(
+    "CONFIG.Item.documentClass.prototype.prepareDerivedData",
+    function (wrapped, ...args) {
+      if (
+        _startupDeferWindowOpen &&
+        !this._blFlushingDeferred &&
+        PERF_CONFIG.perfEnabled &&
+        PERF_CONFIG.perfCpuPerception &&
+        !this.parent &&
+        !this.pack
+      ) {
+        this._blDeferredDerived = true;
+        _deferredWorldItems.add(this);
+        perfStats.startupItemsDeferred++;
+        return;
+      }
+      if (this._blDeferredDerived) {
+        this._blDeferredDerived = false;
+        _deferredWorldItems.delete(this);
+      }
+      return wrapped(...args);
+    },
+    { key: "cpu:deferredWorldItemDerived", type: "MIXED", perfMode: "FAST" }
+  );
+  if (!hDer) return false;
+  _deferredItemPatched = true;
+
+  if (typeof itemProto.getRollData === "function") {
+    wrapPathMethod(
+      "CONFIG.Item.documentClass.prototype.getRollData",
+      function (wrapped, ...args) {
+        if (this._blDeferredDerived) ensureItemDerivedPrepared(this);
+        return wrapped(...args);
+      },
+      { key: "cpu:deferredWorldItemRollData", type: "WRAPPER", perfMode: "FAST" }
+    );
+  }
+
+  if (typeof globalThis.Hooks?.once === "function") {
+    Hooks.once("ready", () => {
+      _startupDeferWindowOpen = false;
+      if (!_deferredWorldItems.size) return;
+      if (globalThis.game?.settings?.get?.("core", "noCanvas")) {
+        scheduleDeferredWorldItemFlush(60);
+      } else {
+        Hooks.once("canvasReady", () => {
+          if (_deferredFallbackTimer) { clearTimeout(_deferredFallbackTimer); _deferredFallbackTimer = null; }
+          scheduleDeferredWorldItemFlush(120);
+        });
+        _deferredFallbackTimer = setTimeout(() => {
+          _deferredFallbackTimer = null;
+          scheduleDeferredWorldItemFlush(0);
+        }, 3000);
+      }
+    });
+    Hooks.on("renderApplicationV2", (app) => {
+      if (app?.document?._blDeferredDerived) ensureItemDerivedPrepared(app.document);
+    });
+  }
+
+  return true;
+}
+
+export function _resetDeferredStartupItemsForTests() {
+  _deferredItemPatched = false;
+  _startupDeferWindowOpen = false;
+  _deferredFlushScheduled = false;
+  if (_deferredFallbackTimer) {
+    clearTimeout(_deferredFallbackTimer);
+    _deferredFallbackTimer = null;
+  }
+  _deferredWorldItems.clear();
+}
+
+// ---------------------------------------------------------------------------
+// 7b. Fast Zero-Copy Edge Cloning & Direct Scan for ClockwiseSweepPolygon
+// ---------------------------------------------------------------------------
+
+/** @type {WeakMap<object, Function>} prototype -> monomorphic in-object SweepEdge constructor */
+const _sweepEdgeCtors = new WeakMap();
+
+function getSweepEdgeCtor(proto) {
+  let Ctor = _sweepEdgeCtors.get(proto);
+  if (!Ctor) {
+    Ctor = function SweepEdge(e) {
+      this.a = e.a;
+      this.b = e.b;
+      this.type = e.type;
+      this.id = e.id;
+      this.object = e.object;
+      this.direction = e.direction;
+      this.light = e.light;
+      this.darkness = e.darkness;
+      this.move = e.move;
+      this.sight = e.sight;
+      this.sound = e.sound;
+      this.threshold = e.threshold;
+      this.priority = e.priority;
+      this.nw = e.nw;
+      this.se = e.se;
+      this.bounds = e.bounds;
+      this.intersections = e.intersections;
+      this.vertexA = undefined;
+      this.vertexB = undefined;
+    };
+    Ctor.prototype = proto;
+    _sweepEdgeCtors.set(proto, Ctor);
+  }
+  return Ctor;
+}
+
+/**
+ * Shallow-clone a Foundry v14 `Edge` for single-sweep `ClockwiseSweepPolygon` use.
+ * Uses a monomorphic V8 constructor (`in-object` properties, avoiding `Object.create`
+ * backing-store deopts) while skipping `new PIXI.Point`, `new PIXI.Rectangle`, and
+ * `Object.entries(intersections).reduce`. Only `vertexA`/`vertexB` are mutated.
+ */
+export function fastCloneEdgeForSweep(e, cachedEdgeProto = null) {
+  const proto = Object.getPrototypeOf(e);
+  const Ctor = getSweepEdgeCtor(cachedEdgeProto && proto === cachedEdgeProto ? cachedEdgeProto : proto);
+  return new Ctor(e);
+}
+
+export function fastIdentifySweepEdges(poly, edgeProto = null, nativeGetEdges = null) {
+  const levelEdges = poly?.level?.edges;
+  const bb = poly?.config?.boundingBox;
+  const edgeTypes = poly?._edgeTypes;
+  const edges = poly?.edges;
+  if (!levelEdges || !bb || !edgeTypes || !edges) return false;
+
+  const sceneRect = poly.scene?.dimensions?.sceneRect;
+  const canDirectScan = Boolean(
+    sceneRect &&
+    levelEdges instanceof Map &&
+    typeof levelEdges.identifyIntersections === "function" &&
+    typeof poly.scene?.initializeEdges === "function" &&
+    (!nativeGetEdges || levelEdges.getEdges === nativeGetEdges) &&
+    bb.left <= sceneRect.left && bb.right >= sceneRect.right &&
+    bb.top <= sceneRect.top && bb.bottom >= sceneRect.bottom
+  );
+
+  if (canDirectScan) {
+    poly.scene.initializeEdges();
+    const useInner = Boolean(poly.useInnerBounds);
+    const bbL = bb.left;
+    const bbR = bb.right;
+    const bbT = bb.top;
+    const bbB = bb.bottom;
+    for (const edge of levelEdges.values()) {
+      const et = edge.type;
+      if (et === "innerBounds") {
+        if (useInner) edges.add(fastCloneEdgeForSweep(edge, edgeProto));
+        continue;
+      }
+      if (et === "outerBounds") {
+        if (!useInner) edges.add(fastCloneEdgeForSweep(edge, edgeProto));
+        continue;
+      }
+      const eb = edge.bounds;
+      if (eb && (eb.right < bbL || eb.left > bbR || eb.bottom < bbT || eb.top > bbB)) continue;
+      if (poly._testEdgeInclusion(edge, edgeTypes)) {
+        edges.add(fastCloneEdgeForSweep(edge, edgeProto));
+      }
+    }
+    if (edges.size) levelEdges.identifyIntersections();
+    perfStats.fastSweepEdgesRuns++;
+    return true;
+  }
+
+  if (typeof levelEdges.getEdges !== "function") return false;
+  const matchedEdges = levelEdges.getEdges(bb, {
+    includeOuterBounds: !poly.useInnerBounds,
+    includeInnerBounds: Boolean(poly.useInnerBounds),
+    collisionTest: (edge) => poly._testEdgeInclusion(edge, edgeTypes)
+  });
+  for (const edge of matchedEdges) {
+    edges.add(fastCloneEdgeForSweep(edge, edgeProto));
+  }
+  perfStats.fastSweepEdgesRuns++;
+  return true;
+}
+
+export function fastIdentifySweepVertices(poly, PV, orient2dFast) {
+  const edgeMap = new Map();
+  const vertices = poly.vertices;
+  const origin = poly.origin;
+  const type = poly.config.type;
+  for (const edge of poly.edges) {
+    edgeMap.set(edge.id, edge);
+    const ax = edge.a.x;
+    const ay = edge.a.y;
+    const ak = PV.getKey(ax, ay);
+    let vA = vertices.get(ak);
+    if (!vA) {
+      vA = new PV(ax, ay);
+      vertices.set(ak, vA);
+    }
+    const bx = edge.b.x;
+    const by = edge.b.y;
+    const bk = PV.getKey(bx, by);
+    let vB = vertices.get(bk);
+    if (!vB) {
+      vB = new PV(bx, by);
+      vertices.set(bk, vB);
+    }
+    const o = orient2dFast(origin, vA, vB);
+    if (o > 0) {
+      edge.vertexA = vB;
+      edge.vertexB = vA;
+      vB.attachEdge(edge, -1, type);
+      vA.attachEdge(edge, 1, type);
+    } else {
+      edge.vertexA = vA;
+      edge.vertexB = vB;
+      if (o !== 0) {
+        vA.attachEdge(edge, -1, type);
+        vB.attachEdge(edge, 1, type);
+      }
+    }
+  }
+  poly._identifyIntersections(edgeMap);
+}
+
+function patchFastClockwiseSweep() {
+  const CSP = globalThis.foundry?.canvas?.geometry?.ClockwiseSweepPolygon;
+  const EdgeCls = globalThis.foundry?.canvas?.geometry?.edges?.Edge;
+  const CanvasEdgesCls = globalThis.foundry?.canvas?.geometry?.edges?.CanvasEdges;
+  const PV = globalThis.foundry?.canvas?.geometry?.edges?.PolygonVertex;
+  const orient2dFast = globalThis.foundry?.utils?.orient2dFast;
+  if (!CSP?.prototype || !EdgeCls?.prototype || !PV || typeof orient2dFast !== "function") return [false, false];
+
+  const edgeProto = EdgeCls.prototype;
+  const nativeGetEdges = CanvasEdgesCls?.prototype?.getEdges ?? null;
+  // Pre-warm the monomorphic V8 constructor for Edge.prototype
+  getSweepEdgeCtor(edgeProto);
+
+  const okEdges = wrapPathMethod("foundry.canvas.geometry.ClockwiseSweepPolygon.prototype._identifyEdges", function (wrapped) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return wrapped();
+    if (!fastIdentifySweepEdges(this, edgeProto, nativeGetEdges)) return wrapped();
+  }, { key: "cpu:fastSweepIdentifyEdges", type: "MIXED", perfMode: "FAST" });
+
+  const okVerts = wrapPathMethod("foundry.canvas.geometry.ClockwiseSweepPolygon.prototype._identifyVertices", function (wrapped) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return wrapped();
+    fastIdentifySweepVertices(this, PV, orient2dFast);
+  }, { key: "cpu:fastSweepIdentifyVertices", type: "MIXED", perfMode: "FAST" });
+
+  return [Boolean(okEdges), Boolean(okVerts)];
+}
+
 export function installCpuPerfEngine() {
   if (_cpuInstalled) return;
   _cpuInstalled = true;
@@ -2073,7 +3076,10 @@ export function installCpuPerfEngine() {
     }
   }
   for (const h of ["createWall", "updateWall", "deleteWall", "createRegion", "updateRegion", "deleteRegion", "createRegionBehavior", "updateRegionBehavior", "deleteRegionBehavior", "updateScene", "updateLevel"]) {
-    Hooks.on(h, () => { _geometryVer++; });
+    Hooks.on(h, () => {
+      _geometryVer++;
+      invalidateVisionWorkerState();
+    });
   }
   if (isAgPerfCoreActive()) {
     console.info(`${MODULE_ID} | AG Perf Core detected; yielding overlapping CPU perception patches.`);
@@ -2085,10 +3091,13 @@ export function installCpuPerfEngine() {
   patchGeometryAndEnrichCaches();
   patchRenderFlagsAndVisibilityDiff();
   patchCellVisibilityAndSweeps();
+  patchFastClockwiseSweep();
+  installVisionWorkerPatch(() => _geometryVer + _edgeVer * 1000003);
 
   Hooks.on("canvasReady", () => {
     resetCpuCaches();
     bindFogExploredListener();
+    prewarmVisionWorkerForCanvas(() => _geometryVer + _edgeVer * 1000003);
   });
   Hooks.on("canvasTearDown", () => {
     _fogThrottle.flushIfDirty(() => Boolean(globalThis.canvas?.visibility?.vision && !globalThis.canvas.visibility.vision.destroyed));
@@ -2097,10 +3106,20 @@ export function installCpuPerfEngine() {
       _fogExploredTarget = null;
     }
     resetCpuCaches();
+    teardownVisionWorker();
   });
 
   for (const h of ["updateScene", "updateLevel", "createLevel", "deleteLevel"]) {
     Hooks.on(h, () => { _exploredVer++; });
+  }
+  for (const h of ["createAmbientLight", "updateAmbientLight", "deleteAmbientLight", "activateLightingLayer", "highlightObjects"]) {
+    Hooks.on(h, () => {
+      _lightSrcGlobalSig = "";
+      if (_lightingFieldsDirty && (globalThis.canvas?.lighting?.active || globalThis.canvas?.lighting?.highlightObjects)) {
+        _lightingFieldsDirty = false;
+        try { globalThis.canvas?.lighting?.refreshFields?.(); } catch {}
+      }
+    });
   }
   for (const h of ["createWall", "updateWall", "deleteWall", "updateScene", "updateLevel", "createRegion", "updateRegion", "deleteRegion", "createRegionBehavior", "updateRegionBehavior", "deleteRegionBehavior", "createToken", "updateToken", "deleteToken", "controlToken", "sightRefresh", "visibilityRefresh", "updateActor", "updateActiveEffect", "createActiveEffect", "deleteActiveEffect", "updateSetting"]) {
     Hooks.on(h, () => { _measureCaches = new WeakMap(); });

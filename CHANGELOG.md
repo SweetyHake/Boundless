@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.0
+
+- Add World Optimizer for archiving inactive world documents (`Scene`, `Actor`, `Item`, `JournalEntry`, `RollTable`) to compendium packs with reference-graph protection, pin overrides, automatic archiving, one-click undo, and transparent on-demand unpack on UUID open
+- Add off-thread `ClockwiseSweep` Web Worker vision pipeline with smooth 60 Hz vision/fog pacing and frame interpolation during token movement, plus fast edge/vertex identification and `RenderFlags` pre-filtering on dense scenes
+- Optimize 144 Hz rendering and dragging: skip `updateTransform` on culled placeables, fix token/note culling under `highlightObjects` and hidden `NotesLayer`, cap animated light shaders to 60 Hz with accumulated `dt`, bypass `InterfaceCanvasGroup` `VoidFilter` when zero visible `voidMesh` tokens are on screen, and skip `PIXI.EventBoundary.hitTest` during high-polling token drags
+- Upgrade animated `.webm` video token management: deduplicate unchanged decoded frames via `totalVideoFrames` on high-refresh displays, pause tiny (< 36 px) distant video tokens, and enforce an adaptive concurrent active video token budget with priority for controlled/hovered tokens
+- Fix scene loading hangs (38% stall on 100+ asset scenes) by capping unbounded `TextureLoader` batches to `maxConcurrent: 12` with automatic stall-retry recovery
+- Add non-invasive `libWrapper` hook filtering for `walls-have-ears` when no `AmbientSound` sources or spatial token changes exist, and streamline settings by removing redundant FPS limiter and non-default toggles
+
 ## 1.3.5
 
 - Fix pixelation on animated tokens under ambient darkness by keeping `effects.background.lighting` at full resolution on HiDPI displays while capping `CanvasDepthMask` to 1.0x

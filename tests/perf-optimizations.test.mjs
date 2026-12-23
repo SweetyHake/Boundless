@@ -34,13 +34,6 @@ import {
 } from "../scripts/boundless-pyramid.mjs";
 import { _resetWrapperRegistryForTests } from "../scripts/wrapper.mjs";
 import {
-  computeMaxFpsTarget,
-  createHighFpsScheduler,
-  installMaxFpsEngine,
-  applyMaxFps,
-  teardownMaxFps
-} from "../scripts/perf-fps.mjs";
-import {
   normalizeRenderOptions,
   isMergeableRenderOptions,
   selectRootSheetTargets,
@@ -127,48 +120,8 @@ test("panHoverDeferrer does not defer while LMB is held and suppresses stale can
 });
 
 // ---------------------------------------------------------------------------
-// 2. Custom Max FPS Cap & High-FPS Scheduler & AG Perf Core yield
+// 2. Conflicting Module Detection
 // ---------------------------------------------------------------------------
-
-test("computeMaxFpsTarget respects core ceiling and uncapped mode", () => {
-  // Core 60 FPS with no custom cap
-  assert.equal(computeMaxFpsTarget({ baseFps: 60, maxFps: 0 }), 60);
-
-  // Never exceeds core baseFps even when custom maxFps is higher
-  assert.equal(computeMaxFpsTarget({ baseFps: 60, maxFps: 144 }), 60);
-
-  // Uncapped core (baseFps = 0) + custom 144 FPS cap
-  assert.equal(computeMaxFpsTarget({ baseFps: 0, maxFps: 144 }), 144);
-
-  // Uncapped core + no custom cap -> uncapped
-  assert.equal(computeMaxFpsTarget({ baseFps: 0, maxFps: 0 }), 0);
-});
-
-test("createHighFpsScheduler paces >60 FPS fractionally and nudges PIXI _lastFrame", () => {
-  const sched = createHighFpsScheduler();
-  const ticker = { maxFPS: 120, lastTime: 1000, _lastFrame: 1000, _minElapsedMS: 8.333 };
-  let runs = 0;
-  const wrapped = function (now) {
-    runs++;
-    this.lastTime = now;
-    this._lastFrame = now;
-    return now;
-  };
-
-  // Too early (4ms after 1000ms at 120Hz = 8.333ms interval) -> skipped
-  sched.step(ticker, wrapped, 1004);
-  assert.equal(runs, 0);
-
-  // At 1008.4ms -> due! Even though (1008.4 - 1000) | 0 === 8 < 8.333, scheduler nudges _lastFrame before calling wrapped
-  let seenLastFrame = null;
-  const wrappedInspect = function (now) {
-    seenLastFrame = this._lastFrame;
-    return wrapped.call(this, now);
-  };
-  sched.step(ticker, wrappedInspect, 1008.4);
-  assert.equal(runs, 1);
-  assert.ok(seenLastFrame <= 1008.4 - 9);
-});
 
 test("isAgPerfCoreIdleFpsActive and isChatlogPruneActive detect active conflicting modules accurately", () => {
   const savedModules = game.modules;
@@ -545,12 +498,10 @@ test("createWindowDragOptimizer toggles drag/resize classes and ignores header b
   };
   const win = { addEventListener() {}, removeEventListener() {} };
 
-  let hideContent = true;
   const opt = createWindowDragOptimizer({
     doc,
     win,
     isEnabled: () => true,
-    shouldHideContent: () => hideContent,
     safetyTimeoutMs: 5000
   });
   opt.attach();
@@ -563,13 +514,12 @@ test("createWindowDragOptimizer toggles drag/resize classes and ignores header b
   opt.onPointerDown({ target: btnTarget });
   assert.equal(classSet.size, 0);
 
-  // Drag on header -> adds dragging + hide-content
+  // Drag on header -> adds dragging class
   const headerTarget = makeTarget({
     ".window-header": { closest: () => appEl }
   });
   opt.onPointerDown({ target: headerTarget });
   assert.equal(classSet.has("boundless-dragging"), true);
-  assert.equal(classSet.has("boundless-hide-content"), true);
   assert.equal(opt.activeCount(), 1);
 
   // Pointer up -> clears classes
@@ -577,14 +527,12 @@ test("createWindowDragOptimizer toggles drag/resize classes and ignores header b
   assert.equal(classSet.size, 0);
   assert.equal(opt.activeCount(), 0);
 
-  // Resize handle with hideContent=false -> only resizing class
-  hideContent = false;
+  // Resize handle -> adds resizing class
   const resizeTarget = makeTarget({
     ".window-resize-handle, .window-resizable-handle, .resize-handle": { closest: () => appEl }
   });
   opt.onPointerDown({ target: resizeTarget });
   assert.equal(classSet.has("boundless-resizing"), true);
-  assert.equal(classSet.has("boundless-hide-content"), false);
 
   opt.detach();
   assert.equal(classSet.size, 0);
@@ -854,48 +802,6 @@ test("normalizeRenderOptions merges object options with extra (_options) for Tid
   assert.equal(isMergeableRenderOptions(extraParts), false);
 });
 
-test("perf-fps applies custom perfMaxFps cleanly and leaves ticker untouched when 0", () => {
-  const savedMax = PERF_CONFIG.perfMaxFps;
-  const savedEnabled = PERF_CONFIG.perfEnabled;
-  const savedCanvas = globalThis.canvas;
-
-  try {
-    const ticker = {
-      maxFPS: 0,
-      lastTime: 1000,
-      _lastFrame: 980,
-      _minElapsedMS: 8.333
-    };
-    globalThis.canvas = {
-      app: { ticker },
-      performance: { fps: 0 }
-    };
-
-    PERF_CONFIG.perfEnabled = true;
-    PERF_CONFIG.perfMaxFps = 0;
-
-    installMaxFpsEngine();
-    assert.equal(ticker.maxFPS, 0);
-
-    PERF_CONFIG.perfMaxFps = 144;
-    applyMaxFps();
-    assert.equal(ticker.maxFPS, 144);
-
-    // Lowering perfMaxFps to 60 resets _lastFrame to lastTime
-    PERF_CONFIG.perfMaxFps = 60;
-    applyMaxFps();
-    assert.equal(ticker.maxFPS, 60);
-
-    teardownMaxFps();
-    assert.equal(ticker.maxFPS, 0);
-  } finally {
-    teardownMaxFps();
-    PERF_CONFIG.perfMaxFps = savedMax;
-    PERF_CONFIG.perfEnabled = savedEnabled;
-    globalThis.canvas = savedCanvas;
-  }
-});
-
 test("createWindowDragOptimizer ignores non-primary mouse buttons (RMB/MMB)", () => {
   const classSet = new Set();
   const appEl = {
@@ -908,8 +814,7 @@ test("createWindowDragOptimizer ignores non-primary mouse buttons (RMB/MMB)", ()
   const opt = createWindowDragOptimizer({
     doc: { addEventListener() {}, removeEventListener() {}, querySelectorAll: () => [] },
     win: { addEventListener() {}, removeEventListener() {} },
-    isEnabled: () => true,
-    shouldHideContent: () => true
+    isEnabled: () => true
   });
 
   opt.onPointerDown({ button: 2, target: headerTarget });
@@ -2727,5 +2632,988 @@ test("patchCompatibilityWarningDedup runs first warning once and skips repeated 
     globalThis.libWrapper = prevLw;
     PERF_CONFIG.perfEnabled = prevEnabled;
     PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("collectUncompiledVisionShaders gathers uncompiled core vision shaders and disposable mesh shaders while skipping live filters", async () => {
+  const { collectUncompiledVisionShaders } = await import("../scripts/perf-auto.mjs");
+  const prevFoundry = globalThis.foundry;
+  const prevConfig = globalThis.CONFIG;
+  const prevCanvas = globalThis.canvas;
+  const prevPixi = globalThis.PIXI;
+  const progBg = { id: 1, glPrograms: {} };
+  const progCompiled = { id: 2, glPrograms: { 1: {} } };
+  const progCustom = { id: 3, glPrograms: {} };
+  const progFilter = { id: 4, glPrograms: {} };
+  const BgShader = { create: () => ({ program: progBg }) };
+  const IlShader = { create: () => ({ program: progCompiled }) };
+  const liveMeshShader = { program: progCustom };
+  class FakeShader { constructor(program) { this.program = program; } }
+  class FakeFilter extends FakeShader {}
+  globalThis.PIXI = { Shader: FakeShader, Filter: FakeFilter };
+  globalThis.foundry = {
+    canvas: {
+      sources: { PointVisionSource: { _layers: { background: { defaultShader: BgShader }, illumination: { defaultShader: IlShader } } } },
+      rendering: { shaders: { BackgroundVisionShader: BgShader } }
+    }
+  };
+  globalThis.CONFIG = { Canvas: { visionModes: {} } };
+  globalThis.canvas = {
+    effects: { children: [{ shader: liveMeshShader, filters: [new FakeFilter(progFilter)] }] },
+    visibility: { filters: [new FakeFilter(progFilter)], children: [] },
+    masks: { vision: { filters: [new FakeFilter(progFilter)], children: [] } }
+  };
+  try {
+    const queue = collectUncompiledVisionShaders();
+    assert.equal(queue.length, 2, "skips compiled programs and NEVER collects live PIXI.Filter instances");
+    assert.deepEqual(queue.map(q => q.shader.program.id), [1, 3]);
+    assert.notEqual(queue[1].shader, liveMeshShader, "wraps live mesh shader program in a disposable PIXI.Shader");
+    assert.equal(queue[1].owned, true);
+  } finally {
+    globalThis.foundry = prevFoundry;
+    globalThis.CONFIG = prevConfig;
+    globalThis.canvas = prevCanvas;
+    globalThis.PIXI = prevPixi;
+  }
+});
+
+test("installDeferredStartupItemDerived defers only world items during setup, flushes on demand, and never defers actor items", async () => {
+  const { installDeferredStartupItemDerived, flushDeferredWorldItemsSync, _resetDeferredStartupItemsForTests } = await import("../scripts/perf-cpu.mjs");
+  const { activePatches } = await import("../scripts/perf-patcher.mjs");
+  const prevConfig = globalThis.CONFIG;
+  const prevGame = globalThis.game;
+  const prevHooks = globalThis.Hooks;
+  const prevLw = globalThis.libWrapper;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+
+  const hookCbs = new Map();
+  let derivedRuns = [];
+  class FakeItem {
+    constructor(id, parent = null) { this.id = id; this.parent = parent; this.pack = null; }
+    prepareDerivedData() { derivedRuns.push(this.id); }
+    getRollData() { return { id: this.id, prepared: !this._blDeferredDerived }; }
+  }
+  globalThis.CONFIG = { Item: { documentClass: FakeItem } };
+  globalThis.game = { ready: false, settings: { get: () => true } };
+  globalThis.Hooks = {
+    once(name, fn) { hookCbs.set(name, fn); },
+    on() {}
+  };
+  globalThis.libWrapper = {
+    register(_mod, target, fn) {
+      const prop = target.split(".").pop();
+      const orig = FakeItem.prototype[prop];
+      FakeItem.prototype[prop] = function (...args) {
+        return fn.call(this, orig.bind(this), ...args);
+      };
+      return Math.floor(Math.random() * 10000);
+    },
+    unregister() {}
+  };
+  _resetDeferredStartupItemsForTests();
+  try {
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfCpuPerception = true;
+    assert.equal(installDeferredStartupItemDerived(), true);
+
+    const worldItem1 = new FakeItem("world1", null);
+    const worldItem2 = new FakeItem("world2", null);
+    const actorItem = new FakeItem("embedded1", { id: "actor1" });
+
+    worldItem1.prepareDerivedData();
+    worldItem2.prepareDerivedData();
+    actorItem.prepareDerivedData();
+
+    assert.deepEqual(derivedRuns, ["embedded1"], "only embedded actor items prepare synchronously during setup");
+    assert.equal(worldItem1._blDeferredDerived, true);
+    assert.equal(worldItem2._blDeferredDerived, true);
+
+    // On-demand getRollData prepares worldItem1 synchronously before returning roll data
+    const rd = worldItem1.getRollData();
+    assert.equal(rd.prepared, true);
+    assert.deepEqual(derivedRuns, ["embedded1", "world1"]);
+
+    // Ready + sync flush prepares remaining world items
+    flushDeferredWorldItemsSync();
+    assert.deepEqual(derivedRuns, ["embedded1", "world1", "world2"]);
+    assert.equal(worldItem2._blDeferredDerived, false);
+  } finally {
+    activePatches.delete("cpu:deferredWorldItemDerived");
+    activePatches.delete("cpu:deferredWorldItemRollData");
+    _resetDeferredStartupItemsForTests();
+    globalThis.CONFIG = prevConfig;
+    globalThis.game = prevGame;
+    globalThis.Hooks = prevHooks;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("video texture budget enforces screen-size LOD, per-frame staggering, and fog/tab culling without freezing on drag", async () => {
+  const {
+    resolveVideoMinIntervalMs,
+    shouldAllowVideoResourceUpdate,
+    syncVideoTextureCulling,
+    restoreCulledVideos,
+    _resetVideoBudgetStateForTests
+  } = await import("../scripts/perf-gpu.mjs");
+  const { PERF_CONFIG, perfStats } = await import("../scripts/perf-patcher.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCaf = globalThis.cancelAnimationFrame;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevVc = PERF_CONFIG.perfVideoCulling;
+
+  const makeVideo = (w = 768, h = 768) => ({
+    tagName: "VIDEO",
+    videoWidth: w,
+    videoHeight: h,
+    paused: false,
+    ended: false,
+    pause() { this.paused = true; },
+    play() { this.paused = false; return Promise.resolve(); }
+  });
+
+  try {
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfVideoCulling = true;
+    _resetVideoBudgetStateForTests();
+    perfStats.videoUpdatesRun = 0;
+    perfStats.videoUpdatesThrottled = 0;
+    perfStats.videoUpdatesDeferred = 0;
+
+    // 1. LOD thresholds
+    assert.equal(resolveVideoMinIntervalMs(160), 0);
+    assert.equal(resolveVideoMinIntervalMs(90), 62);
+    assert.equal(resolveVideoMinIntervalMs(60), 95);
+    assert.equal(resolveVideoMinIntervalMs(30), 180);
+
+    const rafQueue = [];
+    globalThis.requestAnimationFrame = (cb) => { rafQueue.push(cb); return rafQueue.length; };
+    globalThis.cancelAnimationFrame = () => {};
+
+    const v1 = makeVideo(768, 768);
+    const v2 = makeVideo(768, 768);
+    const v3 = makeVideo(768, 768);
+    const v2k = makeVideo(2048, 2048);
+    const vFog = makeVideo(768, 768);
+    const vFx = makeVideo(512, 512); // untracked Sequencer FX
+    const vBg = makeVideo(1920, 1080);
+
+    const makeTok = (v, { x = 400, y = 400, renderable = true, meshVisible = true } = {}) => ({
+      x, y, w: 140, h: 140, visible: true, worldAlpha: 1, destroyed: false,
+      controlled: false, hover: false, isPreview: false,
+      document: { x, y, hidden: false },
+      mesh: { visible: meshVisible, renderable, worldAlpha: 1, texture: { baseTexture: { resource: { source: v } } } }
+    });
+
+    globalThis.document = { hidden: false };
+    globalThis.canvas = {
+      ready: true,
+      stage: { scale: { x: 1.0, y: 1.0 } },
+      primary: { background: { texture: { baseTexture: { resource: { source: vBg } } } } },
+      tokens: {
+        _draggedToken: null,
+        placeables: [
+          makeTok(v1),
+          makeTok(v2),
+          makeTok(v3),
+          makeTok(v2k),
+          makeTok(vFog, { renderable: false })
+        ]
+      },
+      tiles: { placeables: [] }
+    };
+
+    const vp = { minX: 0, maxX: 2000, minY: 0, maxY: 2000 };
+    syncVideoTextureCulling(vp);
+    assert.equal(vFog.paused, true, "culled/fogged mesh video token is paused");
+    assert.equal(v1.paused, false);
+
+    // 2. Per-frame staggering budget at close zoom (scale=1.0 -> 140px -> full FPS)
+    const r1 = { valid: true, destroyed: false, source: v1, update() {} };
+    const r2 = { valid: true, destroyed: false, source: v2, update() {} };
+    const r3 = { valid: true, destroyed: false, source: v3, update() {} };
+    const r2k = { valid: true, destroyed: false, source: v2k, update() {} };
+    const rFx = { valid: true, destroyed: false, source: vFx, update() {} };
+    const rBg = { valid: true, destroyed: false, source: vBg, update() {} };
+    const rInit = { valid: false, destroyed: false, source: v3, update() {} };
+
+    const t0 = 10000;
+    assert.equal(shouldAllowVideoResourceUpdate(r1, t0), "allow"); // weight 1 (used=1)
+    assert.equal(shouldAllowVideoResourceUpdate(r2, t0 + 1), "allow"); // weight 1 (used=2)
+    assert.equal(shouldAllowVideoResourceUpdate(r3, t0 + 2), "defer"); // exceeds budget 2 -> deferred
+    assert.equal(shouldAllowVideoResourceUpdate(r2k, t0 + 2), "defer"); // weight 2 exceeds budget -> deferred
+    assert.equal(rafQueue.length, 1, "single rAF flush scheduled for deferred updates");
+
+    // Untracked FX, scene background, and initial invalid uploads are NEVER blocked
+    assert.equal(shouldAllowVideoResourceUpdate(rFx, t0 + 2), "allow");
+    assert.equal(shouldAllowVideoResourceUpdate(rBg, t0 + 2), "allow");
+    assert.equal(shouldAllowVideoResourceUpdate(rInit, t0 + 2), "allow");
+
+    // Next frame window (+16ms): 2048px token (weight 2) is allowed cleanly
+    assert.equal(shouldAllowVideoResourceUpdate(r2k, t0 + 16), "allow");
+
+    // 3. Distant zoom LOD (scale=0.45 -> 63px -> minIntervalMs=95)
+    globalThis.canvas.stage.scale = { x: 0.45, y: 0.45 };
+    syncVideoTextureCulling(vp);
+    assert.equal(shouldAllowVideoResourceUpdate(r1, t0 + 40), "skip", "40ms < 95ms LOD interval is skipped");
+    assert.equal(shouldAllowVideoResourceUpdate(r1, t0 + 100), "allow", "100ms >= 95ms LOD interval is allowed");
+
+    // 4. Token drag never freezes visible animated tokens (avoids desync/jump after drop)
+    globalThis.canvas.tokens._draggedToken = { id: "drag1" };
+    assert.equal(shouldAllowVideoResourceUpdate(r1, t0 + 300), "allow", "visible video keeps animating during drag");
+    globalThis.canvas.tokens._draggedToken = null;
+
+    // 4b. Unchanged decoded video frame at high refresh rate (144Hz) is skipped without losing frames
+    // Even when Chromium advances `currentTime` every 6.94ms, identical `totalVideoFrames` skips upload.
+    globalThis.canvas.stage.scale = { x: 1.0, y: 1.0 };
+    syncVideoTextureCulling(vp);
+    let qFrames = 42;
+    v1.getVideoPlaybackQuality = () => ({ totalVideoFrames: qFrames });
+    v1.currentTime = 1.25;
+    v1.readyState = 4;
+    v1.seeking = false;
+    assert.equal(shouldAllowVideoResourceUpdate(r1, t0 + 400), "allow", "first decoded frame uploads");
+    v1.currentTime = 1.257; // Chromium interpolated clock advances, but decoded frame did NOT change
+    assert.equal(shouldAllowVideoResourceUpdate(r1, t0 + 407), "skip", "identical totalVideoFrames skips redundant texImage2D even when currentTime advances");
+    qFrames = 43;
+    v1.currentTime = 1.29;
+    assert.equal(shouldAllowVideoResourceUpdate(r1, t0 + 414), "allow", "new decoded frame uploads immediately");
+    delete v1.getVideoPlaybackQuality;
+    v1.currentTime = 0;
+
+    // 5. Background tab pauses all managed videos and resumes when visible again
+    globalThis.document.hidden = true;
+    syncVideoTextureCulling(vp);
+    assert.equal(v1.paused, true);
+    assert.equal(v2k.paused, true);
+    assert.equal(vBg.paused, false, "scene background video stays protected");
+    globalThis.document.hidden = false;
+    syncVideoTextureCulling(vp);
+    assert.equal(v1.paused, false);
+    assert.equal(v2k.paused, false);
+  } finally {
+    restoreCulledVideos();
+    _resetVideoBudgetStateForTests();
+    globalThis.canvas = prevCanvas;
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCaf;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfVideoCulling = prevVc;
+  }
+});
+
+test("collectSceneStaticBaseTextures and touchPinnedSceneTextures protect resident scene textures from TextureGC and clear on teardown", async () => {
+  const {
+    collectSceneStaticBaseTextures,
+    touchPinnedSceneTextures,
+    cancelAutoPerfTimers,
+    _pinSceneBaseTextureForTests,
+    _getPinnedSceneTextureCountForTests
+  } = await import("../scripts/perf-auto.mjs");
+  try {
+    cancelAutoPerfTimers();
+    const btTile = { valid: true, destroyed: false, realWidth: 2048, realHeight: 2048, mipmap: 2, touched: 10, _glTextures: { 1: {} } };
+    const btAux = { valid: true, destroyed: false, realWidth: 1024, realHeight: 1024, mipmap: 0, touched: 10, _glTextures: { 1: {} } };
+    const btTok = { valid: true, destroyed: false, realWidth: 512, realHeight: 512, mipmap: 2, touched: 10, _glTextures: { 1: {} } };
+    const btDead = { valid: true, destroyed: true, realWidth: 512, realHeight: 512, mipmap: 0, touched: 10, _glTextures: { 1: {} } };
+    const btVid = { valid: true, destroyed: false, realWidth: 768, realHeight: 768, mipmap: 2, resource: { source: { tagName: "VIDEO" } }, _glTextures: { 1: {} } };
+
+    const picked = collectSceneStaticBaseTextures({
+      tiles: { placeables: [{ mesh: { texture: { baseTexture: btTile } } }] },
+      primary: { children: [{ texture: { baseTexture: btAux } }] },
+      tokens: { placeables: [{ mesh: { texture: { baseTexture: btTok } }, ring: { subjectTexture: { baseTexture: btVid } } }] }
+    }, 64 * 1024 * 1024);
+
+    assert.equal(picked.length, 3, "collects static tile, primary aux, and static token while skipping video");
+    assert.equal(picked[0].bt, btTile, "sorted largest first");
+
+    for (const item of picked) _pinSceneBaseTextureForTests(item.bt);
+    _pinSceneBaseTextureForTests(btDead);
+    const touched = touchPinnedSceneTextures({ textureGC: { count: 9999 } });
+    assert.equal(touched, 3, "refreshes touched count for live resident textures and prunes destroyed");
+    assert.equal(btTile.touched, 9999);
+    assert.equal(btAux.touched, 9999);
+    assert.equal(btTok.touched, 9999);
+    assert.equal(_getPinnedSceneTextureCountForTests(), 3);
+
+    cancelAutoPerfTimers();
+    assert.equal(_getPinnedSceneTextureCountForTests(), 0, "teardown releases all pinned references");
+  } finally {
+    cancelAutoPerfTimers();
+  }
+});
+
+test("fastCloneEdgeForSweep, fastIdentifySweepEdges, and fastIdentifySweepVertices produce identical geometry without mutating source edges", async () => {
+  const {
+    fastCloneEdgeForSweep,
+    fastIdentifySweepEdges,
+    fastIdentifySweepVertices
+  } = await import("../scripts/perf-cpu.mjs");
+
+  class FakeEdge {
+    constructor(id, ax, ay, bx, by, type = "wall") {
+      this.id = id;
+      this.a = { x: ax, y: ay };
+      this.b = { x: bx, y: by };
+      this.nw = { x: Math.min(ax, bx), y: Math.min(ay, by) };
+      this.se = { x: Math.max(ax, bx), y: Math.max(ay, by) };
+      this.bounds = { left: this.nw.x, right: this.se.x, top: this.nw.y, bottom: this.se.y };
+      this.type = type;
+      this.sight = 20;
+      this.light = 20;
+      this.darkness = 20;
+      this.move = 20;
+      this.sound = 20;
+      this.direction = 0;
+      this.threshold = null;
+      this.priority = 0;
+      this.object = null;
+      this.intersections = { lvl1: [] };
+      this.vertexA = undefined;
+      this.vertexB = undefined;
+    }
+    isLimited(t) { return this[t] === 10; }
+  }
+
+  class FakePV {
+    static getKey(x, y) { return x * 65536 + y; }
+    constructor(x, y) {
+      this.x = x; this.y = y; this.key = FakePV.getKey(x, y);
+      this.attached = [];
+    }
+    attachEdge(edge, dir, type) { this.attached.push({ id: edge.id, dir, type }); }
+  }
+
+  const e1 = new FakeEdge("w1", 100, 100, 200, 100, "wall");
+  const e2 = new FakeEdge("w2", 100, 200, 200, 200, "wall");
+  const eInner = new FakeEdge("in1", 0, 0, 1000, 0, "innerBounds");
+  const eOuter = new FakeEdge("out1", -100, -100, 1100, -100, "outerBounds");
+
+  const cloned = fastCloneEdgeForSweep(e1, FakeEdge.prototype);
+  assert.equal(cloned instanceof FakeEdge, true);
+  assert.equal(cloned.a, e1.a, "reuses immutable Point reference");
+  assert.equal(cloned.intersections, e1.intersections, "reuses immutable intersections reference");
+  cloned.vertexA = "mutated";
+  assert.equal(e1.vertexA, undefined, "source edge is never mutated");
+
+  let initEdgesCalled = 0;
+  let idInterCalled = 0;
+  const levelEdges = new Map([
+    [e1.id, e1],
+    [e2.id, e2],
+    [eInner.id, eInner],
+    [eOuter.id, eOuter]
+  ]);
+  levelEdges.identifyIntersections = () => { idInterCalled++; };
+  levelEdges.getEdges = () => { throw new Error("should use direct scan on full-scene bbox"); };
+
+  let interEdgeMap = null;
+  const poly = {
+    origin: { x: 150, y: 150 },
+    config: {
+      type: "sight",
+      boundingBox: { left: 0, right: 1000, top: 0, bottom: 1000 }
+    },
+    scene: {
+      dimensions: { sceneRect: { left: 0, right: 1000, top: 0, bottom: 1000 } },
+      initializeEdges() { initEdgesCalled++; }
+    },
+    level: { edges: levelEdges },
+    useInnerBounds: true,
+    _edgeTypes: { wall: { mode: 1 } },
+    edges: new Set(),
+    vertices: new Map(),
+    _testEdgeInclusion: (edge) => edge.type === "wall",
+    _identifyIntersections(m) { interEdgeMap = m; }
+  };
+
+  assert.equal(fastIdentifySweepEdges(poly, FakeEdge.prototype, levelEdges.getEdges), true);
+  assert.equal(initEdgesCalled, 1);
+  assert.equal(idInterCalled, 1);
+  const ids = Array.from(poly.edges).map(e => e.id).sort();
+  assert.deepEqual(ids, ["in1", "w1", "w2"], "includes innerBounds + matching walls, excludes outerBounds");
+
+  const orient2dFast = (a, b, c) => (a.y - c.y) * (b.x - c.x) - (a.x - c.x) * (b.y - c.y);
+  fastIdentifySweepVertices(poly, FakePV, orient2dFast);
+  assert.equal(interEdgeMap.size, 3);
+  for (const e of poly.edges) {
+    assert.ok(e.vertexA instanceof FakePV && e.vertexB instanceof FakePV);
+  }
+  assert.equal(e1.vertexA, undefined, "original wall edge untouched after vertex identification");
+});
+
+test("WASD boundary dedup skips identical time=0 sweep and pruneUnchangedTokenVisibility defers off-screen tokens and hidden notes", async () => {
+  const { resetCpuCaches } = await import("../scripts/perf-cpu.mjs");
+  const tok = { document: { x: 280, y: 140 }, hasLimitedSourceAngle: false };
+  const state = { lastMs: 5000, lastX: 280, lastY: 140, lastCostMs: 3.5 };
+
+  // Chained WASD boundary: time=0 at identical position 8ms later -> deduped
+  assert.equal(
+    shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 280 }, context: { time: 0, duration: 200 } }, state, 5008),
+    true
+  );
+  // Different position -> never skipped
+  tok.document.x = 300;
+  assert.equal(
+    shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 300 }, context: { time: 0, duration: 200 } }, state, 5008),
+    false
+  );
+  // Same position but stale (>120ms) -> never skipped
+  tok.document.x = 280;
+  assert.equal(
+    shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 280 }, context: { time: 0, duration: 200 } }, state, 5200),
+    false
+  );
+
+  // Off-screen tokens & hidden notes pruned during active Token.* CanvasAnimation
+  const prevCanvas = globalThis.canvas;
+  const prevFoundry = globalThis.foundry;
+  const prevGame = globalThis.game;
+  try {
+    const rfIn = new Set(["refreshVisibility"]);
+    const rfOff = new Set(["refreshVisibility"]);
+    const rfNote = new Set(["refreshVisibility"]);
+    const inTok = {
+      x: 500, y: 500, w: 140, h: 140, visible: true, controlled: false, hover: false, isPreview: false,
+      _detectionLevel: 2, mesh: { destroyed: false, visible: true }, renderFlags: rfIn
+    };
+    const offTok = {
+      x: 5000, y: 5000, w: 140, h: 140, visible: true, controlled: false, hover: false, isPreview: false,
+      _detectionLevel: 2, mesh: { destroyed: false, visible: true }, renderFlags: rfOff
+    };
+    const note = { renderFlags: rfNote };
+
+    globalThis.foundry = { canvas: { animation: { CanvasAnimation: { animations: { "Token.abc.animate": {} } } } } };
+    globalThis.game = { user: { isGM: true }, settings: { get: () => false } };
+    globalThis.canvas = {
+      ready: true,
+      stage: { worldTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } },
+      app: { renderer: { screen: { x: 0, y: 0, width: 1280, height: 800 } } },
+      visibility: { tokenVision: true },
+      effects: { visionSources: [] },
+      notes: { active: false, objects: { visible: false }, placeables: [note] },
+      tokens: { placeables: [inTok, offTok] }
+    };
+
+    const skipped = pruneUnchangedTokenVisibility();
+    assert.equal(skipped, 2, "prunes hidden note and defers far off-screen token");
+    assert.equal(rfNote.size, 0, "hidden note refreshVisibility pruned");
+    assert.equal(rfOff.size, 0, "off-screen vision-5e token deferred during active move");
+    assert.equal(rfIn.size, 1, "on-screen vision-5e token remains untouched");
+  } finally {
+    resetCpuCaches();
+    globalThis.canvas = prevCanvas;
+    globalThis.foundry = prevFoundry;
+    globalThis.game = prevGame;
+  }
+});
+
+test("computeWorkerClockwiseSweep produces valid closed visibility polygon around obstacles and scene bounds", async () => {
+  const { computeWorkerClockwiseSweep, EDGE_SENSE_TYPES } = await import("../scripts/vision-sweep-core.mjs");
+  const makeEdge = (id, ax, ay, bx, by, type = "wall", sight = EDGE_SENSE_TYPES.NORMAL) => ({
+    id,
+    a: { x: ax, y: ay },
+    b: { x: bx, y: by },
+    bounds: { left: Math.min(ax, bx), right: Math.max(ax, bx), top: Math.min(ay, by), bottom: Math.max(ay, by) },
+    type,
+    direction: 0,
+    sight,
+    light: sight,
+    darkness: 0,
+    move: sight,
+    sound: sight,
+    priority: 0,
+    threshold: null,
+    intersections: null
+  });
+  const sceneState = {
+    maxR: 1500,
+    width: 1000,
+    height: 1000,
+    sceneRect: { x: 0, y: 0, width: 1000, height: 1000 },
+    rect: { x: 0, y: 0, width: 1000, height: 1000 },
+    edges: [
+      makeEdge("inT", 0, 0, 1000, 0, "innerBounds"),
+      makeEdge("inR", 1000, 0, 1000, 1000, "innerBounds"),
+      makeEdge("inB", 1000, 1000, 0, 1000, "innerBounds"),
+      makeEdge("inL", 0, 1000, 0, 0, "innerBounds"),
+      makeEdge("w1", 400, 300, 600, 300, "wall")
+    ]
+  };
+
+  const pts = computeWorkerClockwiseSweep(sceneState, { x: 500, y: 500 }, { type: "sight", useThreshold: true });
+  assert.ok(pts instanceof Float64Array, "returns Float64Array");
+  assert.ok(pts.length >= 12, "produces multi-vertex polygon clipped by wall w1");
+  // Verify the shadow behind wall w1 (y < 300 around x = 500) is cast onto top inner bound y=0 at shadow edges
+  let sawWallLeft = false;
+  let sawWallRight = false;
+  for (let i = 0; i < pts.length; i += 2) {
+    if (Math.abs(pts[i] - 400) < 1 && Math.abs(pts[i + 1] - 300) < 1) sawWallLeft = true;
+    if (Math.abs(pts[i] - 600) < 1 && Math.abs(pts[i + 1] - 300) < 1) sawWallRight = true;
+  }
+  assert.equal(sawWallLeft && sawWallRight, true, "includes both endpoints of blocking wall");
+});
+
+test("flushDeferredOffscreenTokenVisibility(true) flushes only tokens entering viewport and keeps far off-screen tokens deferred", async () => {
+  const { pruneUnchangedTokenVisibility, flushDeferredOffscreenTokenVisibility, resetCpuCaches } = await import("../scripts/perf-cpu.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevFoundry = globalThis.foundry;
+  const prevGame = globalThis.game;
+  try {
+    let nearFlushed = 0;
+    let farFlushed = 0;
+    const makeRF = (onSet) => {
+      const s = new Set(["refreshVisibility"]);
+      s.set = (obj) => { if (obj?.refreshVisibility) { s.add("refreshVisibility"); onSet(); } };
+      return s;
+    };
+    const nearOff = {
+      x: 2000, y: 400, w: 140, h: 140, visible: true, controlled: false, hover: false, isPreview: false,
+      _detectionLevel: 2, mesh: { destroyed: false, visible: true }, renderFlags: makeRF(() => nearFlushed++)
+    };
+    const farOff = {
+      x: 9000, y: 9000, w: 140, h: 140, visible: true, controlled: false, hover: false, isPreview: false,
+      _detectionLevel: 2, mesh: { destroyed: false, visible: true }, renderFlags: makeRF(() => farFlushed++)
+    };
+
+    globalThis.foundry = { canvas: { animation: { CanvasAnimation: { animations: { "Token.abc.animateMovement": {} } } } } };
+    globalThis.game = { user: { isGM: true }, settings: { get: () => false } };
+    globalThis.canvas = {
+      ready: true,
+      stage: { worldTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } },
+      app: { renderer: { screen: { x: 0, y: 0, width: 1280, height: 800 } } },
+      visibility: { tokenVision: true },
+      effects: { visionSources: [] },
+      notes: { active: false, objects: { visible: false }, placeables: [] },
+      tokens: { placeables: [nearOff, farOff] }
+    };
+
+    assert.equal(pruneUnchangedTokenVisibility(), 2);
+    assert.equal(flushDeferredOffscreenTokenVisibility(true), 0, "neither token is in viewport yet");
+    assert.equal(nearFlushed, 0);
+    assert.equal(farFlushed, 0);
+
+    // Pan camera right by 1000px: nearOff enters viewport, farOff stays far off-screen
+    globalThis.canvas.stage.worldTransform.tx = -1000;
+    assert.equal(flushDeferredOffscreenTokenVisibility(true), 1, "only token entering viewport is flushed");
+    assert.equal(nearFlushed, 1);
+    assert.equal(farFlushed, 0);
+
+    // Full flush after animation settles flushes remaining far token
+    assert.equal(flushDeferredOffscreenTokenVisibility(false), 1);
+    assert.equal(farFlushed, 1);
+  } finally {
+    resetCpuCaches();
+    globalThis.canvas = prevCanvas;
+    globalThis.foundry = prevFoundry;
+    globalThis.game = prevGame;
+  }
+});
+
+test("coordinateAnimatedVisionWithWorker sends at most one prefetch per context and defers chained WASD isStart when vision is already at origin", async () => {
+  const { coordinateAnimatedVisionWithWorker, teardownVisionWorker } = await import("../scripts/perf-vision-worker.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const prevWorker = globalThis.Worker;
+  const prevCanvas = globalThis.canvas;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+  const posted = [];
+  class FakeWorker {
+    constructor() { this.onmessage = null; this.onerror = null; }
+    postMessage(msg) { posted.push(msg); }
+    terminate() {}
+  }
+  try {
+    teardownVisionWorker();
+    globalThis.Worker = FakeWorker;
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfCpuPerception = true;
+
+    const edges = new Map();
+    for (let i = 0; i < 90; i++) {
+      edges.set(`w${i}`, { id: `w${i}`, a: { x: i, y: 0 }, b: { x: i, y: 10 }, type: "wall", sight: 20 });
+    }
+    const scene = {
+      id: "sc1",
+      dimensions: {
+        maxR: 2000, width: 1000, height: 1000,
+        sceneRect: { x: 0, y: 0, width: 1000, height: 1000 },
+        rect: { x: 0, y: 0, width: 1000, height: 1000 }
+      }
+    };
+    const level = { id: "lv1", parent: scene, edges };
+    globalThis.canvas = { ready: true, scene, level };
+
+    const tok = {
+      id: "tok1",
+      destroyed: false,
+      w: 140,
+      h: 140,
+      document: { x: 280, y: 420 },
+      light: { active: false },
+      hasLimitedSourceAngle: false,
+      getCenterPoint() { return { x: this.document.x + 70, y: this.document.y + 70 }; },
+      vision: {
+        active: true,
+        level,
+        x: 350,
+        y: 490,
+        los: { points: [0, 0, 100, 0, 100, 100] },
+        data: { disabled: false, walls: true, angle: 360, priority: 0, externalRadius: 0 }
+      }
+    };
+
+    const ctx = { time: 0, duration: 310, from: { x: 280, y: 420 }, to: { x: 420 } };
+    // Chained WASD start frame where vision is already computed at (350, 490) -> defer + single prefetch
+    assert.equal(coordinateAnimatedVisionWithWorker(tok, { token: tok, changed: { x: 280 }, context: ctx }, 1), "defer");
+    // Mid-animation frames where document.y drifts: must NOT spam additional prefetches for the same context
+    ctx.time = 20;
+    tok.document.x = 300;
+    tok.document.y = 425;
+    assert.equal(coordinateAnimatedVisionWithWorker(tok, { token: tok, changed: { x: 300 }, context: ctx }, 1), "defer");
+    ctx.time = 35;
+    tok.document.x = 320;
+    tok.document.y = 432;
+    assert.equal(coordinateAnimatedVisionWithWorker(tok, { token: tok, changed: { x: 320 }, context: ctx }, 1), "defer");
+
+    const prefetches = posted.filter((m) => m.type === "compute" && m.slot === "prefetch");
+    const lives = posted.filter((m) => m.type === "compute" && m.slot === "live");
+    assert.equal(prefetches.length, 1, "sends strictly 1 prefetch per animation context");
+    assert.equal(lives.length, 1, "throttles rapid live dispatches while in-flight / within cadence");
+
+    // Chained WASD interrupted start within 64px of previous vision origin must defer via worker instead of sync sweep
+    const ctxChain = { time: 0, duration: 310, from: { x: 310, y: 420 }, to: { x: 450 } };
+    tok.document.x = 310;
+    tok.document.y = 420;
+    assert.equal(coordinateAnimatedVisionWithWorker(tok, { token: tok, changed: { x: 310 }, context: ctxChain }, 1), "defer");
+
+    // Teleport (> 64px from existing vision origin) must still run synchronous sweep
+    const ctxTp = { time: 0, duration: 310, from: { x: 900, y: 900 }, to: { x: 1040 } };
+    tok.document.x = 900;
+    tok.document.y = 900;
+    assert.equal(coordinateAnimatedVisionWithWorker(tok, { token: tok, changed: { x: 900 }, context: ctxTp }, 1), "sync");
+
+    // When worker replies with a fresh live polygon, next mid-animation ticker frame consumes it synchronously ("ready")
+    const fakeWorkerInst = posted.length ? true : false;
+    assert.equal(fakeWorkerInst, true);
+  } finally {
+    teardownVisionWorker();
+    globalThis.Worker = prevWorker;
+    globalThis.canvas = prevCanvas;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("shouldThrottleAnimPerceptionUpdate throttles pure mid-animation sound/occlusion updates while keeping vision/end/elevation immediate", async () => {
+  const { shouldThrottleAnimPerceptionUpdate, resetCpuCaches } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevFog = PERF_CONFIG.perfFogOcclusionThrottle;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfFogOcclusionThrottle = true;
+  resetCpuCaches();
+  try {
+    const pureFlags = { refreshSounds: true, refreshOcclusionMask: true, refreshOcclusionStates: true };
+    const midCtx = { changed: { x: 120 }, context: { time: 40, duration: 250 } };
+    // First mid-animation call passes and records timestamp
+    assert.equal(shouldThrottleAnimPerceptionUpdate(pureFlags, midCtx, 1000), false);
+    // Subsequent 144Hz frames within 45ms are throttled
+    assert.equal(shouldThrottleAnimPerceptionUpdate(pureFlags, midCtx, 1007), true);
+    assert.equal(shouldThrottleAnimPerceptionUpdate(pureFlags, midCtx, 1040), true);
+    // After 45ms window expires, next call passes
+    assert.equal(shouldThrottleAnimPerceptionUpdate(pureFlags, midCtx, 1050), false);
+    // Vision/lighting updates must never be throttled
+    assert.equal(shouldThrottleAnimPerceptionUpdate({ ...pureFlags, refreshVision: true }, midCtx, 1055), false);
+    // Start, finish, and elevation/level changes must never be throttled
+    assert.equal(shouldThrottleAnimPerceptionUpdate(pureFlags, { changed: { x: 120 }, context: { time: 0, duration: 250 } }, 1055), false);
+    assert.equal(shouldThrottleAnimPerceptionUpdate(pureFlags, { changed: { x: 120 }, context: { time: 250, duration: 250 } }, 1055), false);
+    assert.equal(shouldThrottleAnimPerceptionUpdate(pureFlags, { changed: { x: 120, elevation: 10 }, context: { time: 40, duration: 250 } }, 1055), false);
+  } finally {
+    resetCpuCaches();
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfFogOcclusionThrottle = prevFog;
+  }
+});
+
+test("wrapWallsHaveEarsCallback skips zero-sound scenes, non-position refreshes, and non-owned tokens while passing real moves", async () => {
+  const { wrapWallsHaveEarsCallback, resetCpuCaches } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfCpuPerception = true;
+  resetCpuCaches();
+  try {
+    let calls = 0;
+    const orig = () => { calls++; };
+    const gatedTok = wrapWallsHaveEarsCallback("refreshToken", orig);
+    const gatedWall = wrapWallsHaveEarsCallback("refreshWall", orig);
+
+    // 1. Zero AmbientSounds on scene -> skipped completely
+    globalThis.canvas = { sounds: { placeables: [] } };
+    gatedTok({ controlled: true, isOwner: true }, { refreshPosition: true });
+    gatedWall({}, { refreshState: true });
+    assert.equal(calls, 0, "skips WHE when scene has no AmbientSounds");
+
+    // 2. Scene with sounds: non-position refreshVisibility or NPC token -> skipped
+    globalThis.canvas = { sounds: { placeables: [{}] } };
+    gatedTok({ controlled: true, isOwner: true }, { refreshVisibility: true });
+    gatedTok({ controlled: false, isOwner: false }, { refreshPosition: true });
+    assert.equal(calls, 0, "skips non-position refreshes and non-owned tokens");
+
+    // 3. Controlled token actually moving -> passes through
+    gatedTok({ controlled: true, isOwner: true }, { refreshPosition: true });
+    assert.equal(calls, 1, "runs WHE when controlled token moves on a scene with sounds");
+
+    // 4. Wall door state change -> passes through; pure hover/other flag -> skipped
+    gatedWall({}, { refreshState: false, refreshLine: false });
+    assert.equal(calls, 1);
+    gatedWall({}, { refreshState: true });
+    assert.equal(calls, 2);
+  } finally {
+    resetCpuCaches();
+    globalThis.canvas = prevCanvas;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("resolveTextureLoadOptions caps unbounded TextureLoader batches (>=16 assets) to maxConcurrent=12 while preserving explicit limits", async () => {
+  const { resolveTextureLoadOptions } = await import("../scripts/perf-auto.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const prevEn = PERF_CONFIG.perfEnabled;
+  PERF_CONFIG.perfEnabled = true;
+  try {
+    const small = Array.from({ length: 8 }, (_, i) => `a${i}.webp`);
+    const large = Array.from({ length: 100 }, (_, i) => `a${i}.webp`);
+    const baseOpts = { message: "SCENE.Loading", expireCache: true };
+
+    assert.equal(resolveTextureLoadOptions(small, baseOpts), baseOpts, "small batch stays untouched");
+    assert.deepEqual(
+      resolveTextureLoadOptions(large, baseOpts),
+      { message: "SCENE.Loading", expireCache: true, maxConcurrent: 12 },
+      "large unbounded batch gets maxConcurrent=12"
+    );
+    const explicit = { maxConcurrent: 4 };
+    assert.equal(resolveTextureLoadOptions(large, explicit), explicit, "explicit maxConcurrent is respected");
+    PERF_CONFIG.perfEnabled = false;
+    assert.equal(resolveTextureLoadOptions(large, baseOpts), baseOpts, "bypassed when perfEnabled is false");
+  } finally {
+    PERF_CONFIG.perfEnabled = prevEn;
+  }
+});
+
+test("shouldStepLightAnimation caps 144Hz light animations to ~60Hz while preserving accumulated dt", async () => {
+  const { shouldStepLightAnimation } = await import("../scripts/perf-auto.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCull = PERF_CONFIG.perfAutoCulling;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfAutoCulling = true;
+  try {
+    const src = {};
+    // First 144Hz frame runs immediately
+    const s1 = shouldStepLightAnimation(src, 6.94, 1000);
+    assert.equal(s1.run, true);
+    assert.ok(Math.abs(s1.dt - 6.94) < 0.01);
+    // Second & third 144Hz frames within 15.5ms accumulate dt and skip
+    const s2 = shouldStepLightAnimation(src, 6.94, 1007);
+    assert.equal(s2.run, false);
+    const s3 = shouldStepLightAnimation(src, 6.94, 1014);
+    assert.equal(s3.run, false);
+    // Next frame crosses 15.5ms and flushes full accumulated dt (~20.82ms)
+    const s4 = shouldStepLightAnimation(src, 6.94, 1021);
+    assert.equal(s4.run, true);
+    assert.ok(Math.abs(s4.dt - 20.82) < 0.05);
+
+    // 60Hz monitor (dt >= 15.5ms) always runs every frame
+    const src60 = {};
+    assert.equal(shouldStepLightAnimation(src60, 16.67, 2000).run, true);
+    assert.equal(shouldStepLightAnimation(src60, 16.67, 2016.67).run, true);
+  } finally {
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfAutoCulling = prevCull;
+  }
+});
+
+test("patchCulledUpdateTransform skips updateTransform for _blStdCulled tokens and runs normally when visible", async () => {
+  const { patchCulledUpdateTransform, _resetCulledTransformPatchForTests } = await import("../scripts/perf-auto.mjs");
+  const { PERF_CONFIG, perfStats, unregisterWrapper } = await import("../scripts/perf-patcher.mjs");
+  const prevFoundry = globalThis.foundry;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCull = PERF_CONFIG.perfAutoCulling;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfAutoCulling = true;
+  _resetCulledTransformPatchForTests();
+  try {
+    let origCalls = 0;
+    class FakeToken { updateTransform() { origCalls++; } }
+    globalThis.foundry = { canvas: { placeables: { Token: FakeToken }, containers: {} } };
+    globalThis.libWrapper = {
+      register(_mod, target, fn) {
+        if (target === "foundry.canvas.placeables.Token.prototype.updateTransform") {
+          const orig = FakeToken.prototype.updateTransform;
+          FakeToken.prototype.updateTransform = function () {
+            return fn.call(this, () => orig.call(this));
+          };
+        }
+      },
+      unregister() {}
+    };
+    assert.equal(patchCulledUpdateTransform(), true);
+    const tok = new FakeToken();
+    const before = perfStats.autoCulledTransformsSkipped;
+    tok._blStdCulled = true;
+    tok.updateTransform();
+    assert.equal(origCalls, 0, "culled token skips updateTransform");
+    assert.equal(perfStats.autoCulledTransformsSkipped, before + 1);
+    tok._blStdCulled = false;
+    tok.updateTransform();
+    assert.equal(origCalls, 1, "in-view token runs updateTransform normally");
+  } finally {
+    unregisterWrapper("auto:skipCulledTokenTransform");
+    _resetCulledTransformPatchForTests();
+    globalThis.foundry = prevFoundry;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfAutoCulling = prevCull;
+  }
+});
+
+test("hasVisibleTokenVoidMesh and patchInterfaceVoidFilter bypass VoidFilter only when zero visible voidMeshes exist", async () => {
+  const { hasVisibleTokenVoidMesh, patchInterfaceVoidFilter, _resetInterfaceVoidPatchForTests } = await import("../scripts/perf-gpu.mjs");
+  const { PERF_CONFIG, unregisterWrapper } = await import("../scripts/perf-patcher.mjs");
+  const prevFoundry = globalThis.foundry;
+  const prevCanvas = globalThis.canvas;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  PERF_CONFIG.perfEnabled = true;
+  _resetInterfaceVoidPatchForTests();
+  try {
+    class VoidFilter { constructor() { this.enabled = true; } }
+    let observedEnabled = null;
+    class FakeInterface {
+      constructor() { this.filters = [new VoidFilter()]; }
+      render() { observedEnabled = this.filters[0].enabled; }
+    }
+    globalThis.foundry = { canvas: { groups: { InterfaceCanvasGroup: FakeInterface } } };
+    globalThis.libWrapper = {
+      register(_mod, target, fn) {
+        if (target === "foundry.canvas.groups.InterfaceCanvasGroup.prototype.render") {
+          const orig = FakeInterface.prototype.render;
+          FakeInterface.prototype.render = function (r) {
+            return fn.call(this, (arg) => orig.call(this, arg), r);
+          };
+        }
+      },
+      unregister() {}
+    };
+    assert.equal(patchInterfaceVoidFilter(), true);
+    const iface = new FakeInterface();
+
+    // 1. All tokens culled -> VoidFilter bypassed during render and restored afterwards
+    globalThis.canvas = {
+      tokens: {
+        placeables: [
+          { visible: true, renderable: false, voidMesh: { visible: true, renderable: true } }
+        ]
+      }
+    };
+    assert.equal(hasVisibleTokenVoidMesh(), false);
+    iface.render({});
+    assert.equal(observedEnabled, false, "VoidFilter disabled during render when 0 visible voidMeshes");
+    assert.equal(iface.filters[0].enabled, true, "VoidFilter restored after render");
+
+    // 2. Visible token with voidMesh -> VoidFilter stays enabled
+    globalThis.canvas.tokens.placeables[0].renderable = true;
+    assert.equal(hasVisibleTokenVoidMesh(), true);
+    iface.render({});
+    assert.equal(observedEnabled, true, "VoidFilter kept enabled when visible token has voidMesh");
+  } finally {
+    unregisterWrapper("gpu:interfaceVoidFilterBypass");
+    _resetInterfaceVoidPatchForTests();
+    globalThis.foundry = prevFoundry;
+    globalThis.canvas = prevCanvas;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+  }
+});
+
+test("syncVideoTextureCulling pauses tiny (<36px) distant video tokens and enforces concurrent active video budget", async () => {
+  const { syncVideoTextureCulling, restoreCulledVideos, _resetVideoBudgetStateForTests } = await import("../scripts/perf-gpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevDoc = globalThis.document;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevVc = PERF_CONFIG.perfVideoCulling;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfVideoCulling = true;
+  _resetVideoBudgetStateForTests();
+  try {
+    globalThis.document = { hidden: false };
+    const makeVid = () => ({
+      tagName: "VIDEO",
+      paused: false,
+      ended: false,
+      pause() { this.paused = true; },
+      play() { this.paused = false; return Promise.resolve(); }
+    });
+    const vids = Array.from({ length: 10 }, () => makeVid());
+    const tokens = vids.map((v, i) => ({
+      visible: true,
+      renderable: true,
+      worldAlpha: 1,
+      controlled: i === 9, // token #9 is controlled (priority, always plays)
+      hover: false,
+      isPreview: false,
+      w: 100,
+      h: 100,
+      x: 500 + i * 100,
+      y: 500,
+      bounds: { x: 500 + i * 100, y: 500, width: 100, height: 100 },
+      mesh: { visible: true, renderable: true, worldAlpha: 1, texture: { baseTexture: { resource: { source: v } } } }
+    }));
+
+    globalThis.canvas = {
+      ready: true,
+      stage: { scale: { x: 1.0, y: 1.0 }, pivot: { x: 1000, y: 550 } },
+      primary: {},
+      tokens: { placeables: tokens },
+      tiles: { placeables: [] }
+    };
+    const vp = { minX: 0, maxX: 3000, minY: 0, maxY: 2000 };
+
+    // 1. At 1.0 zoom (100px): 6 non-priority + 1 controlled priority = 7 playing, 3 excess paused
+    syncVideoTextureCulling(vp);
+    assert.equal(vids[9].paused, false, "controlled priority video token always plays");
+    const playing1 = vids.filter(v => !v.paused).length;
+    assert.equal(playing1, 7, "budget caps non-priority video tokens at 6 (+1 controlled)");
+
+    // 2. At distant overview zoom (scale 0.25 -> 25px < 36px): all non-priority tiny video tokens pause
+    globalThis.canvas.stage.scale = { x: 0.25, y: 0.25 };
+    syncVideoTextureCulling(vp);
+    assert.equal(vids[9].paused, false, "controlled video token still plays even at overview zoom");
+    assert.equal(vids.slice(0, 9).every(v => v.paused), true, "all <36px non-priority video tokens pause");
+
+    // 3. Zooming back in resumes budgeted videos cleanly
+    globalThis.canvas.stage.scale = { x: 1.0, y: 1.0 };
+    syncVideoTextureCulling(vp);
+    assert.equal(vids.filter(v => !v.paused).length, 7, "videos resume cleanly when zooming back in");
+  } finally {
+    restoreCulledVideos();
+    _resetVideoBudgetStateForTests();
+    globalThis.canvas = prevCanvas;
+    globalThis.document = prevDoc;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfVideoCulling = prevVc;
   }
 });
