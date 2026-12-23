@@ -92,6 +92,7 @@ export const perfStats = {
   videoUpdatesThrottled: 0,
   videoUpdatesDeferred: 0,
   videoCanPlayDeferred: 0,
+  videoThumbCacheHits: 0,
   interfaceVoidFilterSkipped: 0,
 
   // CPU
@@ -124,6 +125,8 @@ export const perfStats = {
   visionWorkerSyncs: 0,
   visionWorkerDispatched: 0,
   visionWorkerHits: 0,
+  syncSweepCacheHits: 0,
+  doorVisAnimSkipped: 0,
   cellVisHits: 0,
   cellVisMisses: 0,
   cellFogHits: 0,

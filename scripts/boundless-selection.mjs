@@ -199,11 +199,14 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
   const PerceptionCls = foundry.canvas?.perception?.PerceptionManager;
   if (!TokenLayerCls?.prototype || !TokenCls?.prototype?.initializeVisionSource) return;
 
+  const _bulkSuppressedTokens = new Set();
+
   const regVision = registerWrapper(
     "foundry.canvas.placeables.Token.prototype.initializeVisionSource",
     function (wrapped, ...args) {
       if (_bulkSelectDepth > 0 && !args[0]?.deleted && globalThis.canvas?.ready && (controller?.active || PERF_CONFIG?.perfEnabled)) {
         _bulkVisionDirty = true;
+        _bulkSuppressedTokens.add(this);
         return;
       }
       return wrapped(...args);
@@ -243,17 +246,29 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
 
         if (visionDirty && globalThis.canvas?.ready) {
           const placeables = layer?.placeables;
+          const reinitTargets = new Set();
+          for (const t of _bulkSuppressedTokens) {
+            if (t && !t.destroyed) reinitTargets.add(t);
+          }
+          _bulkSuppressedTokens.clear();
           if (Array.isArray(placeables)) {
             for (let i = 0; i < placeables.length; i++) {
               const t = placeables[i];
               if (!t || t.destroyed) continue;
-              // Skip blind NPCs that have no vision source instance and no sight enabled
-              const hasSight = Boolean(t.vision || t.document?._source?.sight?.enabled || t.document?.sight?.enabled);
-              if (hasSight) {
-                // Call the full prototype chain so 3rd-party libWrapper wrappers (vision-5e, levels) still run
-                try { t.initializeVisionSource(); } catch {}
-              }
+              // Include tokens with overridden Token#hasSight / _isVisionSource (e.g. vision-5e, pf2e)
+              const hasSight = Boolean(
+                t.vision ||
+                t.hasSight ||
+                t.document?._source?.sight?.enabled ||
+                t.document?.sight?.enabled ||
+                (typeof t._isVisionSource === "function" && t._isVisionSource())
+              );
+              if (hasSight) reinitTargets.add(t);
             }
+          }
+          for (const t of reinitTargets) {
+            // Call the full prototype chain so 3rd-party libWrapper wrappers (vision-5e, levels) still run
+            try { t.initializeVisionSource(); } catch {}
           }
           const finalFlags = mergedFlags ? { ...mergedFlags } : {};
           finalFlags.refreshVision = true;

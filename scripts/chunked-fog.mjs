@@ -1,4 +1,5 @@
 import { MODULE_ID, hasTokenPermissionLazy, hasPlayerOwnerLazy } from "./utils.mjs";
+import { registerFoundryWrapper } from "./wrapper.mjs";
 
 const SOCKET_NAME = `module.${MODULE_ID}`;
 const CHUNK_WORLD_PX = 5000; // 50x50 cells per chunk
@@ -56,6 +57,7 @@ export class ChunkedFogManager {
 
   _saveTimer = null;
   _localCacheTimer = null;
+  _localCacheDirty = false;
   _storageKey = null;
   _dirtyShared = new Set();
   _dirtyPrivate = new Set();
@@ -68,8 +70,9 @@ export class ChunkedFogManager {
   _lastHandledResetAt = 0;
   _seenBrushIds = new Set();
 
-  // Saved native hooks/methods for clean unmount restoration
+  // Saved libWrapper handles & sprite visibility for clean unmount restoration
   _patches = null;
+  _lastLocalResetAt = 0;
 
   // Pending GM brush broadcast queue (driven by Showstopper BoundlessFogBrush or public API)
   _brushPendingStrokes = [];
@@ -101,6 +104,7 @@ export class ChunkedFogManager {
     }
 
     this.enabled = true;
+    this._localCacheDirty = false;
     this._fogGen++;
     this._chunkLoadSeq.clear();
     this._pendingChunkLoads.clear();
@@ -161,88 +165,101 @@ export class ChunkedFogManager {
     }
   }
 
+  _emitExploredEvent(fogObj = globalThis.canvas?.fog) {
+    try {
+      if (typeof fogObj?.dispatchEvent === "function" && typeof Event === "function") {
+        fogObj.dispatchEvent(new Event("explored"));
+      }
+    } catch {}
+  }
+
   _installNativePatches() {
     if (this._patches || !canvas?.fog || !canvas?.visibility) return;
 
     const fog = canvas.fog;
     const vis = canvas.visibility;
     const origSpriteVisible = fog.sprite?.visible ?? true;
-    const records = [];
-    const patchMethod = (target, prop, makeWrapped) => {
-      if (!target || typeof target[prop] !== "function") return;
-      const hadOwn = Object.prototype.hasOwnProperty.call(target, prop);
-      const orig = target[prop];
-      const wrapped = makeWrapped(orig);
-      target[prop] = wrapped;
-      records.push({ target, prop, hadOwn, orig, wrapped });
-    };
+    const handles = [];
+    const self = this;
 
     this._hideCoreFogSprite();
 
+    const addWrap = (clsName, method, fn, type = "MIXED") => {
+      const h = registerFoundryWrapper(clsName, method, fn, {
+        key: `chunkedFog:${clsName}:${method}`,
+        type,
+        priority: 20,
+        perfMode: "FAST"
+      });
+      if (h) handles.push(h);
+    };
+
     // Prevent Foundry from wasting GPU/CPU extracting a blurry 4096px global RenderTexture
-    patchMethod(fog, "commit", (origCommit) => () => {
-      if (!this.enabled) return origCommit.call(fog);
-      this._hideCoreFogSprite();
-      this.revealFromActiveVision();
+    addWrap("FogManager", "commit", function (wrapped) {
+      if (!self.enabled || this !== globalThis.canvas?.fog) return wrapped();
+      self._hideCoreFogSprite();
+      const changed = self.revealFromActiveVision({ emitExplored: false });
+      if (changed) self._emitExploredEvent(this);
     });
 
-    patchMethod(fog, "save", (origSave) => async (options) => {
-      if (!this.enabled) return origSave.call(fog, options);
-      await this.saveNow();
+    addWrap("FogManager", "save", async function (wrapped, options) {
+      if (!self.enabled || this !== globalThis.canvas?.fog) return wrapped(options);
+      await self.saveNow();
     });
 
-    patchMethod(fog, "load", (origLoad) => async (...args) => {
-      const res = await origLoad.apply(fog, args);
-      if (this.enabled) this._hideCoreFogSprite();
+    addWrap("FogManager", "load", async function (wrapped, ...args) {
+      const res = await wrapped(...args);
+      if (self.enabled && this === globalThis.canvas?.fog) self._hideCoreFogSprite();
       return res;
+    }, "WRAPPER");
+
+    addWrap("FogManager", "isPointExplored", function (wrapped, point) {
+      if (!self.enabled || this !== globalThis.canvas?.fog) return wrapped(point);
+      return self.isPointExplored(point);
     });
 
-    patchMethod(fog, "isPointExplored", (origIsPointExplored) => (point) => {
-      if (!this.enabled) return origIsPointExplored.call(fog, point);
-      return this.isPointExplored(point);
-    });
-
-    patchMethod(fog, "reset", (origReset) => async () => {
-      if (this.enabled) {
-        await this.reset({ broadcast: true, persist: true, allLevels: true });
+    addWrap("FogManager", "reset", async function (wrapped) {
+      if (self.enabled && this === globalThis.canvas?.fog) {
+        self._lastLocalResetAt = Date.now();
+        await self.reset({ broadcast: true, persist: true, allLevels: true });
       }
-      return origReset.call(fog);
-    });
+      return wrapped();
+    }, "WRAPPER");
 
     // Server-initiated fog reset broadcasts hit FogManager#_handleReset on all clients
-    patchMethod(fog, "_handleReset", (origHandleReset) => async (...args) => {
-      if (this.enabled) {
-        await this.reset({ broadcast: false, persist: false, clearOwnFlags: !game.user?.isGM });
-      }
-      return origHandleReset.apply(fog, args);
-    });
-
-    patchMethod(vis, "resetExploration", (origResetExploration) => (...args) => {
-      const res = origResetExploration.apply(vis, args);
-      if (this.enabled && this.container && !this.container.destroyed && vis.explored) {
-        if (this.container.parent !== vis.explored) {
-          vis.explored.addChildAt(this.container, 0);
+    addWrap("FogManager", "_handleReset", async function (wrapped, ...args) {
+      if (self.enabled && this === globalThis.canvas?.fog) {
+        // Avoid double reset on the same client that just initiated fog.reset()
+        if ((Date.now() - self._lastLocalResetAt) > 1500) {
+          await self.reset({ broadcast: false, persist: false, clearOwnFlags: !game.user?.isGM });
         }
-        this._hideCoreFogSprite();
+      }
+      return wrapped(...args);
+    }, "WRAPPER");
+
+    addWrap("CanvasVisibility", "resetExploration", function (wrapped, ...args) {
+      const res = wrapped(...args);
+      if (self.enabled && this === globalThis.canvas?.visibility && self.container && !self.container.destroyed && this.explored) {
+        if (self.container.parent !== this.explored) {
+          this.explored.addChildAt(self.container, 0);
+        }
+        self._hideCoreFogSprite();
       }
       return res;
-    });
+    }, "WRAPPER");
 
-    this._patches = { fog, origSpriteVisible, records };
+    this._patches = { fog, origSpriteVisible, handles };
   }
 
   _removeNativePatches() {
     if (!this._patches) return;
-    const { fog, origSpriteVisible, records } = this._patches;
+    const { fog, origSpriteVisible, handles } = this._patches;
 
     try {
-      for (const { target, prop, hadOwn, orig, wrapped } of records) {
-        if (target[prop] === wrapped) {
-          if (hadOwn) target[prop] = orig;
-          else delete target[prop];
-        }
+      for (const h of handles ?? []) {
+        try { h.unregister?.(); } catch {}
       }
-      if (fog.sprite && !fog.sprite.destroyed) {
+      if (fog?.sprite && !fog.sprite.destroyed) {
         fog.sprite.visible = origSpriteVisible;
       }
     } catch {}
@@ -353,7 +370,7 @@ export class ChunkedFogManager {
     ctx.restore();
   }
 
-  _applyPolygons(polygons, { target = "shared", markDirty = true, maxChunks = Infinity } = {}) {
+  _applyPolygons(polygons, { target = "shared", markDirty = true, maxChunks = Infinity, emitExplored = true } = {}) {
     if (!this.enabled || !this.container || !Array.isArray(polygons) || !polygons.length) return false;
     const touched = new Set();
     const scene = game.scenes?.get?.(this.sceneId) ?? (canvas?.scene?.id === this.sceneId ? canvas.scene : null);
@@ -428,7 +445,9 @@ export class ChunkedFogManager {
         chunk.encodedUrl = null;
         chunk.texture.baseTexture.update();
       }
+      this._localCacheDirty = true;
       this.updateViewportCulling();
+      if (emitExplored) this._emitExploredEvent();
       if (markDirty || this._dirtyPrivate.size > 0) this._scheduleSave();
       return true;
     }
@@ -498,7 +517,9 @@ export class ChunkedFogManager {
         chunk.encodedUrl = null;
         chunk.texture.baseTexture.update();
       }
+      this._localCacheDirty = true;
       this.updateViewportCulling();
+      this._emitExploredEvent();
       if (markDirty || this._dirtyPrivate.size > 0) this._scheduleSave();
       return true;
     }
@@ -507,51 +528,149 @@ export class ChunkedFogManager {
 
   _polygonSignature(pts) {
     const n = pts.length;
-    const mid = (n >> 1) & ~1;
-    const q1 = (n >> 2) & ~1;
-    const q3 = ((n * 3) >> 2) & ~1;
-    return `${n}:${Math.round(pts[0] / 12)},${Math.round(pts[1] / 12)}:${Math.round(pts[q1] / 12)},${Math.round(pts[q1 + 1] / 12)}:${Math.round(pts[mid] / 12)},${Math.round(pts[mid + 1] / 12)}:${Math.round(pts[q3] / 12)},${Math.round(pts[q3 + 1] / 12)}`;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let i = 0; i < n; i += 2) {
+      const x = pts[i], y = pts[i + 1];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    const q = (idx) => {
+      const k = (idx & ~1);
+      return `${Math.round(pts[k] / 4)},${Math.round(pts[k + 1] / 4)}`;
+    };
+    const s1 = (n * 1) >> 3;
+    const s2 = (n * 2) >> 3;
+    const s3 = (n * 3) >> 3;
+    const s4 = (n * 4) >> 3;
+    const s5 = (n * 5) >> 3;
+    const s6 = (n * 6) >> 3;
+    const s7 = (n * 7) >> 3;
+    return `${n}|${Math.round(minX / 4)},${Math.round(minY / 4)},${Math.round(maxX / 4)},${Math.round(maxY / 4)}|${q(0)}:${q(s1)}:${q(s2)}:${q(s3)}:${q(s4)}:${q(s5)}:${q(s6)}:${q(s7)}`;
   }
 
-  revealFromActiveVision({ broadcast = true } = {}) {
-    if (!this.enabled || !this.container || !canvas?.effects?.visionSources?.size) return;
+  revealFromActiveVision({ broadcast = true, emitExplored = true } = {}) {
+    if (!this.enabled || !this.container) return false;
+    const hasVision = Boolean(canvas?.effects?.visionSources?.size);
+    const hasLights = Boolean(canvas?.effects?.lightSources?.size);
+    if (!hasVision && !hasLights) return false;
 
     const skipBulkGmPrivate = Boolean(game.user?.isGM && (canvas.tokens?.controlled?.length || 0) > 6);
     const sharedPolys = [];
     const privatePolys = [];
 
-    for (const vs of canvas.effects.visionSources) {
-      if (!vs?.active) continue;
-      // In Foundry v14 multi-level scenes, visionSources contains tokens from all visible levels; only burn the viewed level's fog
-      const vsLevelId = vs.level?.id ?? vs.data?.level ?? vs.object?.document?.level;
-      if (vsLevelId && vsLevelId !== this.levelId) continue;
-      if (skipBulkGmPrivate && !hasPlayerOwnerLazy(vs.object?.document)) continue;
-      const poly = vs.los || vs.shape;
+    const pushPoly = (sid, poly, isPlayerOwned) => {
       const pts = poly?.points;
-      if (!pts || pts.length < 6) continue;
-
-      const sid = vs.sourceId || vs.object?.id || "v";
+      if (!pts || pts.length < 6) return;
       const sig = this._polygonSignature(pts);
-      if (this._lastPolySigs.get(sid) === sig) continue;
+      if (this._lastPolySigs.get(sid) === sig) return;
       this._lastPolySigs.set(sid, sig);
 
-      // Compact integer array for minimal socket payload
       const rounded = new Array(pts.length);
       for (let i = 0; i < pts.length; i++) rounded[i] = Math.round(pts[i]);
 
       if (this.isSharedMode) {
-        // Native v14 SHARED semantics: player vision & player-owned tokens contribute to party shared fog;
-        // GM-only tokens stay in GM private exploration
-        const isPlayerOwned = !game.user?.isGM || hasPlayerOwnerLazy(vs.object?.document);
         if (isPlayerOwned) sharedPolys.push(rounded);
         else privatePolys.push(rounded);
       } else {
         privatePolys.push(rounded);
       }
+    };
+
+    const globalLightSrc = canvas.environment?.globalLightSource ?? null;
+    const hasGlobalLight = globalLightSrc ? Boolean(globalLightSrc.active) : !canvas.environment;
+    const activePointLights = [];
+    if (!hasGlobalLight) {
+      for (const ls of canvas.effects?.lightSources ?? []) {
+        if (!ls?.active || ls.isPreview || ls === globalLightSrc || ls.data?.vision) continue;
+        const lsLevelId = ls.level?.id ?? ls.data?.level ?? ls.object?.document?.level;
+        if (lsLevelId && lsLevelId !== this.levelId) continue;
+        if (ls.shape?.points?.length >= 6) activePointLights.push(ls);
+      }
     }
 
+    const intersectLightMask = (maskPoly, lightPoly) => {
+      const mb = maskPoly.bounds ?? maskPoly.getBounds?.();
+      const lb = lightPoly.bounds ?? lightPoly.getBounds?.();
+      if (mb && lb && (mb.right < lb.left || mb.left > lb.right || mb.bottom < lb.top || mb.top > lb.bottom)) {
+        return [];
+      }
+      const scale = globalThis.CONST?.CLIPPER_SCALING_FACTOR ?? 100;
+      if (typeof maskPoly.intersectClipper === "function" && typeof lightPoly.toClipperPoints === "function" && typeof globalThis.PIXI?.Polygon?.fromClipperPoints === "function") {
+        try {
+          const solution = maskPoly.intersectClipper(lightPoly.toClipperPoints({ scalingFactor: scale }), { scalingFactor: scale });
+          if (!solution?.length) return [];
+          const out = [];
+          for (let i = 0; i < solution.length; i++) {
+            const p = globalThis.PIXI.Polygon.fromClipperPoints(solution[i], { scalingFactor: scale });
+            if (p?.points?.length >= 6) out.push(p);
+          }
+          return out;
+        } catch {}
+      }
+      if (typeof maskPoly.intersectPolygon === "function") {
+        try {
+          const p = maskPoly.intersectPolygon(lightPoly);
+          return p?.points?.length >= 6 ? [p] : [];
+        } catch {}
+      }
+      return [];
+    };
+
+    for (const vs of canvas.effects?.visionSources ?? []) {
+      if (!vs?.active || vs.isBlinded || vs.isPreview) continue;
+      // In Foundry v14 multi-level scenes, visionSources contains tokens from all visible levels; only burn the viewed level's fog
+      const vsLevelId = vs.level?.id ?? vs.data?.level ?? vs.object?.document?.level;
+      if (vsLevelId && vsLevelId !== this.levelId) continue;
+      const isPlayerOwned = !game.user?.isGM || hasPlayerOwnerLazy(vs.object?.document);
+      if (skipBulkGmPrivate && !isPlayerOwned) continue;
+
+      const sid = vs.sourceId || vs.object?.id || "v";
+      const hasShapeProp = vs.shape !== undefined || vs.data?.radius !== undefined;
+      if (hasShapeProp) {
+        // Strictly match vanilla CanvasVisibility#refreshVisibility: burn radius-bounded `vs.shape`
+        // (when radius > 0) and `vs.light` ONLY where illuminated (global light or active lightSources).
+        const rad = Number(vs.data?.radius ?? vs.radius ?? 0);
+        if (rad > 0 && vs.shape?.points?.length >= 6) {
+          pushPoly(`${sid}:shape`, vs.shape, isPlayerOwned);
+        }
+        const lightRad = vs.lightRadius !== undefined ? Number(vs.lightRadius) : 1;
+        if (lightRad > 0 && vs.light?.points?.length >= 6) {
+          if (hasGlobalLight) {
+            pushPoly(`${sid}:light`, vs.light, isPlayerOwned);
+          } else if (activePointLights.length > 0) {
+            for (let li = 0; li < activePointLights.length; li++) {
+              const ls = activePointLights[li];
+              const pieces = intersectLightMask(vs.light, ls.shape);
+              const lsKey = ls.sourceId || ls.object?.id || li;
+              for (let pi = 0; pi < pieces.length; pi++) {
+                pushPoly(`${sid}:light:${lsKey}:${pi}`, pieces[pi], isPlayerOwned);
+              }
+            }
+          }
+        }
+      } else if (vs.los?.points?.length >= 6) {
+        // Fallback for lightweight unit-test mocks supplying only `los`
+        pushPoly(sid, vs.los, isPlayerOwned);
+      }
+    }
+
+    // Match vanilla Foundry: light sources with `data.vision === true` also reveal fog of war
+    for (const ls of canvas.effects?.lightSources ?? []) {
+      if (!ls?.active || !ls.data?.vision || ls.isPreview) continue;
+      const lsLevelId = ls.level?.id ?? ls.data?.level ?? ls.object?.document?.level;
+      if (lsLevelId && lsLevelId !== this.levelId) continue;
+      const sid = `ls:${ls.sourceId || ls.object?.id || "l"}`;
+      if (ls.shape?.points?.length >= 6) {
+        pushPoly(sid, ls.shape, true);
+      }
+    }
+
+    let changed = false;
     if (sharedPolys.length) {
-      this._applyPolygons(sharedPolys, { target: "shared", markDirty: true });
+      this._applyPolygons(sharedPolys, { target: "shared", markDirty: true, emitExplored: false });
+      changed = true;
       if (broadcast && this.isSharedMode) {
         game.socket?.emit(SOCKET_NAME, {
           type: "fogReveal",
@@ -564,14 +683,17 @@ export class ChunkedFogManager {
     }
 
     if (privatePolys.length) {
-      this._applyPolygons(privatePolys, { target: "private", markDirty: true });
+      this._applyPolygons(privatePolys, { target: "private", markDirty: true, emitExplored: false });
+      changed = true;
     }
+    if (changed && emitExplored) this._emitExploredEvent();
+    return changed;
   }
 
   isPointExplored(point) {
     if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return false;
     if (!canvas?.scene?.tokenVision) return true;
-    if (!this.enabled) return false;
+    if (!this.enabled || getSceneFogMode(canvas?.scene) === getFogModes().DISABLED) return false;
 
     const cx = Math.floor(point.x / CHUNK_WORLD_PX);
     const cy = Math.floor(point.y / CHUNK_WORLD_PX);
@@ -579,19 +701,11 @@ export class ChunkedFogManager {
     if (!chunk) return false;
 
     const scale = CHUNK_TEX_PX / CHUNK_WORLD_PX;
-    const px = Math.floor((point.x - cx * CHUNK_WORLD_PX) * scale);
-    const py = Math.floor((point.y - cy * CHUNK_WORLD_PX) * scale);
-    const x0 = Math.max(0, px - 1);
-    const y0 = Math.max(0, py - 1);
-    const w = Math.min(CHUNK_TEX_PX - x0, px + 2 - x0);
-    const h = Math.min(CHUNK_TEX_PX - y0, py + 2 - y0);
-    if (w <= 0 || h <= 0) return false;
+    const px = Math.max(0, Math.min(CHUNK_TEX_PX - 1, Math.floor((point.x - cx * CHUNK_WORLD_PX) * scale)));
+    const py = Math.max(0, Math.min(CHUNK_TEX_PX - 1, Math.floor((point.y - cy * CHUNK_WORLD_PX) * scale)));
 
-    const pixels = chunk.ctx.getImageData(x0, y0, w, h).data;
-    for (let i = 3; i < pixels.length; i += 4) {
-      if (pixels[i] > 16) return true;
-    }
-    return false;
+    const pixels = chunk.ctx.getImageData(px, py, 1, 1).data;
+    return pixels[3] > 0;
   }
 
   updateViewportCulling(vp = null) {
@@ -1032,6 +1146,7 @@ export class ChunkedFogManager {
   }
 
   _scheduleLocalCacheSave(delayMs = 1500) {
+    this._localCacheDirty = true;
     if (this._localCacheTimer !== null) return;
     this._localCacheTimer = setTimeout(() => {
       this._localCacheTimer = null;
@@ -1051,6 +1166,7 @@ export class ChunkedFogManager {
         chunks[key] = chunk.encodedUrl;
       }
       localStorage.setItem(this._storageKey, JSON.stringify({ savedAt: Date.now(), resetId, chunks }));
+      this._localCacheDirty = false;
     } catch (err) {
       // Remove stale cache key on QuotaExceededError so outdated fog never resurfaces
       if (err?.name === "QuotaExceededError") {
@@ -1099,7 +1215,11 @@ export class ChunkedFogManager {
           update[`flags.${MODULE_ID}.sharedFog.${levelId}.-=${key}`] = null;
           if (!chunk.hasPrivate || (chunk.privateCtx && isCanvasEmpty(chunk.privateCtx))) emptyToPrune.add(key);
         } else {
-          update[`flags.${MODULE_ID}.sharedFog.${levelId}.${key}`] = encodeCanvas(srcCanvas);
+          const url = (srcCanvas === chunk.canvas && chunk.encodedUrl)
+            ? chunk.encodedUrl
+            : encodeCanvas(srcCanvas);
+          if (srcCanvas === chunk.canvas) chunk.encodedUrl = url;
+          update[`flags.${MODULE_ID}.sharedFog.${levelId}.${key}`] = url;
         }
       }
       if (Object.keys(update).length) sharedUpdate = update;
@@ -1120,7 +1240,11 @@ export class ChunkedFogManager {
           update[`flags.${MODULE_ID}.fog.${sceneId}.${levelId}.-=${key}`] = null;
           if (!isSharedMode || !chunk.sharedCtx || isCanvasEmpty(chunk.sharedCtx)) emptyToPrune.add(key);
         } else {
-          update[`flags.${MODULE_ID}.fog.${sceneId}.${levelId}.${key}`] = encodeCanvas(privCanvas);
+          const url = (privCanvas === chunk.canvas && chunk.encodedUrl)
+            ? chunk.encodedUrl
+            : encodeCanvas(privCanvas);
+          if (privCanvas === chunk.canvas) chunk.encodedUrl = url;
+          update[`flags.${MODULE_ID}.fog.${sceneId}.${levelId}.${key}`] = url;
         }
       }
       if (Object.keys(update).length) {
@@ -1204,6 +1328,7 @@ export class ChunkedFogManager {
           this._destroyChunkEntry(existing);
           this.chunks.delete(key);
         }
+        this._localCacheDirty = true;
         continue;
       }
 
@@ -1239,7 +1364,9 @@ export class ChunkedFogManager {
           finishPending();
           return;
         }
+        const existedBefore = this.chunks.has(key);
         const chunk = this._getOrCreateChunk(cx, cy);
+        let canPreserveEncodedUrl = false;
         if (intoPrivate && this.isSharedMode && game.user?.isGM) {
           this._ensurePrivateCopy(chunk);
           if (replace) chunk.privateCtx.clearRect(0, 0, CHUNK_TEX_PX, CHUNK_TEX_PX);
@@ -1255,21 +1382,25 @@ export class ChunkedFogManager {
               } else {
                 chunk.ctx.clearRect(0, 0, CHUNK_TEX_PX, CHUNK_TEX_PX);
                 chunk.ctx.drawImage(img, 0, 0, CHUNK_TEX_PX, CHUNK_TEX_PX);
+                canPreserveEncodedUrl = true;
               }
             } else {
               chunk.ctx.clearRect(0, 0, CHUNK_TEX_PX, CHUNK_TEX_PX);
               chunk.ctx.drawImage(img, 0, 0, CHUNK_TEX_PX, CHUNK_TEX_PX);
+              canPreserveEncodedUrl = true;
             }
           } else {
             chunk.ctx.drawImage(img, 0, 0, CHUNK_TEX_PX, CHUNK_TEX_PX);
             if (intoShared && chunk.sharedCtx) {
               chunk.sharedCtx.drawImage(img, 0, 0, CHUNK_TEX_PX, CHUNK_TEX_PX);
             }
+            if (!existedBefore) canPreserveEncodedUrl = true;
           }
         }
-        chunk.encodedUrl = null;
+        chunk.encodedUrl = canPreserveEncodedUrl ? dataUrl : null;
         chunk.texture.baseTexture.update();
         this.updateViewportCulling();
+        this._emitExploredEvent();
         finishPending();
         if (reapplyVision && this.enabled && this._fogGen === gen && this.sceneId === mountSceneId && this.levelId === mountLevelId) {
           this._lastPolySigs.clear();
@@ -1361,6 +1492,7 @@ export class ChunkedFogManager {
     this._pendingChunkLoads.clear();
     this._dirtyShared.clear();
     this._dirtyPrivate.clear();
+    this._localCacheDirty = false;
     this._lastPolySigs.clear();
     if (this.sceneId) {
       if (allLevels) {
@@ -1380,6 +1512,7 @@ export class ChunkedFogManager {
     this._chunksRev = (this._chunksRev || 0) + 1;
     this._lastCullRev = -1;
     this._lastCullSize = -1;
+    this._emitExploredEvent();
 
     if (this._storageKey) {
       try { localStorage.removeItem(this._storageKey); } catch {}
@@ -1566,12 +1699,14 @@ export class ChunkedFogManager {
     this._flushBrushBroadcast();
 
     if (this.enabled) {
-      // Flush local cache synchronously and fire best-effort server save
-      this._saveLocalCacheOnly();
+      // Flush server save (which also updates localStorage once) or local cache only if chunks actually changed
       if (this._dirtyShared.size || this._dirtyPrivate.size) {
         this.saveNow().catch(() => {});
+      } else if (this._localCacheDirty || this._localCacheTimer !== null) {
+        this._saveLocalCacheOnly();
       }
     }
+    this._localCacheDirty = false;
 
     if (this._saveTimer !== null) {
       clearTimeout(this._saveTimer);
@@ -1592,6 +1727,7 @@ export class ChunkedFogManager {
     this.mode = 0;
     this._dirtyShared.clear();
     this._dirtyPrivate.clear();
+    this._localCacheDirty = false;
     this._lastPolySigs.clear();
     if (this.sceneId && this.levelId) {
       this._remoteRevealQueues.delete(`${this.sceneId}::${this.levelId}`);

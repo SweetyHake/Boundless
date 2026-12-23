@@ -67,7 +67,7 @@ export class MegaAudioStreamer {
     }
 
     const pxPerFt = pxPerFtPre;
-    const padPx = Math.min(8000, maxSoundRadPx);
+    const padPx = maxSoundRadPx;
     const darkness = canvas.environment?.darknessLevel ?? 0;
 
     // Collect listener anchor points (viewport only on tactical zoom or livePreview + all controlled/player tokens)
@@ -171,6 +171,7 @@ export class MegaAudioStreamer {
                     volume: raw[4] ?? 0.6, walls: raw[5] !== false, easing: raw[6] !== false,
                     darkMin: raw[7] ?? 0, darkMax: raw[8] ?? 1,
                     elevation: Number.isFinite(raw[9]) ? raw[9] : (getLevelBaseElevation(level) + 5),
+                    effects: raw[10]?.effects || undefined,
                     hidden: Boolean(raw[10]?.hidden)
                   };
               if (!item || !item.path || item.hidden) continue;
@@ -201,6 +202,7 @@ export class MegaAudioStreamer {
                 volume: ov.volume ?? 0.6, walls: ov.walls !== false, easing: ov.easing !== false,
                 darkMin: ov.darkMin ?? 0, darkMax: ov.darkMax ?? 1,
                 elevation: Number.isFinite(ov.elevation) ? ov.elevation : (getLevelBaseElevation(level) + 5),
+                effects: ov.effects || undefined,
                 hidden: Boolean(ov.hidden)
               };
           if (!item || !item.path || item.hidden) continue;
@@ -223,10 +225,13 @@ export class MegaAudioStreamer {
     }
 
     const entrySigs = new Map();
+    const entryEffectsSigs = new Map();
     const keyParts = [];
     for (const [k, { item }] of needed) {
-      const s = `${item.x},${item.y},${item.radius},${item.volume},${item.path},${item.walls ? 1 : 0},${item.easing ? 1 : 0},${item.elevation}`;
+      const fxSig = item.effects ? JSON.stringify(item.effects) : "";
+      const s = `${item.x},${item.y},${item.radius},${item.volume},${item.path},${item.walls ? 1 : 0},${item.easing ? 1 : 0},${item.elevation},${fxSig}`;
       entrySigs.set(k, s);
+      entryEffectsSigs.set(k, fxSig);
       keyParts.push(`${k}:${s}`);
     }
     const key = keyParts.sort().join("|");
@@ -238,26 +243,39 @@ export class MegaAudioStreamer {
     let changed = false;
     let complete = true;
     if (!this._sourceSigs) this._sourceSigs = new Map();
+    if (!this._sourceFxSigs) this._sourceFxSigs = new Map();
 
     for (const [k, src] of this.activeSources) {
       if (!needed.has(k)) {
         try { src.destroy(); } catch {}
         this.activeSources.delete(k);
         this._sourceSigs.delete(k);
+        this._sourceFxSigs.delete(k);
         changed = true;
       }
     }
 
+    const cloneEffects = (fx) => {
+      if (!fx) return undefined;
+      try {
+        return globalThis.foundry?.utils?.deepClone ? foundry.utils.deepClone(fx) : structuredClone(fx);
+      } catch {
+        return fx;
+      }
+    };
+
     for (const [k, { layer, item }] of needed) {
       const existing = this.activeSources.get(k);
       const itemSig = entrySigs.get(k);
+      const fxSig = entryEffectsSigs.get(k);
       const radiusPx = (Number.isFinite(item.radius) ? item.radius : 20) * pxPerFt;
       if (existing) {
         if (this._sourceSigs.get(k) === itemSig && existing.attached !== false) {
           continue;
         }
+        const fxChanged = this._sourceFxSigs.get(k) !== fxSig;
         try {
-          existing.initialize({
+          const initData = {
             x: item.x, y: item.y,
             level: layer.level.id,
             elevation: item.elevation,
@@ -266,15 +284,22 @@ export class MegaAudioStreamer {
             path: item.path,
             volume: item.volume,
             easing: Boolean(item.easing)
-          });
+          };
+          if (item.effects) initData.effects = cloneEffects(item.effects);
+          existing.initialize(initData);
+          if (fxChanged && typeof existing.resetEffects === "function") {
+            try { existing.resetEffects(); } catch {}
+          }
           if (existing.shape && existing.attached === false) existing.add();
           if (existing.shape && existing.attached !== false) {
             this._sourceSigs.set(k, itemSig);
+            this._sourceFxSigs.set(k, fxSig);
             changed = true;
           } else {
             try { existing.destroy(); } catch {}
             this.activeSources.delete(k);
             this._sourceSigs.delete(k);
+            this._sourceFxSigs.delete(k);
             complete = false;
             changed = true;
           }
@@ -283,6 +308,7 @@ export class MegaAudioStreamer {
           try { existing.destroy(); } catch {}
           this.activeSources.delete(k);
           this._sourceSigs.delete(k);
+          this._sourceFxSigs.delete(k);
           complete = false;
           changed = true;
         }
@@ -291,7 +317,7 @@ export class MegaAudioStreamer {
       let src = null;
       try {
         src = new SoundSourceCls({ sourceId: `MegaSound.${k}` });
-        src.initialize({
+        const initData = {
           x: item.x, y: item.y,
           level: layer.level.id,
           elevation: item.elevation,
@@ -300,12 +326,15 @@ export class MegaAudioStreamer {
           path: item.path,
           volume: item.volume,
           easing: Boolean(item.easing)
-        });
+        };
+        if (item.effects) initData.effects = cloneEffects(item.effects);
+        src.initialize(initData);
         if (src.shape) {
           src.add();
           if (src.attached !== false) {
             this.activeSources.set(k, src);
             this._sourceSigs.set(k, itemSig);
+            this._sourceFxSigs.set(k, fxSig);
             changed = true;
           } else {
             try { src.destroy(); } catch {}
@@ -337,6 +366,7 @@ export class MegaAudioStreamer {
     }
     this.activeSources.clear();
     this._sourceSigs?.clear?.();
+    this._sourceFxSigs?.clear?.();
     this._lastFastKey = null;
     this.lastKey = null;
     if (hadAny && canvas?.ready) {

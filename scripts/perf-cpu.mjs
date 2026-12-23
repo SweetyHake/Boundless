@@ -1,4 +1,4 @@
-import { MODULE_ID } from "./utils.mjs";
+import { MODULE_ID, hasTokenPermissionLazy } from "./utils.mjs";
 import {
   PERF_CONFIG,
   perfStats,
@@ -146,16 +146,241 @@ function installPanDeferHover() {
 let _exploredVer = 0;
 let _geometryVer = 1;
 let _edgeVer = 0;
+let _globalGeomVer = 1;
+let _spatialGeomVer = 0;
+const SPATIAL_GEO_LOG_MAX = 64;
+/** @type {Array<{ ver: number, minX: number, minY: number, maxX: number, maxY: number }>} */
+const _spatialGeoLog = [];
+const EDGE_INC_MAX_DIRTY = 96;
+/** @type {WeakMap<object, { initialized: boolean, fullRebuild: boolean, levelId: string, expectedSize: number, coords: Map<object, { ax: number, ay: number, bx: number, by: number, type: unknown }>, added: Set<object>, removed: Set<object> }>} */
+let _edgeIncState = new WeakMap();
+let _activeIdentifyEdges = null;
+let _suppressEdgeSpatialLogDepth = 0;
 let _perceptionVer = 0;
 let _lastDynamicEdgeMutationMs = -Infinity;
 const DYNAMIC_EDGE_SYNC_WINDOW_MS = 250;
+
+export function syncEdgeCoordMutations(ce, st) {
+  if (!ce || !st || !st.initialized || st.fullRebuild || !st.coords) return false;
+  if (typeof ce.size === "number" && ce.size !== st.expectedSize) return false;
+  let dirtyCount = st.added.size + st.removed.size;
+  if (dirtyCount > EDGE_INC_MAX_DIRTY) return false;
+
+  const isMapCoords = typeof st.coords.size === "number";
+  let matchedCoords = 0;
+  const newlyAdded = [];
+  const mutated = [];
+
+  for (const e of ce.values()) {
+    if (!e || !e.a || !e.b) continue;
+    const snap = st.coords.get(e);
+    if (!snap) {
+      if (!st.added.has(e)) {
+        newlyAdded.push(e);
+        dirtyCount++;
+      }
+    } else {
+      matchedCoords++;
+      if (
+        e.a.x !== snap.ax ||
+        e.a.y !== snap.ay ||
+        e.b.x !== snap.bx ||
+        e.b.y !== snap.by ||
+        (snap.type !== undefined && e.type !== snap.type)
+      ) {
+        mutated.push({ e, snap });
+        if (!st.removed.has(e)) dirtyCount++;
+        if (!st.added.has(e)) dirtyCount++;
+      }
+    }
+    if (dirtyCount > EDGE_INC_MAX_DIRTY) {
+      if (mutated.length > 0 || newlyAdded.length > 0) {
+        notifyDynamicEdgeMutation(performance.now(), null);
+      }
+      return false;
+    }
+  }
+
+  // Detect silent edge replacement or deletion bypassing CanvasEdges.set/delete (same Map size, different object)
+  if (isMapCoords) {
+    let removedFromCoords = 0;
+    for (const rem of st.removed) {
+      if (!st.added.has(rem) && st.coords.has(rem)) removedFromCoords++;
+    }
+    if ((matchedCoords + removedFromCoords) !== st.coords.size) {
+      notifyDynamicEdgeMutation(performance.now(), null);
+      return false;
+    }
+  }
+
+  for (let i = 0; i < newlyAdded.length; i++) {
+    const e = newlyAdded[i];
+    st.added.add(e);
+    notifyDynamicEdgeMutation(performance.now(), e);
+  }
+  for (let i = 0; i < mutated.length; i++) {
+    const { e, snap } = mutated[i];
+    st.removed.add(e);
+    st.added.add(e);
+    recordSpatialGeometryMutation(snap.ax, snap.ay, snap.bx, snap.by);
+    notifyDynamicEdgeMutation(performance.now(), e);
+  }
+  return true;
+}
+
+function recordEdgeCoordSnapshots(edgesIterable, coords) {
+  for (const e of edgesIterable) {
+    if (!e || !e.a || !e.b) continue;
+    const prev = coords.get(e);
+    if (prev) {
+      prev.ax = e.a.x;
+      prev.ay = e.a.y;
+      prev.bx = e.b.x;
+      prev.by = e.b.y;
+      prev.type = e.type;
+    } else {
+      coords.set(e, { ax: e.a.x, ay: e.a.y, bx: e.b.x, by: e.b.y, type: e.type });
+    }
+  }
+}
+
+export function applyIncrementalEdgeIntersections(edgesIterable, levelId, added, removed) {
+  const removeRefs = (targetEdge) => {
+    const list = targetEdge?.intersections?.[levelId];
+    if (list?.length) {
+      for (let i = 0; i < list.length; i++) {
+        const other = list[i]?.edge;
+        const otherList = other?.intersections?.[levelId];
+        if (!otherList?.length) continue;
+        let write = 0;
+        for (let j = 0; j < otherList.length; j++) {
+          if (otherList[j]?.edge !== targetEdge) otherList[write++] = otherList[j];
+        }
+        if (write === 0) delete other.intersections[levelId];
+        else otherList.length = write;
+      }
+    }
+    if (targetEdge?.intersections) delete targetEdge.intersections[levelId];
+  };
+
+  if (removed?.size) {
+    for (const oldEdge of removed) removeRefs(oldEdge);
+  }
+  if (!added?.size) return;
+
+  const addedArr = [];
+  const addedIdx = new Map();
+  for (const newEdge of added) {
+    if (!newEdge || !newEdge.a || !newEdge.b) continue;
+    removeRefs(newEdge);
+    addedIdx.set(newEdge, addedArr.length);
+    addedArr.push(newEdge);
+  }
+  if (!addedArr.length) return;
+
+  // Materialize single-use iterators (e.g. Map.prototype.values()) once so every added edge scans all edges
+  const allEdges = Array.isArray(edgesIterable) ? edgesIterable : Array.from(edgesIterable);
+  const allLen = allEdges.length;
+  for (let i = 0; i < addedArr.length; i++) {
+    const e1 = addedArr[i];
+    const x0 = e1.nw ? e1.nw.x : Math.min(e1.a.x, e1.b.x);
+    const x1 = e1.se ? e1.se.x : Math.max(e1.a.x, e1.b.x);
+    const y0 = e1.a.y < e1.b.y ? e1.a.y : e1.b.y;
+    const y1 = e1.a.y < e1.b.y ? e1.b.y : e1.a.y;
+    for (let j = 0; j < allLen; j++) {
+      const other = allEdges[j];
+      if (!other || other === e1 || !other.a || !other.b) continue;
+      const otherIdx = addedIdx.get(other);
+      if (otherIdx !== undefined && otherIdx <= i) continue;
+      const ox0 = other.nw ? other.nw.x : Math.min(other.a.x, other.b.x);
+      const ox1 = other.se ? other.se.x : Math.max(other.a.x, other.b.x);
+      if (ox0 > x1 || ox1 < x0) continue;
+      const oy0 = other.a.y < other.b.y ? other.a.y : other.b.y;
+      const oy1 = other.a.y < other.b.y ? other.b.y : other.a.y;
+      if (oy0 > y1 || oy1 < y0) continue;
+      e1.recordIntersections(other, levelId);
+    }
+  }
+}
+
+function hasActiveSurfaceRegions(c) {
+  const scene = c?.scene;
+  if (typeof scene?.getSurfaces === "function") {
+    try {
+      const list = scene.getSurfaces({ level: c?.level?.id, exposure: true });
+      return Boolean(list && list.length > 0);
+    } catch {}
+  }
+  const regs = scene?.regions ?? c?.regions?.placeables;
+  if (!regs) return false;
+  for (const r of regs) {
+    if (r?.active === false) continue;
+    const behaviors = r?.behaviors ?? r?.document?.behaviors;
+    if (!behaviors) continue;
+    for (const b of behaviors) {
+      if (b && !b.disabled && b.type === "defineSurface") return true;
+    }
+  }
+  return false;
+}
+
+export function recordGlobalGeometryMutation() {
+  _globalGeomVer++;
+  _spatialGeoLog.length = 0;
+}
+
+export function recordSpatialGeometryMutation(minX, minY, maxX, maxY) {
+  if (
+    !Number.isFinite(minX) ||
+    !Number.isFinite(minY) ||
+    !Number.isFinite(maxX) ||
+    !Number.isFinite(maxY)
+  ) {
+    recordGlobalGeometryMutation();
+    return;
+  }
+  _spatialGeomVer++;
+  _spatialGeoLog.push({
+    ver: _spatialGeomVer,
+    minX: Math.min(minX, maxX),
+    minY: Math.min(minY, maxY),
+    maxX: Math.max(minX, maxX),
+    maxY: Math.max(minY, maxY)
+  });
+  if (_spatialGeoLog.length > SPATIAL_GEO_LOG_MAX) {
+    _spatialGeoLog.shift();
+  }
+}
+
+export function doesCircleIntersectAnySpatialChangeSince(sinceVer, cx, cy, radius) {
+  if (_spatialGeomVer <= sinceVer) return false;
+  if (!_spatialGeoLog.length || _spatialGeoLog[0].ver > sinceVer + 1) return true;
+  const r2 = radius * radius;
+  for (let i = _spatialGeoLog.length - 1; i >= 0; i--) {
+    const e = _spatialGeoLog[i];
+    if (e.ver <= sinceVer) break;
+    const closestX = cx < e.minX ? e.minX : (cx > e.maxX ? e.maxX : cx);
+    const closestY = cy < e.minY ? e.minY : (cy > e.maxY ? e.maxY : cy);
+    const dx = cx - closestX;
+    const dy = cy - closestY;
+    if ((dx * dx + dy * dy) <= r2) return true;
+  }
+  return false;
+}
 
 export function isDynamicEdgeAnimating(now = performance.now()) {
   return (now - _lastDynamicEdgeMutationMs) < DYNAMIC_EDGE_SYNC_WINDOW_MS;
 }
 
-export function notifyDynamicEdgeMutation(now = performance.now()) {
+export function notifyDynamicEdgeMutation(now = performance.now(), edge = null, { skipSpatialLog = false } = {}) {
   _edgeVer++;
+  if (!skipSpatialLog) {
+    if (edge?.a && edge?.b) {
+      recordSpatialGeometryMutation(edge.a.x, edge.a.y, edge.b.x, edge.b.y);
+    } else {
+      recordGlobalGeometryMutation();
+    }
+  }
   _lastDynamicEdgeMutationMs = now;
   if (_cellVisCache.size) _cellVisCache.clear();
   _lightSrcGlobalSig = "";
@@ -540,19 +765,77 @@ export function shouldThrottleAnimPerceptionUpdate(flags, ctx, now = performance
   return false;
 }
 
+let _animPercTrailingTimer = null;
+let _animPercTrailingFlags = null;
+
+function scheduleAnimPercTrailingFlush(flags) {
+  if (!flags) return;
+  if (!_animPercTrailingFlags) _animPercTrailingFlags = {};
+  for (const k in flags) {
+    if (flags[k]) _animPercTrailingFlags[k] = true;
+  }
+  if (_animPercTrailingTimer !== null) return;
+  _animPercTrailingTimer = setTimeout(() => {
+    _animPercTrailingTimer = null;
+    const pending = _animPercTrailingFlags;
+    _animPercTrailingFlags = null;
+    if (pending && globalThis.canvas?.ready && globalThis.canvas?.perception?.update) {
+      try { globalThis.canvas.perception.update(pending); } catch {}
+    }
+  }, ANIM_PERCEPTION_UPDATE_MIN_MS + 10);
+}
+
 function patchFogAndOcclusion() {
   const regFog = wrapFoundryMethod("FogManager", "commit", _fogThrottle.wrapper, {
     key: "cpu:fogCommitThrottle",
     type: "MIXED"
   });
 
-  const regSave = wrapFoundryMethod("FogManager", "save", function () {
+  const regSave = wrapFoundryMethod("FogManager", "save", function (wrapped, ...args) {
     if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfFogOcclusionThrottle && _fogThrottle.isDirty()) {
       try {
         if (_fogThrottle.flush(this)) perfStats.fogSaveFlushed++;
       } catch {}
     }
-  }, { key: "cpu:fogSaveFlush", type: "LISTENER" });
+    const invalidateExploredCache = () => {
+      _exploredVer++;
+      if (_cellFogCache.size) _cellFogCache.clear();
+    };
+    const res = wrapped(...args);
+    if (res && typeof res.then === "function") {
+      return res.then((val) => {
+        invalidateExploredCache();
+        return val;
+      }, (err) => {
+        invalidateExploredCache();
+        throw err;
+      });
+    }
+    invalidateExploredCache();
+    return res;
+  }, { key: "cpu:fogSaveFlush", type: "WRAPPER" });
+
+  wrapFoundryMethod("FogManager", "reset", function (wrapped, ...args) {
+    _fogThrottle.reset();
+    _fogGuardSnap.clear();
+    const invalidateExploredCache = () => {
+      _exploredVer++;
+      if (_cellFogCache.size) _cellFogCache.clear();
+    };
+    invalidateExploredCache();
+    const res = wrapped(...args);
+    if (res && typeof res.then === "function") {
+      return res.then((val) => {
+        invalidateExploredCache();
+        return val;
+      }, (err) => {
+        invalidateExploredCache();
+        throw err;
+      });
+    }
+    invalidateExploredCache();
+    return res;
+  }, { key: "cpu:fogResetInvalidate", type: "WRAPPER" });
 
   const regOcc1 = wrapFoundryMethod("CanvasOcclusionMask", "_updateOcclusionMask", _occMaskThrottle.wrapper, {
     key: "cpu:occMaskThrottle",
@@ -578,7 +861,17 @@ function patchFogAndOcclusion() {
     }
     if (shouldThrottleAnimPerceptionUpdate(flags, _animUpdateCtx)) {
       perfStats.animPerceptionSkipped++;
+      scheduleAnimPercTrailingFlush(flags);
       return;
+    }
+    if (flags && _animPercTrailingFlags) {
+      for (const k in flags) {
+        if (flags[k]) delete _animPercTrailingFlags[k];
+      }
+    }
+    const animTok = _animUpdateCtx?.token;
+    if (animTok && (animTok.emitsLight || animTok.light?.active)) {
+      animTok._blHadLight = true;
     }
     if (
       PERF_CONFIG.perfEnabled &&
@@ -587,15 +880,19 @@ function patchFogAndOcclusion() {
       !flags.initializeLightSources &&
       !flags.refreshLightSources &&
       !flags.initializeVisionModes &&
-      _animUpdateCtx?.token &&
-      !_animUpdateCtx.token.emitsLight &&
-      !_animUpdateCtx.token.light?.active &&
+      animTok &&
+      !animTok.emitsLight &&
+      !animTok.light?.active &&
+      !animTok._blHadLight &&
       _animUpdateCtx.context?.duration > 0 &&
       _animUpdateCtx.context?.time > 0 &&
       _animUpdateCtx.context.time < _animUpdateCtx.context.duration
     ) {
       const nextFlags = { ...flags, refreshLighting: false };
       return wrapped(nextFlags, ...rest);
+    }
+    if (animTok && !animTok.emitsLight && !animTok.light?.active && flags?.refreshLighting) {
+      animTok._blHadLight = false;
     }
     return wrapped(flags, ...rest);
   }, { key: "cpu:occlusionGuard", type: "MIXED", priority: 10, perfMode: "FAST" });
@@ -872,7 +1169,7 @@ const _enrichAllowedKeys = new Set([
   "secrets", "documents", "links", "embeds", "rolls", "custom", "relativeTo", "_embedDepth", "async"
 ]);
 
-function patchGeometryAndEnrichCaches() {
+export function patchGeometryAndEnrichCaches() {
   // Skip redundant PolygonMesher triangulation when a source's polygon, origin, radius, and soft-edge offset are unchanged.
   const exactGeomCacheWrapper = function (wrapped) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
@@ -942,8 +1239,12 @@ function patchGeometryAndEnrichCaches() {
     }
     const o = options ?? {};
     if (o.relativeTo && !o.relativeTo.uuid) return wrapObserved(wrapped(content, options));
-    if (o.rolls !== false && /\[\[(?!\/)/.test(content)) return wrapObserved(wrapped(content, options));
-    if (o.custom !== false && o.relativeTo && (content.includes("[[") || content.includes("&Reference"))) return wrapObserved(wrapped(content, options));
+    // Never cache ANY inline roll syntax (`[[...]]`, including `[[/r ...]]`, `[[/roll ...]]`, `[[/gmroll ...]]`, `[[/check ...]]`)
+    if (o.rolls !== false && content.includes("[[")) return wrapObserved(wrapped(content, options));
+    // Never cache custom enrichers (`&Reference`, `@Check`, `@Damage`, `@Save`, `@Heal`, `@Lookup`, etc.) even without `relativeTo`
+    if (o.custom !== false && (content.includes("[[") || content.includes("&Reference") || /@(?:Check|Damage|Save|Heal|Lookup|Award|Roll)\b/i.test(content))) {
+      return wrapObserved(wrapped(content, options));
+    }
     if (o.embeds !== false && content.includes("@Embed[")) return wrapObserved(wrapped(content, options));
     for (const k in o) {
       if (!_enrichAllowedKeys.has(k)) return wrapObserved(wrapped(content, options));
@@ -1071,7 +1372,7 @@ function collectBroadPhaseRanges() {
         const modeId = m.id || key;
         const range = m.range ?? 0;
         if (range === Infinity) {
-          if (modeId === "lightPerception" || modeId === "basicSight") {
+          if (modeId === "lightPerception" || (modeId === "basicSight" && maxR > 0)) {
             sawUnboundedLightPerception = true;
             continue;
           }
@@ -1245,6 +1546,7 @@ const OFFSCREEN_DEFERRABLE_FLAGS = new Set([
 
 function detachEmptyRenderFlagsObject(obj, rf) {
   if (rf && rf.size === 0) {
+    globalThis.canvas?.pendingRenderFlags?.[rf.priority]?.delete?.(obj);
     rf.constructor?.OBJECTS?.delete?.(obj);
   }
 }
@@ -1449,11 +1751,9 @@ function clearAnimFlushTimers() {
   }
   _lastRestrictVisMs = 0;
   _lastRestrictVisActive = null;
-  _wheLastRunMs = 0;
-  if (_wheTrailingTimer !== null) {
-    clearTimeout(_wheTrailingTimer);
-    _wheTrailingTimer = null;
-  }
+  _wheResetGen++;
+  for (const tid of _wheTrailingTimers) clearTimeout(tid);
+  _wheTrailingTimers.clear();
 }
 
 export function shouldThrottleAnimInitializeSources(token, ctx, state, now) {
@@ -1543,6 +1843,8 @@ export function shouldThrottleOffscreenTokenAnim(token, changed, context, vp, la
   // Always run start, finish, teleports, controlled/hovered/preview tokens, or active vision sources
   if (!(context.duration > 0) || !(context.time > 0) || context.time >= context.duration) return false;
   if (token.controlled || token.hover || token.isPreview || token.vision?.active) return false;
+  if (token.document?.attachments?.regions?.size > 0) return false;
+  if (globalThis.canvas?.fog?.sharedExploration) return false;
   if (
     ("elevation" in changed) ||
     ("level" in changed) ||
@@ -1609,6 +1911,11 @@ function patchAnimVisionThrottle() {
         ? "sync"
         : coordinateAnimatedVisionWithWorker(this, ctx, workerGeomVer);
       if (workerAction === "defer") {
+        // Keep bounded token light source smooth every frame (~0.5ms) even while unbounded sight
+        // runs off-thread in the Vision Worker.
+        if ((this.emitsLight || this.light?.active) && typeof this.initializeLightSource === "function") {
+          try { this.initializeLightSource(); } catch {}
+        }
         perfStats.animSourcesSkipped++;
         return;
       }
@@ -1707,16 +2014,32 @@ let _restrictVisNotesHidden = false;
 let _restrictVisDeferred = 0;
 let _restrictVisSkipped = 0;
 let _thirdPartyHookFiltersInstalled = false;
-let _wheLastRunMs = 0;
-let _wheTrailingTimer = null;
+let _wheResetGen = 0;
+const _wheTrailingTimers = new Set();
 
 export function wrapWallsHaveEarsCallback(hook, origFn) {
+  let pendingSelf = null;
+  let pendingArgs = null;
+  let lastRunMs = 0;
+  let lastGen = _wheResetGen;
+  let trailingTimer = null;
   const gated = function (...args) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
       return origFn.apply(this, args);
     }
-    const soundsLen = globalThis.canvas?.sounds?.placeables?.length ?? 0;
+    const soundsLen =
+      (globalThis.canvas?.sounds?.placeables?.length ?? 0) +
+      (globalThis.canvas?.sounds?.sources?.size ?? 0) +
+      (globalThis.canvas?.effects?.soundSources?.size ?? 0);
     if (soundsLen <= 0) return;
+
+    if (lastGen !== _wheResetGen) {
+      lastGen = _wheResetGen;
+      lastRunMs = 0;
+      trailingTimer = null;
+      pendingSelf = null;
+      pendingArgs = null;
+    }
 
     if (hook === "refreshToken") {
       const token = args[0];
@@ -1724,22 +2047,43 @@ export function wrapWallsHaveEarsCallback(hook, origFn) {
       if (flags && typeof flags === "object" && !flags.refreshPosition && !flags.refreshElevation) {
         return;
       }
-      if (token && !token.controlled && !token.isOwner) {
+      if (
+        token &&
+        !token.controlled &&
+        !token.isOwner &&
+        !(token.document && globalThis.game?.user && hasTokenPermissionLazy(token.document, globalThis.game.user, "OBSERVER"))
+      ) {
         return;
       }
       if (hasActiveTokenMoveAnimation()) {
         const now = performance.now();
-        if (_wheLastRunMs > 0 && (now - _wheLastRunMs) < 65) {
-          if (_wheTrailingTimer === null) {
-            _wheTrailingTimer = setTimeout(() => {
-              _wheTrailingTimer = null;
-              _wheLastRunMs = performance.now();
-              try { origFn.apply(this, args); } catch {}
+        if (lastRunMs > 0 && (now - lastRunMs) < 65) {
+          pendingSelf = this;
+          pendingArgs = args;
+          if (trailingTimer === null) {
+            const genAtSchedule = _wheResetGen;
+            trailingTimer = setTimeout(() => {
+              _wheTrailingTimers.delete(trailingTimer);
+              trailingTimer = null;
+              if (genAtSchedule !== _wheResetGen) {
+                pendingSelf = null;
+                pendingArgs = null;
+                return;
+              }
+              lastRunMs = performance.now();
+              const self = pendingSelf;
+              const lastArgs = pendingArgs;
+              pendingSelf = null;
+              pendingArgs = null;
+              if (lastArgs && !lastArgs[0]?.destroyed) {
+                try { origFn.apply(self, lastArgs); } catch {}
+              }
             }, 70);
+            _wheTrailingTimers.add(trailingTimer);
           }
           return;
         }
-        _wheLastRunMs = now;
+        lastRunMs = now;
       }
     } else if (hook === "refreshWall") {
       const flags = args[1];
@@ -1838,11 +2182,21 @@ export function applyDedupedTokenStateFlags(layer, flags) {
     const detLvl = t._detectionLevel ?? null;
     const meshVis = Boolean(t.mesh.visible);
     const hidden = Boolean(doc?.hidden);
+    const isSecret = Boolean(doc?.isSecret);
+    const hasActor = Boolean(t.actor);
     const disp = doc?.disposition ?? 0;
     const alpha = doc?.alpha ?? 1;
+    const alphaObj = t.alpha ?? 1;
     const locked = Boolean(doc?.locked);
+    const hasPlayerOwner = Boolean(doc?.hasPlayerOwner);
     const dispName = doc?.displayName ?? 0;
     const dispBars = doc?.displayBars ?? 0;
+    const level = doc?.level ?? "";
+    const canvasLevelId = globalThis.canvas?.level?.id ?? "";
+    const sort = doc?.sort ?? 0;
+    const interactable = Boolean(t.isInteractable);
+    const rulerVis = Boolean(t.ruler?.isVisible);
+    const isOwner = Boolean(t.isOwner);
 
     const prev = _tokenStateSnap.get(t);
     if (
@@ -1852,11 +2206,21 @@ export function applyDedupedTokenStateFlags(layer, flags) {
       prev.detLvl === detLvl &&
       prev.meshVis === meshVis &&
       prev.hidden === hidden &&
+      prev.isSecret === isSecret &&
+      prev.hasActor === hasActor &&
       prev.disp === disp &&
       prev.alpha === alpha &&
+      prev.alphaObj === alphaObj &&
       prev.locked === locked &&
+      prev.hasPlayerOwner === hasPlayerOwner &&
       prev.dispName === dispName &&
       prev.dispBars === dispBars &&
+      prev.level === level &&
+      prev.canvasLevelId === canvasLevelId &&
+      prev.sort === sort &&
+      prev.interactable === interactable &&
+      prev.rulerVis === rulerVis &&
+      prev.isOwner === isOwner &&
       prev.layerActive === layerActive &&
       prev.highlight === highlight
     ) {
@@ -1870,16 +2234,26 @@ export function applyDedupedTokenStateFlags(layer, flags) {
       prev.detLvl = detLvl;
       prev.meshVis = meshVis;
       prev.hidden = hidden;
+      prev.isSecret = isSecret;
+      prev.hasActor = hasActor;
       prev.disp = disp;
       prev.alpha = alpha;
+      prev.alphaObj = alphaObj;
       prev.locked = locked;
+      prev.hasPlayerOwner = hasPlayerOwner;
       prev.dispName = dispName;
       prev.dispBars = dispBars;
+      prev.level = level;
+      prev.canvasLevelId = canvasLevelId;
+      prev.sort = sort;
+      prev.interactable = interactable;
+      prev.rulerVis = rulerVis;
+      prev.isOwner = isOwner;
       prev.layerActive = layerActive;
       prev.highlight = highlight;
     } else {
       _tokenStateSnap.set(t, {
-        vis, det, detLvl, meshVis, hidden, disp, alpha, locked, dispName, dispBars, layerActive, highlight
+        vis, det, detLvl, meshVis, hidden, isSecret, hasActor, disp, alpha, alphaObj, locked, hasPlayerOwner, dispName, dispBars, level, canvasLevelId, sort, interactable, rulerVis, isOwner, layerActive, highlight
       });
     }
 
@@ -1957,10 +2331,19 @@ function patchRenderFlagsAndVisibilityDiff() {
       }
 
       let allPresent = true;
-      for (const k in changes) {
-        if (changes[k] && !this.has(k)) {
-          allPresent = false;
-          break;
+      const flagsCfg = this.flags;
+      const pendingQueue = globalThis.canvas?.pendingRenderFlags?.[this.priority];
+      const objectQueued = !pendingQueue || !this.object || pendingQueue.has(this.object);
+      if (!objectQueued) {
+        allPresent = false;
+      } else {
+        for (const k in changes) {
+          if (!changes[k]) continue;
+          const cfg = flagsCfg?.[k];
+          if (!this.has(k) || (cfg && (cfg.reset?.length || cfg.propagate?.length))) {
+            allPresent = false;
+            break;
+          }
         }
       }
       if (allPresent) {
@@ -2040,6 +2423,10 @@ function patchRenderFlagsAndVisibilityDiff() {
 
   // Skip expensive multi-sense raycasts for far off-screen DoorControls while tokens are animating
   // OR when the door is already frustum-culled by auto-culling on dense door scenes (refreshed on pan-in).
+  // For on-screen doors during continuous token movement animation, throttle repeated visibility
+  // raycasts to ~30Hz (32ms) per door; when movement finishes, full exact evaluation runs immediately.
+  const DOOR_VIS_ANIM_TTL_MS = 32;
+  let _doorVisAnimCache = new WeakMap();
   const okDoorVis = wrapPathMethod("foundry.canvas.containers.DoorControl.prototype.isVisible", function (wrapped) {
     if (
       PERF_CONFIG.perfEnabled &&
@@ -2059,6 +2446,16 @@ function patchRenderFlagsAndVisibilityDiff() {
             return Boolean(this.visible);
           }
         }
+        const now = performance.now();
+        const sig = `${_geometryVer}|${_edgeVer}|${this.wall?.document?.ds ?? 0}`;
+        const cached = _doorVisAnimCache.get(this);
+        if (cached && cached.sig === sig && (now - cached.at) < DOOR_VIS_ANIM_TTL_MS) {
+          perfStats.doorVisAnimSkipped++;
+          return cached.val;
+        }
+        const res = wrapped();
+        _doorVisAnimCache.set(this, { sig, at: now, val: res });
+        return res;
       }
     }
     return wrapped();
@@ -2067,7 +2464,7 @@ function patchRenderFlagsAndVisibilityDiff() {
   return [Boolean(okRF), Boolean(okRV), Boolean(okSetAll), Boolean(okDoorVis)];
 }
 
-function patchCellVisibilityAndSweeps() {
+export function patchCellVisibilityAndSweeps() {
   const okCellVis = wrapFoundryMethod("CanvasVisibility", "testVisibility", function (wrapped, points, options = {}) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception || options?.object) {
       return wrapped(points, options);
@@ -2110,6 +2507,39 @@ function patchCellVisibilityAndSweeps() {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
       return wrapped(data, options);
     }
+    // Always run full initialize for PointDarknessSource and log both old and new AABB
+    // so priority-0 lights interacting with darkness always recompute even without CanvasEdges changes.
+    // Suppress per-edge spatial log spam while the darkness polygon inserts its ~32-64 circular edges
+    // into CanvasEdges so `_spatialGeoLog` never overflows and forces all unrelated lights to recompute.
+    const c = globalThis.canvas;
+    const isDarknessSrc = this.isDarkness === true || this.constructor?.name === "PointDarknessSource";
+    if (isDarknessSrc) {
+      const hasLights = (c?.effects?.lightSources?.size || 0) > 0;
+      const prevB = this.__blDarkBounds;
+      if (hasLights && prevB) recordSpatialGeometryMutation(prevB[0], prevB[1], prevB[2], prevB[3]);
+      let res;
+      _suppressEdgeSpatialLogDepth++;
+      try {
+        res = wrapped(data, options);
+      } finally {
+        _suppressEdgeSpatialLogDepth--;
+      }
+      const r = Math.max(
+        Number(this._visualShape?.config?.radius) || 0,
+        (Number(this.radius) || 0) + (Number(this._padding) || 0),
+        Number(this.data?.externalRadius) || 0,
+        Number(this.data?.dim) || 0,
+        Number(this.data?.bright) || 0
+      );
+      if (Number.isFinite(this.x) && Number.isFinite(this.y) && r > 0) {
+        this.__blDarkBounds = [this.x - r, this.y - r, this.x + r, this.y + r];
+        if (hasLights) recordSpatialGeometryMutation(this.x - r, this.y - r, this.x + r, this.y + r);
+      } else {
+        delete this.__blDarkBounds;
+        if (hasLights && (prevB || this.active)) recordGlobalGeometryMutation();
+      }
+      return res;
+    }
     let dataSame = true;
     if (data && typeof data === "object") {
       for (const k in data) {
@@ -2119,15 +2549,77 @@ function patchCellVisibilityAndSweeps() {
         }
       }
     }
-    const stateSig = `${JSON.stringify(this.suppression ?? "")}`;
-    const verSig = `${_geometryVer}|${_edgeVer}|${stateSig}`;
-    if (!options?.reset && this.shape && dataSame && this.__blSweepVer === verSig) {
-      perfStats.sweepSkipped++;
-      return this;
+    const occSet = c?.masks?.occlusion?.occludedSurfaces;
+    let occSurfacesSig = "0";
+    if (occSet?.size) {
+      const ids = [];
+      for (const s of occSet) ids.push(s?.key ?? s?.region?.id ?? s?.id ?? "?");
+      occSurfacesSig = `${occSet.size}:${ids.join(",")}`;
     }
-    if (this.requiresEdges === true && (!dataSame || options?.reset)) _edgeVer++;
+    const darkLvl = c?.environment?.darknessLevel ?? "";
+    const curRadius = Math.max(Number(this.radius) || 0, Number(this.data?.externalRadius) || 0);
+    const hasSurfRegs = hasActiveSurfaceRegions(c);
+    const makeLightStateSig = (rad) => (
+      `${JSON.stringify(this.suppression ?? "")}|${this.suppressed ? 1 : 0}|${this.active ? 1 : 0}|${this.data?.disabled ? 1 : 0}|${darkLvl}|${occSurfacesSig}|${hasSurfRegs ? 1 : 0}|${this.level?.id ?? ""}|${this.elevation ?? this.data?.elevation ?? ""}|${this.data?.priority ?? 0}|${this.x ?? ""}|${this.y ?? ""}|${rad}|${this.data?.bright ?? ""}|${this.data?.dim ?? ""}|${this.data?.angle ?? ""}|${this.data?.rotation ?? ""}|${this.data?.walls === false ? 0 : 1}`
+    );
+    const stateSig = makeLightStateSig(curRadius);
+    const verSig = `${_geometryVer}|${_edgeVer}|${stateSig}`;
+    if (!options?.reset && this.shape && dataSame && !hasSurfRegs) {
+      if (this.__blSweepVer === verSig) {
+        perfStats.sweepSkipped++;
+        return this;
+      }
+      // Spatial fast-path for bounded PointLightSources: if only walls/edges outside this light's
+      // radius changed since its last sweep, its polygon is mathematically invariant.
+      if (
+        this.requiresEdges !== true &&
+        this.__blSweepStateSig === stateSig &&
+        this.__blSweepGlobalVer === _globalGeomVer &&
+        this.data?.walls !== false
+      ) {
+        if (
+          Number.isFinite(this.x) &&
+          Number.isFinite(this.y) &&
+          curRadius > 0 &&
+          !doesCircleIntersectAnySpatialChangeSince(this.__blSweepSpatialVer ?? -1, this.x, this.y, curRadius + 8)
+        ) {
+          this.__blSweepSpatialVer = _spatialGeomVer;
+          this.__blSweepVer = verSig;
+          perfStats.sweepSkipped++;
+          return this;
+        }
+      }
+    }
+    const hadEdges = this.requiresEdges === true;
+    const prevX = this.x;
+    const prevY = this.y;
+    const prevR = curRadius;
+    if (hadEdges && (!dataSame || options?.reset)) {
+      _edgeVer++;
+      if (Number.isFinite(prevX) && Number.isFinite(prevY) && prevR > 0) {
+        recordSpatialGeometryMutation(prevX - prevR, prevY - prevR, prevX + prevR, prevY + prevR);
+      } else {
+        recordGlobalGeometryMutation();
+      }
+    }
     const res = wrapped(data, options);
-    this.__blSweepVer = `${_geometryVer}|${_edgeVer}|${stateSig}`;
+    const newR = Math.max(Number(this.radius) || 0, Number(this.data?.externalRadius) || 0);
+    if ((hadEdges || this.requiresEdges === true) && (!dataSame || options?.reset)) {
+      if (Number.isFinite(this.x) && Number.isFinite(this.y) && newR > 0) {
+        if (this.x !== prevX || this.y !== prevY || newR !== prevR || !hadEdges) {
+          _edgeVer++;
+          recordSpatialGeometryMutation(this.x - newR, this.y - newR, this.x + newR, this.y + newR);
+        }
+      } else if (!hadEdges) {
+        _edgeVer++;
+        recordGlobalGeometryMutation();
+      }
+    }
+    const postStateSig = makeLightStateSig(newR);
+    this.__blSweepVer = `${_geometryVer}|${_edgeVer}|${postStateSig}`;
+    this.__blSweepGlobalVer = _globalGeomVer;
+    this.__blSweepSpatialVer = _spatialGeomVer;
+    this.__blSweepStateSig = postStateSig;
     return res;
   };
 
@@ -2141,83 +2633,273 @@ function patchCellVisibilityAndSweeps() {
     type: "MIXED",
     perfMode: "FAST"
   });
+  if (typeof globalThis.foundry?.canvas?.sources?.PointDarknessSource?.prototype?._destroy === "function") {
+    wrapPathMethod("foundry.canvas.sources.PointDarknessSource.prototype._destroy", function (wrapped, ...args) {
+      if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception) {
+        const prevB = this.__blDarkBounds;
+        if (prevB) {
+          recordSpatialGeometryMutation(prevB[0], prevB[1], prevB[2], prevB[3]);
+          delete this.__blDarkBounds;
+        } else if ((globalThis.canvas?.effects?.lightSources?.size || 0) > 0) {
+          recordGlobalGeometryMutation();
+        }
+        _suppressEdgeSpatialLogDepth++;
+        try {
+          return wrapped(...args);
+        } finally {
+          _suppressEdgeSpatialLogDepth--;
+        }
+      }
+      return wrapped(...args);
+    }, { key: "cpu:trackDarknessDestroy", type: "WRAPPER", perfMode: "FAST" });
+  }
 
-  // Track direct runtime mutations to `CanvasEdges` (e.g. Showstopper animated doors swinging open/closed)
-  // so the off-thread vision worker and light/visibility caches never serve stale pre-animation wall edges.
-  wrapPathMethod("foundry.canvas.geometry.edges.CanvasEdges.prototype.set", function (wrapped, id, edge) {
-    const res = wrapped(id, edge);
-    if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && globalThis.canvas?.ready && this.level?.parent === globalThis.canvas.scene) {
-      notifyDynamicEdgeMutation();
-    }
-    return res;
-  }, { key: "cpu:trackCanvasEdgesSet", type: "WRAPPER", perfMode: "FAST" });
+  // Track direct runtime mutations to `CanvasEdges` (e.g. doors opening/closing, Showstopper animations)
+  // so the off-thread vision worker, light/visibility caches, and incremental intersection updates stay in sync.
+  const ceProto = globalThis.foundry?.canvas?.geometry?.edges?.CanvasEdges?.prototype;
+  const EdgeCls = globalThis.foundry?.canvas?.geometry?.edges?.Edge;
+  if (typeof ceProto?.set === "function") {
+    wrapPathMethod("foundry.canvas.geometry.edges.CanvasEdges.prototype.set", function (wrapped, id, edge) {
+      const prevEdge = typeof this?.get === "function" ? this.get(id) : null;
+      const sizeBefore = typeof this?.size === "number" ? this.size : 0;
+      const stBefore = _edgeIncState.get(this);
+      const expectedBefore = stBefore ? stBefore.expectedSize : 0;
+      const res = wrapped(id, edge);
+      const st = _edgeIncState.get(this);
+      if (st && st.initialized && !st.fullRebuild) {
+        if (st === stBefore && typeof this?.size === "number") {
+          st.expectedSize = expectedBefore + (this.size - sizeBefore);
+        }
+        if (prevEdge) {
+          st.removed.add(prevEdge);
+          st.added.delete(prevEdge);
+        }
+        if (edge) st.added.add(edge);
+        if ((st.added.size + st.removed.size) > EDGE_INC_MAX_DIRTY) {
+          st.fullRebuild = true;
+          st.added.clear();
+          st.removed.clear();
+        }
+      }
+      if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && globalThis.canvas?.ready && this.level?.parent === globalThis.canvas.scene) {
+        const skipSpatialLog = _suppressEdgeSpatialLogDepth > 0;
+        if (!skipSpatialLog && prevEdge) {
+          const prevSnap = stBefore?.coords?.get?.(prevEdge);
+          if (prevSnap) {
+            recordSpatialGeometryMutation(prevSnap.ax, prevSnap.ay, prevSnap.bx, prevSnap.by);
+          } else if (prevEdge.a && prevEdge.b) {
+            recordSpatialGeometryMutation(prevEdge.a.x, prevEdge.a.y, prevEdge.b.x, prevEdge.b.y);
+          }
+        }
+        notifyDynamicEdgeMutation(performance.now(), edge, { skipSpatialLog });
+      }
+      return res;
+    }, { key: "cpu:trackCanvasEdgesSet", type: "WRAPPER", perfMode: "FAST" });
+  }
 
-  wrapPathMethod("foundry.canvas.geometry.edges.CanvasEdges.prototype.delete", function (wrapped, id) {
-    const res = wrapped(id);
-    if (res && PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && globalThis.canvas?.ready && this.level?.parent === globalThis.canvas.scene) {
-      notifyDynamicEdgeMutation();
-    }
-    return res;
-  }, { key: "cpu:trackCanvasEdgesDelete", type: "WRAPPER", perfMode: "FAST" });
+  if (typeof ceProto?.delete === "function") {
+    wrapPathMethod("foundry.canvas.geometry.edges.CanvasEdges.prototype.delete", function (wrapped, id) {
+      const prevEdge = typeof this?.get === "function" ? this.get(id) : null;
+      const sizeBefore = typeof this?.size === "number" ? this.size : 0;
+      const stBefore = _edgeIncState.get(this);
+      const expectedBefore = stBefore ? stBefore.expectedSize : 0;
+      const res = wrapped(id);
+      if (res) {
+        const st = _edgeIncState.get(this);
+        if (st && st.initialized && !st.fullRebuild && prevEdge) {
+          if (st === stBefore && typeof this?.size === "number") {
+            st.expectedSize = Math.max(0, expectedBefore + (this.size - sizeBefore));
+          }
+          st.added.delete(prevEdge);
+          st.removed.add(prevEdge);
+          if ((st.added.size + st.removed.size) > EDGE_INC_MAX_DIRTY) {
+            st.fullRebuild = true;
+            st.added.clear();
+            st.removed.clear();
+          }
+        }
+        if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && globalThis.canvas?.ready && this.level?.parent === globalThis.canvas.scene) {
+          notifyDynamicEdgeMutation(performance.now(), prevEdge, { skipSpatialLog: _suppressEdgeSpatialLogDepth > 0 });
+        }
+      }
+      return res;
+    }, { key: "cpu:trackCanvasEdgesDelete", type: "WRAPPER", perfMode: "FAST" });
+  }
+
+  if (typeof ceProto?.clear === "function") {
+    wrapPathMethod("foundry.canvas.geometry.edges.CanvasEdges.prototype.clear", function (wrapped) {
+      const hadEntries = typeof this?.size === "number" ? this.size > 0 : true;
+      _edgeIncState.delete(this);
+      const res = wrapped();
+      if (hadEntries && PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && globalThis.canvas?.ready && this.level?.parent === globalThis.canvas.scene) {
+        notifyDynamicEdgeMutation(performance.now(), null, { skipSpatialLog: _suppressEdgeSpatialLogDepth > 0 });
+      }
+      return res;
+    }, { key: "cpu:trackCanvasEdgesClear", type: "WRAPPER", perfMode: "FAST" });
+  }
+
+  if (typeof ceProto?.identifyIntersections === "function" && typeof EdgeCls?.identifyEdgeIntersections === "function") {
+    wrapPathMethod("foundry.canvas.geometry.edges.CanvasEdges.prototype.identifyIntersections", function (wrapped) {
+      const prev = _activeIdentifyEdges;
+      _activeIdentifyEdges = this;
+      try {
+        return wrapped();
+      } finally {
+        _activeIdentifyEdges = prev;
+      }
+    }, { key: "cpu:trackCanvasEdgesIdentify", type: "WRAPPER", perfMode: "FAST" });
+
+    wrapPathMethod("foundry.canvas.geometry.edges.Edge.identifyEdgeIntersections", function (wrapped, edges, levelId) {
+      const ce = _activeIdentifyEdges;
+      if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && ce) {
+        const st = _edgeIncState.get(ce);
+        if (
+          st &&
+          st.initialized &&
+          !st.fullRebuild &&
+          st.levelId === levelId &&
+          syncEdgeCoordMutations(ce, st)
+        ) {
+          applyIncrementalEdgeIntersections(ce.values(), levelId, st.added, st.removed);
+          for (const rem of st.removed) {
+            if (!st.added.has(rem)) st.coords.delete(rem);
+          }
+          recordEdgeCoordSnapshots(st.added, st.coords);
+          st.expectedSize = ce.size;
+          st.added.clear();
+          st.removed.clear();
+          return;
+        }
+        const res = wrapped(edges, levelId);
+        const coords = new Map();
+        recordEdgeCoordSnapshots(ce.values(), coords);
+        _edgeIncState.set(ce, {
+          initialized: true,
+          fullRebuild: false,
+          levelId,
+          expectedSize: ce.size,
+          coords,
+          added: new Set(),
+          removed: new Set()
+        });
+        return res;
+      }
+      return wrapped(edges, levelId);
+    }, { key: "cpu:incrementalEdgeIntersections", type: "MIXED", perfMode: "FAST" });
+  }
 
   // Skip redundant full-scene `refreshLightSources()` + `LightingLayer#refreshFields()` (core FIXME)
   // when a vision-only token moves without touching any light/darkness source, geometry, darkness, or visionMode.
+  const captureLightSrcState = (src) => {
+    const d = src.data;
+    const anim = d?.animation;
+    return {
+      updateId: src.updateId,
+      active: src.active,
+      suppressed: src.suppressed,
+      x: src.x,
+      y: src.y,
+      r: src.radius,
+      ratio: src.ratio,
+      elev: src.elevation ?? d?.elevation,
+      lvl: src.level?.id ?? d?.level ?? "",
+      angle: d?.angle,
+      rotation: d?.rotation,
+      priority: d?.priority,
+      vision: Boolean(d?.vision),
+      negative: Boolean(d?.negative),
+      color: d?.color?.valueOf?.() ?? d?.color ?? "",
+      alpha: d?.alpha,
+      luminosity: d?.luminosity,
+      attenuation: d?.attenuation,
+      contrast: d?.contrast,
+      saturation: d?.saturation,
+      shadows: d?.shadows,
+      coloration: d?.coloration,
+      animType: anim?.type ?? "",
+      animSpeed: anim?.speed,
+      animIntensity: anim?.intensity,
+      animReverse: Boolean(anim?.reverse)
+    };
+  };
+  const lightSrcStateChanged = (prev, cur) => (
+    !prev ||
+    prev.updateId !== cur.updateId ||
+    prev.active !== cur.active ||
+    prev.suppressed !== cur.suppressed ||
+    prev.x !== cur.x ||
+    prev.y !== cur.y ||
+    prev.r !== cur.r ||
+    prev.ratio !== cur.ratio ||
+    prev.elev !== cur.elev ||
+    prev.lvl !== cur.lvl ||
+    prev.angle !== cur.angle ||
+    prev.rotation !== cur.rotation ||
+    prev.priority !== cur.priority ||
+    prev.vision !== cur.vision ||
+    prev.negative !== cur.negative ||
+    prev.color !== cur.color ||
+    prev.alpha !== cur.alpha ||
+    prev.luminosity !== cur.luminosity ||
+    prev.attenuation !== cur.attenuation ||
+    prev.contrast !== cur.contrast ||
+    prev.saturation !== cur.saturation ||
+    prev.shadows !== cur.shadows ||
+    prev.coloration !== cur.coloration ||
+    prev.animType !== cur.animType ||
+    prev.animSpeed !== cur.animSpeed ||
+    prev.animIntensity !== cur.animIntensity ||
+    prev.animReverse !== cur.animReverse
+  );
   const okLightRefresh = wrapFoundryMethod("EffectsCanvasGroup", "refreshLightSources", function (wrapped) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
       _lightSrcGlobalSig = "";
+      _lightSrcPrevCount = -1;
       return wrapped();
     }
     const c = globalThis.canvas;
     const lightingActive = Boolean(c?.lighting?.active || c?.lighting?.highlightObjects);
-    const visModeId = c?.visibility?.visionModeData?.source?.visionMode?.id ?? "";
-    const globalSig = `${c?.scene?.id ?? ""}|${c?.level?.id ?? ""}|${_geometryVer}|${_edgeVer}|${c?.environment?.darknessLevel ?? ""}|${visModeId}|${c?.visibility?.visible ? 1 : 0}`;
+    const vmSrc = c?.visibility?.visionModeData?.source;
+    const visModeId = vmSrc?.visionMode?.id ?? "";
+    const vmColor = vmSrc?.visionModeOverrides?.colorRGB ? vmSrc.visionModeOverrides.colorRGB.join(",") : "";
+    const colBg = c?.colors?.ambientDaylight?.valueOf?.() ?? "";
+    const colDk = c?.colors?.ambientDarkness?.valueOf?.() ?? "";
+    const globalSig = `${c?.scene?.id ?? ""}|${c?.level?.id ?? ""}|${_geometryVer}|${_edgeVer}|${c?.environment?.darknessLevel ?? ""}|${visModeId}|${vmColor}|${colBg}|${colDk}|${c?.visibility?.visible ? 1 : 0}`;
     if (globalSig !== _lightSrcGlobalSig) {
       _lightSrcStateCache = new WeakMap();
       _lightSrcGlobalSig = globalSig;
       const res = wrapped();
+      let count = 0;
       if (typeof this.allSources === "function") {
         for (const src of this.allSources()) {
           if (!src) continue;
-          _lightSrcStateCache.set(src, {
-            updateId: src.updateId,
-            active: src.active,
-            suppressed: src.suppressed,
-            x: src.x,
-            y: src.y,
-            r: src.radius
-          });
+          count++;
+          _lightSrcStateCache.set(src, captureLightSrcState(src));
         }
       }
+      _lightSrcPrevCount = count;
       _lightingFieldsDirty = false;
       return res;
     }
 
     let anyRefreshed = false;
+    let count = 0;
     if (typeof this.allSources === "function") {
       for (const src of this.allSources()) {
         if (!src) continue;
+        count++;
         const prev = _lightSrcStateCache.get(src);
-        if (
-          !prev ||
-          prev.updateId !== src.updateId ||
-          prev.active !== src.active ||
-          prev.suppressed !== src.suppressed ||
-          prev.x !== src.x ||
-          prev.y !== src.y ||
-          prev.r !== src.radius
-        ) {
+        const cur = captureLightSrcState(src);
+        if (lightSrcStateChanged(prev, cur)) {
           src.refresh?.();
-          _lightSrcStateCache.set(src, {
-            updateId: src.updateId,
-            active: src.active,
-            suppressed: src.suppressed,
-            x: src.x,
-            y: src.y,
-            r: src.radius
-          });
+          _lightSrcStateCache.set(src, cur);
           anyRefreshed = true;
         }
       }
+    }
+    if (count !== _lightSrcPrevCount) {
+      _lightSrcPrevCount = count;
+      anyRefreshed = true;
     }
 
     if (anyRefreshed) {
@@ -2241,6 +2923,7 @@ function patchCellVisibilityAndSweeps() {
 
 let _lightSrcStateCache = new WeakMap();
 let _lightSrcGlobalSig = "";
+let _lightSrcPrevCount = -1;
 let _lightingFieldsDirty = false;
 
 // ---------------------------------------------------------------------------
@@ -2266,6 +2949,7 @@ function bindFogExploredListener() {
 
 export function invalidateCpuGeometry() {
   _geometryVer++;
+  recordGlobalGeometryMutation();
 }
 
 export function resetCpuCaches({ flushPending = false } = {}) {
@@ -2277,6 +2961,7 @@ export function resetCpuCaches({ flushPending = false } = {}) {
   _exploredVer++;
   _geometryVer++;
   _edgeVer++;
+  recordGlobalGeometryMutation();
   _perceptionVer++;
   _lastDynamicEdgeMutationMs = -Infinity;
   clearEnrichCache();
@@ -2285,9 +2970,26 @@ export function resetCpuCaches({ flushPending = false } = {}) {
   _tokenStateSnap = new WeakMap();
   _lightSrcStateCache = new WeakMap();
   _lightSrcGlobalSig = "";
+  _lightSrcPrevCount = -1;
   _lightingFieldsDirty = false;
   _controlVisionDirty = false;
   clearAnimFlushTimers();
+  if (_deferredOffscreenVisTimer !== null) {
+    clearTimeout(_deferredOffscreenVisTimer);
+    _deferredOffscreenVisTimer = null;
+  }
+  _deferredOffscreenVisTokens.clear();
+  if (_deferredOnScreenVisRaf !== null && typeof globalThis.cancelAnimationFrame === "function") {
+    globalThis.cancelAnimationFrame(_deferredOnScreenVisRaf);
+    _deferredOnScreenVisRaf = null;
+  }
+  _deferredOnScreenVisTokens.clear();
+  if (_deferredRestrictVisTimer !== null) {
+    clearTimeout(_deferredRestrictVisTimer);
+    _deferredRestrictVisTimer = null;
+  }
+  _lastRestrictVisMs = 0;
+  _lastRestrictVisActive = null;
   _measureCaches = new WeakMap();
   _fogGuardSnap.clear();
   _dragQ.last = 0;
@@ -2562,7 +3264,7 @@ export function patchHealthEstimate() {
       if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
         return wrapped(token, hovered);
       }
-      if (!hovered) {
+      if (!hovered && this.settings?.display !== "always") {
         const estimate = token?.id ? this._cache?.[token.id] : null;
         if (estimate) {
           if (estimate.visible) estimate.visible = false;
@@ -2729,7 +3431,7 @@ export function patchActorAndRollMicroCaches() {
             perfStats.rollParseFastHits++;
             return [];
           }
-          if (INT_FORMULA_RE.test(formula)) {
+          if (formula.length <= 15 && INT_FORMULA_RE.test(formula)) {
             perfStats.rollParseFastHits++;
             return [new NumericTerm({ number: Number(formula), options: { flavor: null } })];
           }
@@ -2781,10 +3483,28 @@ export function patchActorAndRollMicroCaches() {
         } else {
           perfStats.actorRollDataHits++;
         }
-        return { ...cached };
+        try {
+          return globalThis.foundry?.utils?.deepClone ? foundry.utils.deepClone(cached) : structuredClone(cached);
+        } catch {
+          return { ...cached };
+        }
       },
       { key: "cpu:actorFinalRollDataCache", type: "MIXED", perfMode: "FAST" }
     );
+    const aeProto = globalThis.CONFIG?.ActiveEffect?.documentClass?.prototype;
+    if (typeof aeProto?.apply === "function") {
+      wrapPathMethod(
+        "CONFIG.ActiveEffect.documentClass.prototype.apply",
+        function (actor) {
+          const entry = actor ? _finalPhaseRollData.get(actor) : null;
+          if (entry) {
+            entry.det = null;
+            entry.raw = null;
+          }
+        },
+        { key: "cpu:actorFinalRollDataInvalidate", type: "LISTENER", perfMode: "FAST" }
+      );
+    }
     if (hApply && hRollData) any = true;
   }
 
@@ -2956,6 +3676,17 @@ export function installDeferredStartupItemDerived() {
         return wrapped(...args);
       },
       { key: "cpu:deferredWorldItemRollData", type: "WRAPPER", perfMode: "FAST" }
+    );
+  }
+
+  // Ensure deferred world items finish prepareDerivedData BEFORE any DocumentSheetV2 builds render context
+  if (typeof globalThis.foundry?.applications?.api?.DocumentSheetV2?.prototype?._prepareContext === "function") {
+    wrapPathMethod(
+      "foundry.applications.api.DocumentSheetV2.prototype._prepareContext",
+      function () {
+        if (this.document?._blDeferredDerived) ensureItemDerivedPrepared(this.document);
+      },
+      { key: "cpu:deferredWorldItemSheetContext", type: "LISTENER", perfMode: "FAST" }
     );
   }
 
@@ -3208,7 +3939,13 @@ export function runScopedSceneReset(scene, wrapped) {
   if (entry.ids) {
     for (let i = 0; i < entry.ids.length; i++) {
       const doc = coll.get(entry.ids[i]);
-      if (doc && typeof doc._safePrepareData === "function") {
+      if (!doc) continue;
+      // Call full `doc.reset()` so derived fields that mutate source-copied properties
+      // (e.g. `TokenDocument#alpha` when `hidden` toggles false, `ring.subject.texture`,
+      // `movementAction`, ActiveEffect `overrides`) reset cleanly back to `_source` before preparing.
+      if (typeof doc.reset === "function") {
+        doc.reset();
+      } else if (typeof doc._safePrepareData === "function") {
         doc._safePrepareData();
       }
     }
@@ -3241,7 +3978,17 @@ export function patchSceneScopedReset() {
           }
         } else if ((event === "preCreate" || event === "preDelete") && SCOPED_SCENE_CREATE_DELETE_COLLECTIONS.has(collection)) {
           const batch = Array.isArray(args?.[0]) ? args[0] : null;
-          if (batch?.length && batch.length <= 24) {
+          // If creating/deleting tokens on a scene with token-attached regions, let vanilla Scene#reset() re-bind RegionDocument.attachment.token
+          let hasAttachedRegion = false;
+          if (collection === "tokens" && this.regions?.size) {
+            for (const reg of this.regions) {
+              if (reg?._source?.attachment?.token || reg?.attachment?.token) {
+                hasAttachedRegion = true;
+                break;
+              }
+            }
+          }
+          if (!hasAttachedRegion && batch?.length && batch.length <= 24) {
             _pendingScopedSceneResets.set(this, { collection, ids: null, ts: performance.now() });
           }
         } else if (event === "onUpdate" || event === "onCreate" || event === "onDelete") {
@@ -3272,15 +4019,21 @@ let _controlVisionScheduled = false;
 export function isUnchangedActiveVisionSource(token) {
   if (!token || token.destroyed) return false;
   const v = token.vision;
-  if (!v || !v.active || v.object !== token) return false;
+  if (!v || !v.active || v.attached === false || v.object !== token) return false;
   if (typeof token._isVisionSource === "function" && !token._isVisionSource()) return false;
-  const docLevel = token.document?.level;
+  const doc = token.document;
+  const docLevel = doc?.level;
   if (docLevel && v.level?.id && v.level.id !== docLevel) return false;
   const center = typeof token.getCenterPoint === "function" ? token.getCenterPoint() : token.center;
   if (center && (Math.abs(v.x - center.x) > 0.5 || Math.abs(v.y - center.y) > 0.5)) return false;
-  const elev = Number(token.document?.elevation ?? 0);
+  const elev = Number(doc?.elevation ?? 0);
   if (Number.isFinite(v.elevation) && Math.abs(v.elevation - elev) > 1e-3) return false;
-  if (Number.isFinite(v.data?.rotation) && Number.isFinite(token.document?.rotation) && Math.abs(v.data.rotation - token.document.rotation) > 1e-3) return false;
+  if (Number.isFinite(v.data?.rotation) && Number.isFinite(doc?.rotation) && Math.abs(v.data.rotation - doc.rotation) > 1e-3) return false;
+  const sight = doc?.sight;
+  if (sight) {
+    if (sight.visionMode && v.visionMode?.id && v.visionMode.id !== sight.visionMode) return false;
+    if (Number.isFinite(sight.angle) && Number.isFinite(v.data?.angle) && Math.abs(v.data.angle - sight.angle) > 1e-3) return false;
+  }
   return true;
 }
 
@@ -3292,23 +4045,24 @@ export function flushCoalescedControlVision() {
   if (!c?.ready) return;
   const tokens = c.tokens?.placeables;
   if (!tokens?.length) return;
-  const isGM = Boolean(globalThis.game?.user?.isGM);
+  let anyChanged = false;
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (!tok || tok.destroyed) continue;
-    // O(1) fast-skip tokens that neither have an active vision source nor can become one on control change
-    if (!tok.vision) {
-      if (!tok.hasSight) continue;
-      if (isGM && !tok.controlled && !tok.actor?.hasPlayerOwner) continue;
-    }
     if (typeof tok._isVisionSource === "function") {
       const want = Boolean(tok._isVisionSource());
       if (!tok.vision && !want) continue;
       if (want && isUnchangedActiveVisionSource(tok)) continue;
+    } else if (!tok.vision && !tok.hasSight) {
+      continue;
     }
     try {
       tok.initializeVisionSource();
+      anyChanged = true;
     } catch {}
+  }
+  if (anyChanged) {
+    try { c.perception?.update?.({ refreshVision: true, refreshSounds: true }); } catch {}
   }
 }
 
@@ -3425,9 +4179,25 @@ export function patchInactiveTokenResetGuard() {
         scene.tokens?.get?.(this.id) === this
       );
       if (inInactiveScene) {
-        this._blDeferredActorReset = true;
-        perfStats.inactiveTokenResetsSkipped++;
-        return;
+        // Never defer reset for tokens actively participating in any combat so CombatTracker stays fresh
+        let inCombat = false;
+        const combats = globalThis.game?.combats;
+        if (combats) {
+          for (const cb of combats) {
+            for (const cbt of cb?.combatants ?? []) {
+              if (cbt?.tokenId === this.id && (!cbt.sceneId || cbt.sceneId === scene.id)) {
+                inCombat = true;
+                break;
+              }
+            }
+            if (inCombat) break;
+          }
+        }
+        if (!inCombat) {
+          this._blDeferredActorReset = true;
+          perfStats.inactiveTokenResetsSkipped++;
+          return;
+        }
       }
     }
     if (this?._blDeferredActorReset) this._blDeferredActorReset = false;
@@ -3553,9 +4323,23 @@ export function installCpuPerfEngine() {
       Hooks.once("ready", () => { patchActorAndRollMicroCaches(); });
     }
   }
-  for (const h of ["createWall", "updateWall", "deleteWall", "createRegion", "updateRegion", "deleteRegion", "createRegionBehavior", "updateRegionBehavior", "deleteRegionBehavior", "updateScene", "updateLevel"]) {
+  for (const h of ["createWall", "updateWall", "deleteWall"]) {
+    Hooks.on(h, (doc, changes) => {
+      _geometryVer++;
+      if (h === "updateWall" && changes && ("c" in changes)) {
+        recordGlobalGeometryMutation();
+      } else if (Array.isArray(doc?.c) && doc.c.length >= 4) {
+        recordSpatialGeometryMutation(doc.c[0], doc.c[1], doc.c[2], doc.c[3]);
+      } else {
+        recordGlobalGeometryMutation();
+      }
+      invalidateVisionWorkerState();
+    });
+  }
+  for (const h of ["createRegion", "updateRegion", "deleteRegion", "createRegionBehavior", "updateRegionBehavior", "deleteRegionBehavior", "updateScene", "updateLevel"]) {
     Hooks.on(h, () => {
       _geometryVer++;
+      recordGlobalGeometryMutation();
       invalidateVisionWorkerState();
     });
   }
@@ -3598,23 +4382,64 @@ export function installCpuPerfEngine() {
     Hooks.on(h, () => { _exploredVer++; });
   }
   for (const h of ["createAmbientLight", "updateAmbientLight", "deleteAmbientLight", "activateLightingLayer", "highlightObjects"]) {
-    Hooks.on(h, () => {
+    Hooks.on(h, (doc, changes) => {
       _lightSrcGlobalSig = "";
+      if (
+        (h === "deleteAmbientLight" && doc?.config?.negative) ||
+        (h === "updateAmbientLight" && (doc?.config?.negative || (changes?.config && "negative" in changes.config)))
+      ) {
+        const dim = Number(doc?.config?.dim) || 0;
+        const bright = Number(doc?.config?.bright) || 0;
+        const r = Math.max(dim, bright) * (globalThis.canvas?.dimensions?.distancePixels || 20);
+        if (Number.isFinite(doc?.x) && Number.isFinite(doc?.y) && r > 0) {
+          recordSpatialGeometryMutation(doc.x - r, doc.y - r, doc.x + r, doc.y + r);
+        } else {
+          recordGlobalGeometryMutation();
+        }
+      }
       if (_lightingFieldsDirty && (globalThis.canvas?.lighting?.active || globalThis.canvas?.lighting?.highlightObjects)) {
         _lightingFieldsDirty = false;
         try { globalThis.canvas?.lighting?.refreshFields?.(); } catch {}
       }
     });
   }
-  for (const h of ["createWall", "updateWall", "deleteWall", "updateScene", "updateLevel", "createRegion", "updateRegion", "deleteRegion", "createRegionBehavior", "updateRegionBehavior", "deleteRegionBehavior", "createToken", "updateToken", "deleteToken", "controlToken", "sightRefresh", "visibilityRefresh", "updateActor", "updateActiveEffect", "createActiveEffect", "deleteActiveEffect", "updateSetting"]) {
+  for (const h of ["createToken", "deleteToken", "createActiveEffect", "updateActiveEffect", "deleteActiveEffect"]) {
+    Hooks.on(h, () => { _lightSrcGlobalSig = ""; });
+  }
+  Hooks.on("updateToken", (_doc, changes) => {
+    if (changes && ("light" in changes)) _lightSrcGlobalSig = "";
+  });
+  for (const h of ["createWall", "updateWall", "deleteWall", "updateScene", "updateLevel", "createRegion", "updateRegion", "deleteRegion", "createRegionBehavior", "updateRegionBehavior", "deleteRegionBehavior", "createToken", "updateToken", "deleteToken", "controlToken", "sightRefresh", "visibilityRefresh", "updateActor", "createItem", "updateItem", "deleteItem", "updateActiveEffect", "createActiveEffect", "deleteActiveEffect", "updateCombat", "combatTurn", "updateSetting"]) {
     Hooks.on(h, () => { _measureCaches = new WeakMap(); });
   }
+  Hooks.on("updateSetting", (setting) => {
+    clearEnrichCache();
+    if (
+      setting?.key === "empyrea-api.wallHeight" ||
+      setting?.key?.startsWith?.("niks-wall-height.") ||
+      setting?.key?.startsWith?.("wall-height.")
+    ) {
+      _geometryVer++;
+      recordGlobalGeometryMutation();
+      invalidateVisionWorkerState();
+    }
+    if (setting?.key === "core.notesDisplayToggle" && setting?.value) {
+      for (const n of globalThis.canvas?.notes?.placeables ?? []) {
+        if (n && !n.destroyed) n.renderFlags?.set?.({ refreshVisibility: true });
+      }
+    }
+  });
+  Hooks.on("activateNotesLayer", () => {
+    for (const n of globalThis.canvas?.notes?.placeables ?? []) {
+      if (n && !n.destroyed) n.renderFlags?.set?.({ refreshVisibility: true });
+    }
+  });
   Hooks.on("updateActor", (_doc, changes) => {
-    if (changes && ("name" in changes || "img" in changes || "ownership" in changes)) {
+    if (changes && ("name" in changes || "img" in changes || "ownership" in changes || "system" in changes)) {
       clearEnrichCache();
     }
   });
-  for (const h of ["createActor", "deleteActor", "createItem", "updateItem", "deleteItem", "createActiveEffect", "updateActiveEffect", "deleteActiveEffect", "createJournalEntry", "updateJournalEntry", "deleteJournalEntry", "createJournalEntryPage", "updateJournalEntryPage", "deleteJournalEntryPage", "createScene", "updateScene", "deleteScene", "createMacro", "updateMacro", "deleteMacro", "createRollTable", "updateRollTable", "deleteRollTable", "updateUser"]) {
+  for (const h of ["createActor", "deleteActor", "createItem", "updateItem", "deleteItem", "createActiveEffect", "updateActiveEffect", "deleteActiveEffect", "createJournalEntry", "updateJournalEntry", "deleteJournalEntry", "createJournalEntryPage", "updateJournalEntryPage", "deleteJournalEntryPage", "createScene", "updateScene", "deleteScene", "createToken", "updateToken", "deleteToken", "createMacro", "updateMacro", "deleteMacro", "createRollTable", "updateRollTable", "deleteRollTable", "createCards", "updateCards", "deleteCards", "createPlaylist", "updatePlaylist", "deletePlaylist", "createFolder", "updateFolder", "deleteFolder", "updateUser"]) {
     Hooks.on(h, () => { clearEnrichCache(); });
   }
 }

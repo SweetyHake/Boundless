@@ -289,7 +289,9 @@ function addToMapSet(map, key, val) {
   set.add(val);
 }
 
-function scanUuidRefsFromSource(sourceObj, ownerKey, refsMap, byteSizes = null) {
+const BARE_UUID_REF_RE = /(?<![A-Za-z0-9_.])((?:Scene|Actor|Item|JournalEntry|RollTable)\.[A-Za-z0-9]{16})(?=[."'\s,\]})\\]|$)/g;
+
+function scanUuidRefsFromSource(sourceObj, ownerKey, refsMap, byteSizes = null, { includeBareUuids = false } = {}) {
   if (!sourceObj || typeof sourceObj !== "object") return;
   let raw = "";
   try {
@@ -298,15 +300,25 @@ function scanUuidRefsFromSource(sourceObj, ownerKey, refsMap, byteSizes = null) 
     return;
   }
   if (byteSizes && ownerKey) byteSizes.set(ownerKey, raw.length);
-  if (!raw || (raw.indexOf("@UUID[") === -1 && raw.indexOf("@Embed[") === -1 && raw.indexOf("data-uuid=") === -1)) {
-    return;
+  if (!raw) return;
+  const hasRichRef = raw.indexOf("@UUID[") !== -1 || raw.indexOf("@Embed[") !== -1 || raw.indexOf("data-uuid=") !== -1;
+  if (hasRichRef) {
+    UUID_REF_RE.lastIndex = 0;
+    let m;
+    while ((m = UUID_REF_RE.exec(raw)) !== null) {
+      const targetKey = m[1];
+      if (targetKey === ownerKey) continue;
+      addToMapSet(refsMap, targetKey, ownerKey);
+    }
   }
-  UUID_REF_RE.lastIndex = 0;
-  let m;
-  while ((m = UUID_REF_RE.exec(raw)) !== null) {
-    const targetKey = m[1];
-    if (targetKey === ownerKey) continue;
-    addToMapSet(refsMap, targetKey, ownerKey);
+  if (includeBareUuids) {
+    BARE_UUID_REF_RE.lastIndex = 0;
+    let m;
+    while ((m = BARE_UUID_REF_RE.exec(raw)) !== null) {
+      const targetKey = m[1];
+      if (targetKey === ownerKey) continue;
+      addToMapSet(refsMap, targetKey, ownerKey);
+    }
   }
 }
 
@@ -363,7 +375,13 @@ export function buildWorldReferenceGraph(gameObj = globalThis.game, canvasObj = 
     const sJournal = scene.journal?.id ?? (typeof scene.journal === "string" ? scene.journal : null) ?? scene._source?.journal;
     if (sJournal) addToMapSet(journalSceneMap, sJournal, scene.id);
 
+    scanUuidRefsFromSource(getDocSource(scene), `Scene.${scene.id}`, uuidRefs, byteSizes, { includeBareUuids: true });
     byteSizes.set(`Scene.${scene.id}`, estimateDocumentBytes(scene));
+  }
+
+  for (const macro of gameObj?.macros ?? []) {
+    if (!macro?.id) continue;
+    scanUuidRefsFromSource(getDocSource(macro), `Macro.${macro.id}`, uuidRefs, byteSizes, { includeBareUuids: true });
   }
 
   for (const actor of gameObj?.actors ?? []) {
@@ -971,11 +989,11 @@ export async function archiveDocumentsToCompendium(docType, docIds, { onProgress
     for (let offset = 0; offset < docs.length; offset += chunkSize) {
       const slice = docs.slice(offset, offset + chunkSize);
       const toCreate = [];
+      const toUpdate = [];
       const bytesById = new Map();
 
       for (const doc of slice) {
         bytesById.set(doc.id, estimateDocumentBytes(doc));
-        if (existingPackIds.has(doc.id)) continue;
         const obj = typeof doc.toObject === "function" ? doc.toObject() : structuredClone(doc._source);
         const folderPath = getFolderPathNames(doc);
         const targetFolderId = await ensureFolderPathInTarget(docType, folderPath, pack, folderCache);
@@ -993,18 +1011,34 @@ export async function archiveDocumentsToCompendium(docType, docIds, { onProgress
           }
         }
         obj.flags[MODULE_ID] = modFlags;
-        toCreate.push(obj);
+        if (existingPackIds.has(doc.id)) toUpdate.push(obj);
+        else toCreate.push(obj);
       }
 
       if (toCreate.length) {
         await DocCls.createDocuments(toCreate, { pack: pack.collection, keepId: true });
       }
 
+      const updatedFailedIds = new Set();
+      if (toUpdate.length) {
+        try {
+          if (typeof DocCls.updateDocuments === "function") {
+            await DocCls.updateDocuments(toUpdate, { pack: pack.collection, diff: false, recursive: false });
+          } else {
+            await DocCls.deleteDocuments(toUpdate.map((o) => o._id), { pack: pack.collection });
+            await DocCls.createDocuments(toUpdate, { pack: pack.collection, keepId: true });
+          }
+        } catch (err) {
+          console.error(`${MODULE_ID} | Failed to refresh existing archived ${docType} documents:`, err);
+          for (const o of toUpdate) updatedFailedIds.add(o._id);
+        }
+      }
+
       const freshIndex = await pack.getIndex();
       const confirmedSet = new Set(Array.from(freshIndex).map((e) => e._id));
       const batchVerified = [];
       for (const doc of slice) {
-        if (confirmedSet.has(doc.id)) {
+        if (confirmedSet.has(doc.id) && !updatedFailedIds.has(doc.id)) {
           batchVerified.push(doc.id);
           verifiedIds.push(doc.id);
           existingPackIds.add(doc.id);
@@ -1374,7 +1408,7 @@ export function parseWorldArchiveUuid(uuid) {
   return { docType, id, embedded };
 }
 
-export async function openOrUnpackArchivedUuid(uuid, { gameObj = globalThis.game, forceUnpack = false } = {}) {
+export async function openOrUnpackArchivedUuid(uuid, { gameObj = globalThis.game, forceUnpack = false, hash = null } = {}) {
   const parsed = parseWorldArchiveUuid(uuid);
   if (!parsed) return null;
   const { docType, id, embedded } = parsed;
@@ -1420,7 +1454,7 @@ export async function openOrUnpackArchivedUuid(uuid, { gameObj = globalThis.game
   }
 
   if (docType === "JournalEntry" && embedded?.length === 2 && embedded[0] === "JournalEntryPage") {
-    targetDoc.sheet?.render?.({ force: true, pageId: embedded[1] });
+    targetDoc.sheet?.render?.({ force: true, pageId: embedded[1], ...(hash ? { anchor: hash } : {}) });
     return targetDoc;
   }
 
@@ -1454,10 +1488,17 @@ export function installAutoUnpackEngine() {
           if (!entry) return el;
 
           el.classList.remove("broken");
+          el.draggable = true;
+          if (typeof el.setAttribute === "function") el.setAttribute("draggable", "true");
           el.dataset.link = "";
           el.dataset.uuid = target;
-          el.dataset.type = parsed.docType;
-          el.dataset.id = parsed.id;
+          if (parsed.embedded?.length >= 2) {
+            el.dataset.type = parsed.embedded[parsed.embedded.length - 2];
+            el.dataset.id = parsed.embedded[parsed.embedded.length - 1];
+          } else {
+            el.dataset.type = parsed.docType;
+            el.dataset.id = parsed.id;
+          }
           el.dataset.pack = entry.packId;
           el.dataset.boundlessArchived = "true";
           if (hash) el.dataset.hash = hash;
@@ -1523,7 +1564,7 @@ export function installAutoUnpackEngine() {
 
       event.preventDefault();
       event.stopImmediatePropagation();
-      openOrUnpackArchivedUuid(uuid).catch((err) => {
+      openOrUnpackArchivedUuid(uuid, { hash: link.dataset.hash || null }).catch((err) => {
         console.error(`${MODULE_ID} | Auto-unpack failed for ${uuid}:`, err);
       });
     }, true);

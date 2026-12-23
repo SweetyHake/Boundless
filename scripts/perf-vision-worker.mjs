@@ -56,10 +56,76 @@ function getTokenSlot(tokenId) {
   return slot;
 }
 
-export function buildVisionConfigSig(config, externalRadius, priority, useThreshold) {
+function parseWallHeightBound(val, fallback) {
+  if (val === null || val === undefined || val === "") return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function isEmpyreaMapsScene(scene) {
+  if (!scene) return false;
+  const own = scene.flags?.["empyrea-api"];
+  if (own && typeof own === "object" && (own.engine || own.publicId || own.isEmpyreaMap === true)) return true;
+  const mapsFlag = scene.flags?.["empyrea-maps"];
+  if (mapsFlag && typeof mapsFlag === "object" && (mapsFlag.engine || mapsFlag.publicId || mapsFlag.autoLevelByElevation)) return true;
+  return false;
+}
+
+function getActiveWallHeightProvider(scene) {
+  const mods = globalThis.game?.modules;
+  if (!mods) return null;
+  if (mods.get?.("niks-wall-height")?.active) return "nwh";
+  if (mods.get?.("wall-height")?.active) return "wh";
+  if (mods.get?.("empyrea-api")?.active && isEmpyreaMapsScene(scene)) {
+    try {
+      if (globalThis.game?.settings?.get?.("empyrea-api", "wallHeight") === false) return null;
+    } catch {}
+    return "empyrea";
+  }
+  return null;
+}
+
+function readEdgeWallHeight(edge, provider) {
+  if (!provider || edge?.type !== "wall") return null;
+  const doc = edge.object?.document ?? edge.object;
+  if (!doc || doc.documentName !== "Wall") return null;
+  const flags = provider === "nwh"
+    ? doc.flags?.["niks-wall-height"]
+    : (provider === "wh"
+      ? doc.flags?.["wall-height"]
+      : (doc.flags?.["empyrea-api"]?.wallHeight ?? doc.flags?.["niks-wall-height"]));
+  if (!flags || typeof flags !== "object") return null;
+  const bottom = parseWallHeightBound(flags.bottom, -Infinity);
+  const top = parseWallHeightBound(flags.top, Infinity);
+  if ((bottom === -Infinity && top === Infinity) || top < bottom) return null;
+  return { bottom, top };
+}
+
+function hasActiveSurfaceRegionsOnScene(scene, level = null) {
+  if (typeof scene?.getSurfaces === "function") {
+    try {
+      const list = scene.getSurfaces({ level: level?.id, exposure: true });
+      return Boolean(list && list.length > 0);
+    } catch {}
+  }
+  const regions = scene?.regions ?? globalThis.canvas?.regions?.placeables;
+  if (!regions) return false;
+  for (const r of regions) {
+    if (r?.active === false) continue;
+    const behaviors = r?.behaviors ?? r?.document?.behaviors;
+    if (!behaviors) continue;
+    for (const b of behaviors) {
+      if (b && !b.disabled && b.type === "defineSurface") return true;
+    }
+  }
+  return false;
+}
+
+export function buildVisionConfigSig(config, externalRadius, priority, useThreshold, elevation = null) {
   const wallMode = config?.edgeTypes?.wall === false ? 0 : 1;
   const edm = config?.edgeDirectionMode ?? 0;
-  return `${config?.type || "sight"}|${wallMode}|${edm}|${priority ?? 0}|${Math.round((externalRadius ?? 0) * 10)}|${useThreshold ? 1 : 0}`;
+  const qElev = Number.isFinite(elevation) ? Math.round(elevation * 8) : "u";
+  return `${config?.type || "sight"}|${wallMode}|${edm}|${priority ?? 0}|${Math.round((externalRadius ?? 0) * 10)}|${useThreshold ? 1 : 0}|e${qElev}`;
 }
 
 export function serializeLevelEdgesForWorker(scene, level) {
@@ -70,6 +136,7 @@ export function serializeLevelEdgesForWorker(scene, level) {
   if (typeof levelEdges.identifyIntersections === "function") levelEdges.identifyIntersections();
 
   const levelId = level.id;
+  const whProvider = getActiveWallHeightProvider(scene);
   const edges = [];
   for (const e of levelEdges.values()) {
     if (!e || !e.a || !e.b) continue;
@@ -86,7 +153,8 @@ export function serializeLevelEdgesForWorker(scene, level) {
       }
     }
     const eb = e.bounds;
-    edges.push({
+    const wh = whProvider ? readEdgeWallHeight(e, whProvider) : null;
+    const item = {
       id: e.id,
       a: { x: e.a.x, y: e.a.y },
       b: { x: e.b.x, y: e.b.y },
@@ -101,7 +169,12 @@ export function serializeLevelEdgesForWorker(scene, level) {
       priority: e.priority ?? 0,
       threshold: e.threshold ? { ...e.threshold } : null,
       intersections
-    });
+    };
+    if (wh) {
+      item.whBottom = wh.bottom;
+      item.whTop = wh.top;
+    }
+    edges.push(item);
   }
 
   const d = scene.dimensions;
@@ -123,6 +196,8 @@ function canUseWorkerForLevel(scene, level) {
   if (_workerFailed || typeof globalThis.Worker !== "function") return false;
   if (!scene || !level?.edges || !(level.edges instanceof Map)) return false;
   if (level.edges.size < MIN_EDGES_FOR_WORKER) return false;
+  if (hasActiveSurfaceRegionsOnScene(scene, level)) return false;
+  if (globalThis.game?.modules?.get?.("levels")?.active) return false;
   const nativeGetEdges = globalThis.foundry?.canvas?.geometry?.edges?.CanvasEdges?.prototype?.getEdges;
   if (nativeGetEdges && level.edges.getEdges !== nativeGetEdges) return false;
   return true;
@@ -139,8 +214,6 @@ function isTokenVisionEligibleForWorker(token) {
   if (vis.blinded?.darkness) return false;
   const CSP = globalThis.foundry?.canvas?.geometry?.ClockwiseSweepPolygon;
   if (CSP && typeof vis._getPolygonBackend === "function" && vis._getPolygonBackend() !== CSP) return false;
-  // Tokens emitting dynamic light still need light source sync when moving; keep simple vision-only or let light sync normally
-  if (token.light?.active) return false;
   return true;
 }
 
@@ -257,7 +330,9 @@ function dispatchWorkerCompute(tokenId, slotName, scene, level, geomVer, origin,
     sceneId: scene.id,
     levelId: level.id,
     geomVer,
-    origin: { x: Math.round(origin.x), y: Math.round(origin.y) },
+    origin: Number.isFinite(origin.elevation)
+      ? { x: Math.round(origin.x), y: Math.round(origin.y), elevation: origin.elevation }
+      : { x: Math.round(origin.x), y: Math.round(origin.y) },
     config: {
       type: "sight",
       priority: config.priority ?? 0,
@@ -303,6 +378,9 @@ export function coordinateAnimatedVisionWithWorker(token, animCtx, geomVer) {
     return "sync";
   }
 
+  const elev = Number.isFinite(vis.elevation)
+    ? vis.elevation
+    : (Number.isFinite(token.document?.elevation) ? token.document.elevation : 0);
   const config = {
     type: "sight",
     priority: vis.data.priority ?? 0,
@@ -310,7 +388,7 @@ export function coordinateAnimatedVisionWithWorker(token, animCtx, geomVer) {
     edgeDirectionMode: 0,
     edgeTypes: { wall: vis.data.walls !== false }
   };
-  const sig = buildVisionConfigSig(config, config.externalRadius, config.priority, true);
+  const sig = buildVisionConfigSig(config, config.externalRadius, config.priority, true, elev);
   const slot = getTokenSlot(token.id);
 
   // Speculatively prefetch the final cell endpoint once per animation context (`context.to`)
@@ -323,7 +401,7 @@ export function coordinateAnimatedVisionWithWorker(token, animCtx, geomVer) {
     const destY = Number.isFinite(to.y) ? to.y : (Number.isFinite(from?.y) ? from.y : (token.document?.y ?? token.y ?? 0));
     const centerOffX = (Number(token.w) || 0) * 0.5;
     const centerOffY = (Number(token.h) || 0) * 0.5;
-    destOrigin = { x: Math.round(destX + centerOffX), y: Math.round(destY + centerOffY) };
+    destOrigin = { x: Math.round(destX + centerOffX), y: Math.round(destY + centerOffY), elevation: elev };
     if (!_prefetchedContexts.has(context)) {
       _prefetchedContexts.add(context);
       const prefKey = `${scene.id}|${level.id}|${geomVer}|${destOrigin.x},${destOrigin.y}|${sig}`;
@@ -334,10 +412,11 @@ export function coordinateAnimatedVisionWithWorker(token, animCtx, geomVer) {
     }
   }
 
-  const curOrigin = token.getCenterPoint?.() ?? {
+  const rawCur = token.getCenterPoint?.() ?? {
     x: (token.document?.x ?? token.x ?? 0) + (Number(token.w) || 0) * 0.5,
     y: (token.document?.y ?? token.y ?? 0) + (Number(token.h) || 0) * 0.5
   };
+  const curOrigin = { x: rawCur.x, y: rawCur.y, elevation: elev };
   const rx = Math.round(curOrigin.x);
   const ry = Math.round(curOrigin.y);
 
@@ -352,6 +431,11 @@ export function coordinateAnimatedVisionWithWorker(token, animCtx, geomVer) {
     Math.hypot(e.originX - rx, e.originY - ry) <= maxDist
   );
 
+  // If any PointDarknessSource exists on the scene, stay synchronous so PointVisionSource#initialize
+  // immediately updates `#updateBlindedState()` as the token enters/leaves darkness mid-movement.
+  const hasDarkness = (globalThis.canvas?.effects?.darknessSources?.size || 0) > 0;
+  if (hasDarkness) return "sync";
+
   // Start frame of chained WASD step: avoid synchronous 3-4ms wall sweeps when continuing
   // near the existing vision origin (only run sync sweep on teleports > 64px or cold start).
   if (isStart && !isEnd) {
@@ -362,7 +446,7 @@ export function coordinateAnimatedVisionWithWorker(token, animCtx, geomVer) {
     if (hasExistingLos && distFromVis <= 2) {
       return "defer";
     }
-    if (matchesEntry(slot.prefetch, 2) || matchesEntry(slot.live, 2)) {
+    if (matchesEntry(slot.prefetch, 0.5) || matchesEntry(slot.live, 0.5)) {
       return "ready";
     }
     if (hasExistingLos && distFromVis <= 64) {
@@ -380,12 +464,13 @@ export function coordinateAnimatedVisionWithWorker(token, animCtx, geomVer) {
     return "sync";
   }
 
-  // Final frame of animation step: use prefetched/live worker polygon if match, else sync
+  // Final frame of animation step: require exact origin match (<= 0.5px) so final LOS
+  // near thin/one-way walls or door corners always matches vanilla ClockwiseSweepPolygon.
   if (isEnd) {
     slot.pendingLive = null;
     slot.lastFinishedMs = performance.now();
     if (slot.live) slot.live.applied = true;
-    if (matchesEntry(slot.prefetch, 2) || matchesEntry(slot.live, 2)) {
+    if (matchesEntry(slot.prefetch, 0.5) || matchesEntry(slot.live, 0.5)) {
       return "ready";
     }
     return "sync";
@@ -400,7 +485,8 @@ export function coordinateAnimatedVisionWithWorker(token, animCtx, geomVer) {
     const frac = Math.min(1, 4 / remMs);
     liveTarget = {
       x: curOrigin.x + (destOrigin.x - curOrigin.x) * frac,
-      y: curOrigin.y + (destOrigin.y - curOrigin.y) * frac
+      y: curOrigin.y + (destOrigin.y - curOrigin.y) * frac,
+      elevation: elev
     };
   }
   if (!dispatchWorkerCompute(token.id, "live", scene, level, geomVer, liveTarget, config, sig)) {
@@ -420,11 +506,72 @@ export function coordinateAnimatedVisionWithWorker(token, animCtx, geomVer) {
   return "defer";
 }
 
+function isDefaultUnboundedBBox(poly) {
+  const bb = poly?.config?.boundingBox;
+  if (!bb) return true;
+  const dims = poly?.scene?.dimensions;
+  const base = poly?.useInnerBounds ? dims?.sceneRect : dims?.rect;
+  if (!base) return true;
+  const x = Math.floor(base.x) - 1;
+  const y = Math.floor(base.y) - 1;
+  const w = Math.ceil(base.width) + 2;
+  const h = Math.ceil(base.height) + 2;
+  return bb.left === x && bb.top === y && bb.right === (x + w) && bb.bottom === (y + h);
+}
+
+function serializeResolvedEdgeTypes(poly) {
+  const resolved = poly?._edgeTypes;
+  if (resolved && typeof resolved === "object") {
+    const fmt = (e) => (e ? `${e.mode ?? 0}:${e.priority ?? ""}` : "n");
+    return `r|ib${fmt(resolved.innerBounds)}|ob${fmt(resolved.outerBounds)}|w${fmt(resolved.wall)}|s${fmt(resolved.source)}|u${poly.useInnerBounds ? 1 : 0}`;
+  }
+  const et = poly?.config?.edgeTypes;
+  const srcEt = et?.source;
+  const srcSig = srcEt === false
+    ? "0"
+    : (srcEt && typeof srcEt === "object" ? `${srcEt.mode ?? 1}:${srcEt.priority ?? ""}` : "1");
+  const wallEt = et?.wall;
+  const wallSig = wallEt === false
+    ? "0"
+    : (wallEt && typeof wallEt === "object" ? `${wallEt.mode ?? 1}:${wallEt.priority ?? ""}` : "1");
+  return `c|w${wallSig}|d${et?.darkness === false ? 0 : 1}|l${et?.light === false ? 0 : 1}|ib${et?.innerBounds ? 1 : 0}|ob${et?.outerBounds === false ? 0 : 1}|s${srcSig}|u${poly?.useInnerBounds || poly?.config?.useInnerBounds ? 1 : 0}|id${poly?.config?.includeDarkness === false ? 0 : 1}`;
+}
+
 function findMatchingWorkerResult(poly) {
   const cfg = poly?.config;
   if (!cfg || cfg.type !== "sight") return null;
-  if (cfg.hasLimitedAngle || (cfg.boundaryShapes && cfg.boundaryShapes.length > 0)) return null;
-  if (cfg.edgeTypes?.wall === false) return null;
+  if (cfg.hasLimitedAngle || cfg.hasLimitedRadius || (cfg.boundaryShapes && cfg.boundaryShapes.length > 0)) return null;
+  if (hasActiveSurfaceRegionsOnScene(poly.scene, poly.level)) return null;
+  if (!isDefaultUnboundedBBox(poly)) return null;
+  if (cfg.includeDarkness === false || cfg.useInnerBounds) return null;
+  const resolved = poly._edgeTypes;
+  if (resolved) {
+    if (resolved.wall?.mode !== 1 || resolved.wall?.priority !== -Infinity) return null;
+    if (resolved.source?.mode !== 1 || resolved.source?.priority !== (cfg.priority ?? 0)) return null;
+    const sr = poly.scene?.dimensions?.sceneRect;
+    const ox0 = poly.origin?.x;
+    const oy0 = poly.origin?.y;
+    if (sr && Number.isFinite(ox0) && Number.isFinite(oy0)) {
+      const insideScene = ox0 >= sr.x && ox0 <= (sr.x + sr.width) && oy0 >= sr.y && oy0 <= (sr.y + sr.height);
+      const expectInner = insideScene ? 2 : 0;
+      const expectOuter = insideScene ? 0 : 2;
+      if (resolved.innerBounds?.mode !== expectInner || resolved.outerBounds?.mode !== expectOuter) return null;
+    }
+  } else {
+    const et = cfg.edgeTypes;
+    if (
+      et?.wall === false ||
+      (et?.wall && typeof et.wall === "object" && et.wall.mode !== 1) ||
+      et?.darkness === false ||
+      et?.light === false ||
+      et?.source === false ||
+      (et?.source && typeof et.source === "object" && (et.source.mode === 0 || (et.source.priority !== undefined && et.source.priority !== (cfg.priority ?? 0)))) ||
+      et?.innerBounds !== undefined ||
+      et?.outerBounds !== undefined
+    ) {
+      return null;
+    }
+  }
 
   const src = cfg.source;
   const tok = src?.object;
@@ -432,7 +579,7 @@ function findMatchingWorkerResult(poly) {
 
   const sceneId = poly.scene?.id;
   const levelId = poly.level?.id;
-  const sig = buildVisionConfigSig(cfg, cfg.externalRadius, cfg.priority, Boolean(cfg.useThreshold));
+  const sig = buildVisionConfigSig(cfg, cfg.externalRadius, cfg.priority, Boolean(cfg.useThreshold), poly.origin?.elevation);
 
   // Fast path 1: currently applying a fresh live worker result for this exact token
   if (_applyingTokenId === tok.id && _applyingEntry) {
@@ -453,8 +600,8 @@ function findMatchingWorkerResult(poly) {
       cand.sceneId === sceneId &&
       cand.levelId === levelId &&
       cand.sig === sig &&
-      Math.abs(cand.originX - ox) <= 2 &&
-      Math.abs(cand.originY - oy) <= 2
+      Math.abs(cand.originX - ox) <= 0.5 &&
+      Math.abs(cand.originY - oy) <= 0.5
     ) {
       return cand;
     }
@@ -476,15 +623,44 @@ function pointInPolygonFlat(pts, x, y) {
   return inside;
 }
 
+const SYNC_SWEEP_CACHE_MAX = 64;
+const _syncSweepCache = new Map();
+let _syncSweepGeomVer = -1;
+
+function buildSyncSweepCacheKey(poly, geomVer) {
+  const cfg = poly?.config;
+  if (!cfg || cfg.type !== "sight") return null;
+  if (cfg.hasLimitedAngle || (cfg.boundaryShapes && cfg.boundaryShapes.length > 0)) return null;
+  if (hasActiveSurfaceRegionsOnScene(poly.scene, poly.level)) return null;
+  const et = cfg.edgeTypes;
+  const resolved = poly._edgeTypes;
+  if (resolved ? resolved.wall?.mode === 0 : et?.wall === false) return null;
+  const ox = poly.origin?.x;
+  const oy = poly.origin?.y;
+  if (!Number.isFinite(ox) || !Number.isFinite(oy)) return null;
+  const sceneId = poly.scene?.id;
+  const levelId = poly.level?.id;
+  if (!sceneId || !levelId) return null;
+  const bb = cfg.boundingBox;
+  const bbSig = (bb && !isDefaultUnboundedBBox(poly))
+    ? `|bb${Math.round(bb.left)},${Math.round(bb.top)},${Math.round(bb.right)},${Math.round(bb.bottom)}`
+    : "";
+  const etSig = serializeResolvedEdgeTypes(poly);
+  const limR = cfg.hasLimitedRadius ? Math.round((Number(cfg.radius) || 0) * 4) : -1;
+  const sig = buildVisionConfigSig(cfg, cfg.externalRadius, cfg.priority, Boolean(cfg.useThreshold), poly.origin?.elevation);
+  return `${sceneId}|${levelId}|${geomVer}|${sig}|et:${etSig}|r${limR}${bbSig}|${Math.round(ox * 16)},${Math.round(oy * 16)}`;
+}
+
 export function installVisionWorkerPatch(getGeomVer) {
   if (_workerInstalled) return true;
   const CSP = globalThis.foundry?.canvas?.geometry?.ClockwiseSweepPolygon;
   if (!CSP?.prototype?._compute) return false;
 
   const reg = wrapPathMethod("foundry.canvas.geometry.ClockwiseSweepPolygon.prototype._compute", function (wrapped) {
-    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return wrapped();
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception || globalThis.CONFIG?.debug?.polygons) return wrapped();
+    const curGeomVer = getGeomVer();
     const hit = findMatchingWorkerResult(this);
-    if (hit && hit.geomVer === getGeomVer()) {
+    if (hit && hit.geomVer === curGeomVer) {
       // Never mutate `this.origin`: Foundry's `applyConstraint(Circle(x, y, radius))` checks strict
       // `constraint.x === this.origin.x && constraint.y === this.origin.y` to set `poly.config.radius`.
       // Also avoid `this.contains()` because `this.bounds` is still undefined inside `_compute()`.
@@ -498,7 +674,36 @@ export function installVisionWorkerPatch(getGeomVer) {
       perfStats.visionWorkerHits++;
       return;
     }
-    return wrapped();
+
+    // Short-lived exact-origin cache for repeated synchronous sight sweeps on dense scenes
+    // (e.g. vision-5e invoking ClockwiseSweepPolygon._compute twice for the same origin in 1 frame).
+    if (_syncSweepGeomVer !== curGeomVer) {
+      _syncSweepCache.clear();
+      _syncSweepGeomVer = curGeomVer;
+    }
+    const syncKey = buildSyncSweepCacheKey(this, curGeomVer);
+    if (syncKey) {
+      const cachedPts = _syncSweepCache.get(syncKey);
+      if (cachedPts && (!this.origin || pointInPolygonFlat(cachedPts, this.origin.x, this.origin.y))) {
+        _syncSweepCache.delete(syncKey);
+        _syncSweepCache.set(syncKey, cachedPts);
+        this.points = Array.from(cachedPts);
+        this.rays = [];
+        this.vertices?.clear?.();
+        this.edges?.clear?.();
+        perfStats.syncSweepCacheHits++;
+        return;
+      }
+    }
+
+    const res = wrapped();
+    if (syncKey && (this.level?.edges?.size ?? 0) >= MIN_EDGES_FOR_WORKER && this.points?.length >= 6) {
+      if (_syncSweepCache.size >= SYNC_SWEEP_CACHE_MAX) {
+        _syncSweepCache.delete(_syncSweepCache.keys().next().value);
+      }
+      _syncSweepCache.set(syncKey, Float64Array.from(this.points));
+    }
+    return res;
   }, { key: "cpu:visionWorkerCompute", type: "MIXED", perfMode: "FAST" });
 
   if (reg) {
@@ -535,6 +740,8 @@ export function prewarmVisionWorkerForCanvas(getGeomVer) {
 
 export function invalidateVisionWorkerState() {
   _syncedSig = "";
+  _syncSweepCache.clear();
+  _syncSweepGeomVer = -1;
   clearActiveWorkerApply();
   for (const slot of _tokenSlots.values()) {
     slot.live = null;
@@ -550,4 +757,12 @@ export function teardownVisionWorker() {
     _prewarmTimer = null;
   }
   terminateWorker();
+}
+
+export function _resetVisionWorkerForTests() {
+  teardownVisionWorker();
+  _workerInstalled = false;
+  _workerFailed = false;
+  _syncSweepCache.clear();
+  _syncSweepGeomVer = -1;
 }

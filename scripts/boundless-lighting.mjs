@@ -125,12 +125,25 @@ export const lightingMethods = {
     }, safeDelay);
   },
 
+  _isLightNearOpenDoor(meta) {
+    if (!meta || !this.openDoors?.size) return false;
+    for (const door of this.openDoors.values()) {
+      if (door.levelId !== meta.levelId) continue;
+      if (Math.hypot(meta.lx - door.x, meta.ly - door.y) <= (meta.dimPx || 0) + 150) {
+        return true;
+      }
+    }
+    return false;
+  },
+
   _retireSuppressedIndoorDynamicLights() {
     if (!this.active || !this.dynamicLights?.size || !this.lightBatch) return false;
     let retiredAny = false;
     for (const [lid, ls] of Array.from(this.dynamicLights.entries())) {
       const meta = this.lightBatch.lightMetaById.get(lid);
       if (!meta?.isIndoor) continue;
+      // Preserve indoor lights spilling through an open door so light does not snap off on macro zoom
+      if (!this.lightBatch.hideIndoorLights && this._isLightNearOpenDoor(meta)) continue;
       this._lightFades?.delete?.(lid);
       this._emit("dynamicLightRetire", { id: lid, light: ls, meta });
       if (ls && !ls.destroyed) { try { ls.destroy(); } catch {} }
@@ -149,7 +162,7 @@ export const lightingMethods = {
   },
 
   // Multi-Level Physics Sim-Bubble & Dynamic Lights: strictly driven by tokens (on their own level!), active visionSources, and open doors
-  updateSimAndLightBubbles(force = false) {
+  updateSimAndLightBubbles(force = false, { skipSyncPerception = false } = {}) {
     if (!this.active || this._mounting || !this.visibleLevelLayers.length || !canvas?.ready || this._updatingBubbles) return;
     this._updatingBubbles = true;
     try {
@@ -166,14 +179,15 @@ export const lightingMethods = {
       const suppressUnseenIndoorForMacroRoof = Boolean(this.lightBatch.useBakedRoofMask);
       const suppressIndoorDyn = Boolean(this.lightBatch.hideIndoorLights);
 
-      const isMetaEligibleDyn = (meta) => {
+      const isMetaEligibleDyn = (meta, allowOpenDoorMacro = false) => {
         if (!meta || meta.sharedSuppressed) return false;
-        if ((suppressIndoorDyn || suppressUnseenIndoorForMacroRoof) && meta.isIndoor) return false;
+        if (suppressIndoorDyn && meta.isIndoor) return false;
+        if (suppressUnseenIndoorForMacroRoof && meta.isIndoor && !allowOpenDoorMacro) return false;
         if (darkness < (meta.darkMin ?? 0) || darkness > (meta.darkMax ?? 1)) return false;
         return true;
       };
 
-      // 1a. Open-door lights (always included, never starved by vision light cap)
+      // 1a. Open-door lights (always included, never starved by vision light cap or snapped off on macro zoom)
       for (const door of this.openDoors.values()) {
         const layer = this.levelLayers.get(door.levelId);
         if (!layer?.spec?.sectors) continue;
@@ -193,7 +207,7 @@ export const lightingMethods = {
               const rawLid = `${door.levelId}::${sk}_${li}`;
               const lid = this.lightBatch.resolveLightId?.(rawLid) || rawLid;
               const meta = this.lightBatch.lightMetaById.get(lid);
-              if (isMetaEligibleDyn(meta) && Math.hypot(meta.lx - door.x, meta.ly - door.y) <= meta.dimPx + 150) {
+              if (isMetaEligibleDyn(meta, true) && Math.hypot(meta.lx - door.x, meta.ly - door.y) <= meta.dimPx + 150) {
                 neededDynLights.add(lid);
               }
             }
@@ -208,7 +222,7 @@ export const lightingMethods = {
             const rawLid = `${door.levelId}::${parts[0]}_${parts[2]}`;
             const lid = this.lightBatch.resolveLightId?.(rawLid) || rawLid;
             const meta = this.lightBatch.lightMetaById.get(lid);
-            if (isMetaEligibleDyn(meta) && Math.hypot(meta.lx - door.x, meta.ly - door.y) <= meta.dimPx + 150) {
+            if (isMetaEligibleDyn(meta, true) && Math.hypot(meta.lx - door.x, meta.ly - door.y) <= meta.dimPx + 150) {
               neededDynLights.add(lid);
             }
           }
@@ -771,8 +785,11 @@ export const lightingMethods = {
             color, alpha,
             attenuation: meta.attenuation ?? 0.5,
             luminosity: meta.luminosity ?? 0.5,
+            shadows: meta.shadows ?? 0,
+            contrast: meta.contrast ?? 0,
+            saturation: meta.saturation ?? 0,
             darkness: { min: meta.darkMin ?? 0, max: meta.darkMax ?? 1 },
-            animation: anim ? { type: anim, speed: meta.speed ?? 3, intensity: meta.intensity ?? 3 } : {}
+            animation: anim ? { type: anim, speed: meta.speed ?? 3, intensity: meta.intensity ?? 3, ...(meta.reverse ? { reverse: true } : {}) } : {}
           };
           if (Number.isFinite(meta.coloration)) initData.coloration = meta.coloration;
           ls.initialize(initData);
@@ -806,7 +823,9 @@ export const lightingMethods = {
         });
         // Flush perception synchronously so MegaLightBatch weight changes and native PointLightSource meshes
         // swap atomically within the exact same frame (eliminates 1-frame dark flicker during handoff!).
-        if (!this._mounting && typeof canvas.perception.applyRenderFlags === "function") {
+        // During initial level mount (`skipSyncPerception`), let the upcoming ticker frame apply perception
+        // right before `renderer.render` so `Worker.onmessage` doesn't stall with a synchronous 40ms LoAF.
+        if (!this._mounting && !skipSyncPerception && typeof canvas.perception.applyRenderFlags === "function") {
           canvas.perception.applyRenderFlags();
         }
         // Apply initial alpha=0 on newly fading-in viewport lights right after meshes are drawn

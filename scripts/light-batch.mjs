@@ -287,17 +287,35 @@ function appendLightGeometry(bufs, lx, ly, dimPx, ratio, effAlpha, phase, r, g, 
   }
 }
 
-function isLightIndoor(lx, ly, elevation, topElev, overlays, sectors, allLevelSectors, simSectorPx, fallbackSx, fallbackSy) {
-  if (elevation >= topElev || !hasSpecOverlays(overlays)) return false;
+function isLightIndoor(lx, ly, elevation, topElev, overlays, sectors, allLevelSectors, simSectorPx, fallbackSx, fallbackSy, tiles = null) {
+  const hasOv = hasSpecOverlays(overlays);
+  const hasTiles = Array.isArray(tiles) && tiles.length > 0;
+  if (elevation >= topElev || (!hasOv && !hasTiles)) return false;
   const lsx = simSectorPx > 0 ? Math.floor(lx / simSectorPx) : fallbackSx;
   const lsy = simSectorPx > 0 ? Math.floor(ly / simSectorPx) : fallbackSy;
   for (let dy = -1; dy <= 1; dy++) {
     for (let dx = -1; dx <= 1; dx++) {
       const nsk = `${lsx + dx}_${lsy + dy}`;
-      const oList = (sectors[nsk] || allLevelSectors?.[nsk])?.o;
-      if (!oList?.length) continue;
-      for (const oid of oList) {
-        if (isPointUnderRoofSpec(lx, ly, overlays[oid])) return true;
+      const sec = sectors[nsk] || allLevelSectors?.[nsk];
+      if (hasOv) {
+        const oList = sec?.o;
+        if (oList?.length) {
+          for (const oid of oList) {
+            if (isPointUnderRoofSpec(lx, ly, overlays[oid])) return true;
+          }
+        }
+      }
+      if (hasTiles) {
+        const tList = sec?.t;
+        if (tList?.length) {
+          for (const tid of tList) {
+            const t = tiles[tid];
+            if (!t || t.minZ === undefined || !t.restrictsLight) continue;
+            const tElev = Number.isFinite(t.elevation) ? t.elevation : topElev;
+            if (elevation >= tElev) continue;
+            if (lx >= t.x && lx <= t.x + t.w && ly >= t.y && ly <= t.y + t.h) return true;
+          }
+        }
       }
     }
   }
@@ -754,7 +772,10 @@ void main() {
       rayMod = 1.0 - vAnimAmp * 0.45 * (0.5 - 0.5 * sin(ang * 6.0 - vAnimRot));
     }
     float edgeFade = computeLightFalloff(dist, vRatio, att) * depthMask * rayMod;
-    if (vLuminosity > 0.5) {
+    if (vLuminosity < 0.0) {
+      float darkScale = clamp(-vLuminosity * 2.0, 0.0, 1.0);
+      outCol = mix(bg, vec3(0.0), clamp(edgeFade * darkScale, 0.0, 1.0));
+    } else if (vLuminosity > 0.5) {
       vec3 boostedCol = clamp(finalCol * (1.0 + (vLuminosity - 0.5) * 1.4), 0.0, 1.0);
       outCol = mix(bg, boostedCol, clamp(edgeFade, 0.0, 1.0));
     } else {
@@ -1539,15 +1560,18 @@ export class MegaLightBatch {
           appendLightGeometry(bufs, lx, ly, dimPx, ratio, effAlpha, phase, r, g, b, shaderAtt, style, offsets);
 
           const vCount = bufs.vertCursor - vStart;
-          const isIndoor = isLightIndoor(lx, ly, elevation, topElev, spec.overlays, sectors, null, simSectorPx, sx, sy);
+          const isIndoor = isLightIndoor(lx, ly, elevation, topElev, spec.overlays, sectors, null, simSectorPx, sx, sy, spec.tiles);
           if (darkMin > 0 || darkMax < 1) this._hasDarknessRangedLights = true;
           const suppressed = Boolean(this._isSuppressedFn?.(lightId));
           this.lightMetaById.set(lightId, {
             id: lightId, levelId, elevation, sk, lx, ly, dimPx, vStart, vCount,
             weight: 1.0, baseWeight: suppressed ? 0.0 : 1.0, isIndoor,
             walls: useWalls, angle, rotation, darkMin, darkMax,
-            speed: style.speed, intensity: style.intensity, coloration: style.coloration,
-            attenuation: style.attenuation, luminosity: style.luminosity,
+            speed: style.speed, intensity: style.intensity, reverse: Boolean(extra?.reverse),
+            coloration: style.coloration, attenuation: style.attenuation, luminosity: style.luminosity,
+            shadows: Number.isFinite(Number(extra?.shadows)) ? Number(extra.shadows) : 0,
+            contrast: Number.isFinite(Number(extra?.contrast)) ? Number(extra.contrast) : 0,
+            saturation: Number.isFinite(Number(extra?.saturation)) ? Number(extra.saturation) : 0,
             raw: effectiveRaw
           });
 
@@ -2181,7 +2205,7 @@ export class MegaLightBatch {
 
           const vStart = job.vertCursor;
           appendLightGeometry(job, lx, ly, dimPx, ratio, effAlpha, phase, r, g, b, shaderAtt, style, offsets);
-          const isIndoor = isLightIndoor(lx, ly, elevation, topElev, job.overlays, job.sectors, job.allLevelSectors, job.simSectorPx, sx, sy);
+          const isIndoor = isLightIndoor(lx, ly, elevation, topElev, job.overlays, job.sectors, job.allLevelSectors, job.simSectorPx, sx, sy, job.tiles);
 
           if (darkMin > 0 || darkMax < 1) this._hasDarknessRangedLights = true;
           const lightId = `${job.levelId}::${sk}_${li}`;
@@ -2605,6 +2629,13 @@ export class MegaLightBatch {
       u.uWeights[3] = w.bright;
     }
 
+    // Respect VisionMode activeLightingOptions (e.g. Blindness / Darkvision illumination overrides)
+    const vmLight = canvas.visibility?.visionModeData?.activeLightingOptions;
+    const illumDisabled = vmLight?.illumination?.visibility === 0;
+    if (this.illumMesh) {
+      this.illumMesh.visible = !illumDisabled && this.activeLightsCount > 0;
+    }
+
     if (!isDynamic) {
       const d = canvas.environment?.darknessLevel ?? 0;
       const wBright = u.uWeights[3];
@@ -2696,6 +2727,13 @@ export class MegaLightBatch {
     }
 
     u.uMacroLift = smoothstep(0.14, 0.025, getEffectiveScale(scale));
+
+    // Respect VisionMode activeLightingOptions for coloration (e.g. monochromatic Darkvision / Blindness)
+    const vmLight = canvas.visibility?.visionModeData?.activeLightingOptions;
+    const colorDisabled = vmLight?.coloration?.visibility === 0;
+    if (this.colorMesh) {
+      this.colorMesh.visible = !colorDisabled && this.activeLightsCount > 0;
+    }
   }
 
   _applyMetaEffectiveWeight(meta) {

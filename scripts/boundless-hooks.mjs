@@ -41,7 +41,8 @@ export function installLosHorizonPatch() {
             || (megaCfg?.enabled && lvlCfg?.enabled !== false)
           );
       if (activeForLevel) {
-        const maxLos = lvlCfg?.maxLosPx || megaCfg?.maxLosPx || MAX_LOS_RADIUS_PX;
+        const gridScaledMaxLos = Math.max(MAX_LOS_RADIUS_PX, Math.round(45 * (globalThis.canvas?.grid?.size || 100)));
+        const maxLos = lvlCfg?.maxLosPx || megaCfg?.maxLosPx || gridScaledMaxLos;
         if (cfg.radius > maxLos) cfg.radius = maxLos;
       }
       return cfg;
@@ -140,7 +141,10 @@ export function installHoverFadeHitTestPatch(controller) {
           const baseElev = Number.isFinite(canvas?.level?.elevation?.base)
             ? canvas.level.elevation.base
             : (Number.isFinite(canvas?.level?.elevation?.bottom) ? canvas.level.elevation.bottom : 0);
-          if (!this.hoverFade && !this.occlusionMode && (this.sortLayer ?? 0) <= sceneSortLayer && (this.elevation ?? 0) <= baseElev) return false;
+          const hoverObj = canvas?.activeLayer?.hover;
+          const hoverElev = Number(hoverObj?.document?.elevation ?? hoverObj?.elevation);
+          const hoverBelowBase = Number.isFinite(hoverElev) && hoverElev < baseElev;
+          if (!hoverBelowBase && !this.hoverFade && !this.occlusionMode && (this.sortLayer ?? 0) <= sceneSortLayer && (this.elevation ?? 0) <= baseElev) return false;
         }
       }
       return wrapped(...args);
@@ -449,6 +453,12 @@ export function registerBoundlessHooks(controller) {
       controller.tokenStreamer.onVisibilityChanged();
       controller.selectionOverlay?.refresh?.();
       controller._roofTokenOccDirty = true;
+      controller.audioStreamer?.update?.(
+        controller.visibleLevelLayers,
+        controller.getViewportWorldRect?.(0.28),
+        (lid, sk, idx, raw, lvl) => controller.resolveVirtualSound(lid, sk, idx, raw, lvl),
+        controller.soundEdits
+      );
     });
   });
 
@@ -530,7 +540,15 @@ export function registerBoundlessHooks(controller) {
         controller.chunkStreamer.update(vp);
       }
       if (doVoidFilter) controller._syncInterfaceVoidFilter(doVoidForce);
-      if (doBubbles) controller.updateSimAndLightBubbles(false);
+      if (doBubbles) {
+        controller.updateSimAndLightBubbles(false);
+        controller.audioStreamer?.update?.(
+          controller.visibleLevelLayers,
+          controller.getViewportWorldRect?.(0.28),
+          (lid, sk, idx, raw, lvl) => controller.resolveVirtualSound(lid, sk, idx, raw, lvl),
+          controller.soundEdits
+        );
+      }
       if (doSelection) controller.selectionOverlay?.refresh?.(true);
       if (doOcclusion) {
         canvas.perception?.update?.({ refreshOcclusion: true, refreshOcclusionStates: true, refreshOcclusionMask: true });

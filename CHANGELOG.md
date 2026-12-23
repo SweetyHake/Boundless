@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.4
+
+- Add incremental `Edge` intersection updates (`applyIncrementalEdgeIntersections`) with coordinate-snapshot mutation detection and spatial geometry filtering that ignores non-surface regions, cutting door-toggle and darkness-sphere spikes on dense 2000+ wall scenes by up to 3x
+- Add in-place DOM morphing for `dnd5e` `BaseActorSheet` tab re-renders (`spells`, `inventory`, `features`) preserving `<dnd5e-icon>` nodes, `<item-list-controls>` filters, expanded `.item-summary` blocks, and `<select multiple>` state while yielding to `Gridventory` on active grid tabs, plus token-owned dirty-tab hide guards and deferred-render fixes
+- Add native 3D wall-height filtering (`empyrea-api`, `niks-wall-height`, `wall-height`), elevation-isolated caching, `vision-5e` `edgeTypes` guards, and `defineSurface` / active-darkness synchronous fallbacks to the off-thread `Vision Worker` and `_syncSweepCache`
+- Fix vanilla Foundry v14 parity across CPU, fog, culling, chat, GPU, and World Optimizer: restore full `doc.reset()` in `runScopedSceneReset` (fixes revealed tokens staying at reduced alpha), intersect `ChunkedFogManager` `vs.light` with active point lights when global light is off, invalidate `cpu:cellFogCache` on `FogManager#save`/`reset`, fix 2-stage `Ctrl+A` under standard culling, align `VideoHelper#createThumbnail` cover scaling and `#thumbs` mirroring, fix cursor culler screen-space bounds, `darknessLevelMeshes` HiDPI scaling, `DoorMesh` depth-mask updates, `voidMesh` Z-isolation, chat chronology anchoring, `AudioStreamer` muffled effects, and archive re-updates / bare UUID region & macro references
+- Fix teardown cleanup for shader prewarm `PIXI.Geometry` buffers, deferred token visibility queues, `TextureLoader` stall timers, and `ChunkedFogManager` clean-chunk unmount encoding
+
 ## 1.4.3
 
 - Fix off-screen tokens staying invisible on zoom-out or scene return when Foundry v14 `Token#_refreshVisibility` clears `mesh.visible` while culled (`renderable = false`), safely preserving fog/hidden and Showstopper `_ssHideMesh` states

@@ -1029,7 +1029,7 @@ export class VirtualWallEditor {
         doorSound: entry.doc.doorSound || "",
         threshold: threshOut,
         animation: animOut,
-        ...(entry.doc._mmVirtualWall?.gid ? { gid: entry.doc._mmVirtualWall.gid } : {}),
+        ...((entry.doc._mmVirtualMeta?.gid || entry.doc._mmVirtualWall?.gid) ? { gid: entry.doc._mmVirtualMeta?.gid || entry.doc._mmVirtualWall?.gid } : {}),
         ...(thirdPartyFlags ? { flags: thirdPartyFlags } : {})
       };
 

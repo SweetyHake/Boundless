@@ -389,6 +389,56 @@ export const overlayMethods = {
         if (!texByUrl.size) texByUrl = null;
       }
 
+      // Never stall a 144Hz camera zoom/pan sweep with a synchronous 2048x2048 RenderTexture bake +
+      // batch GPU upload inside Worker.onmessage; wait for motion to pause briefly, then stagger GPU binds.
+      for (let wait = 0; wait < 20; wait++) {
+        if (!this.active || this._roofMaskGen !== gen || canvas.scene?.id !== sceneId || canvas.level?.id !== mountedLevelId || renderer.gl?.isContextLost?.()) {
+          return;
+        }
+        if (!this.isActivelyMoving?.() && !this.isZoomingFast?.()) break;
+        await new Promise((r) => setTimeout(r, 90));
+      }
+      if (!this.active || this._roofMaskGen !== gen || canvas.scene?.id !== sceneId || canvas.level?.id !== mountedLevelId || renderer.gl?.isContextLost?.()) {
+        return;
+      }
+      if (texByUrl && texByUrl.size > 1 && renderer?.texture?.bind && typeof globalThis.requestAnimationFrame === "function") {
+        for (const tex of texByUrl.values()) {
+          if (!this.active || this._roofMaskGen !== gen || canvas.scene?.id !== sceneId || canvas.level?.id !== mountedLevelId || renderer.gl?.isContextLost?.()) {
+            return;
+          }
+          const bt = tex?.baseTexture;
+          if (!bt || bt.destroyed || (bt._glTextures && Object.keys(bt._glTextures).length > 0)) continue;
+          if (this.isActivelyMoving?.() || this.isZoomingFast?.()) {
+            await new Promise((r) => setTimeout(r, 90));
+          } else {
+            await new Promise((r) => globalThis.requestAnimationFrame(r));
+          }
+          if (!this.active || this._roofMaskGen !== gen || canvas.scene?.id !== sceneId || canvas.level?.id !== mountedLevelId || renderer.gl?.isContextLost?.()) {
+            return;
+          }
+          try { renderer.texture.bind(bt); } catch {}
+        }
+      } else if (maskTex && renderer?.texture?.bind && typeof globalThis.requestAnimationFrame === "function") {
+        // Yield out of Worker.onmessage microtask and upload the 2048x2048 mask texture on its own frame
+        // so level switches do not stack GPU upload + RenderTexture bake into a 120ms LoAF.
+        const bt = maskTex.baseTexture;
+        if (bt && !bt.destroyed && !(bt._glTextures && Object.keys(bt._glTextures).length > 0)) {
+          await new Promise((r) => globalThis.requestAnimationFrame(r));
+          if (!this.active || this._roofMaskGen !== gen || canvas.scene?.id !== sceneId || canvas.level?.id !== mountedLevelId || renderer.gl?.isContextLost?.()) {
+            return;
+          }
+          try { renderer.texture.bind(bt); } catch {}
+        }
+      }
+
+      // Always yield one frame before synchronous RenderTexture bake so Worker.onmessage never stalls
+      if (typeof globalThis.requestAnimationFrame === "function") {
+        await new Promise((r) => globalThis.requestAnimationFrame(r));
+        if (!this.active || this._roofMaskGen !== gen || canvas.scene?.id !== sceneId || canvas.level?.id !== mountedLevelId || renderer.gl?.isContextLost?.()) {
+          return;
+        }
+      }
+
       rt = PIXI.RenderTexture.create({
         width: maskSize,
         height: maskSize,
@@ -669,8 +719,10 @@ export const overlayMethods = {
         if (ov.wallsMesh) this.retireMesh(ov.wallsMesh);
         if (ov.roofMesh) this.retireMesh(ov.roofMesh);
         this.activeOverlays.delete(fullId);
+        this._overlayMountRev = (this._overlayMountRev || 0) + 1;
         if (hadRoof) {
           this._markDepthDirty({ syncElev: true });
+          this._roofTokenOccDirty = true;
           retiredAnyRoof = true;
         }
         changed = true;
@@ -896,8 +948,8 @@ export const overlayMethods = {
     const sw = globalThis.canvas?.app?.renderer?.screen?.width || 1920;
     const sh = globalThis.canvas?.app?.renderer?.screen?.height || 1080;
     const safeScale = Math.max(0.01, vp.scale || 1);
-    const vpCellW = 1 << Math.ceil(Math.log2(Math.max(512, (sw / safeScale) * 0.45)));
-    const vpCellH = 1 << Math.ceil(Math.log2(Math.max(512, (sh / safeScale) * 0.45)));
+    const vpCellW = 1 << Math.ceil(Math.log2(Math.max(256, (sw / safeScale) * 0.22)));
+    const vpCellH = 1 << Math.ceil(Math.log2(Math.max(256, (sh / safeScale) * 0.22)));
     const moveBucket = isMoving
       ? `_m_${vpCellW}_${Math.floor(vp.x0 / vpCellW)}_${Math.floor(vp.y0 / vpCellH)}_${Math.floor(vp.x1 / vpCellW)}_${Math.floor(vp.y1 / vpCellH)}`
       : "_s";
@@ -914,7 +966,7 @@ export const overlayMethods = {
     const canSkipSameKey = tileKey === layer.lastTileKey;
     layer.lastTileKey = tileKey;
     const isCompactVt = Boolean((this._getCompactResidentZ?.(layer) || 0) > 0 && tiles.length <= 256);
-    if (isMoving && !isCompactVt) this._vtIdleCleanupNeeded = true;
+    if (isMoving) this._vtIdleCleanupNeeded = true;
 
     const secX0 = sx0 * simSectorPx;
     const secY0 = sy0 * simSectorPx;
@@ -979,7 +1031,10 @@ export const overlayMethods = {
         // On compact/medium maps keep mounted virtual props GPU-resident with cheap visibility toggling
         // instead of retiring/remounting them on every pan or idle settle.
         if (isCompactVt && stillValidByLod) {
-          if (vt.mesh && vt.mesh.visible) vt.mesh.visible = false;
+          if (vt.mesh && vt.mesh.visible) {
+            vt.mesh.visible = false;
+            if (ts?.minZ !== undefined) this._roofTokenOccDirty = true;
+          }
           continue;
         }
         // While actively zooming/panning, keep still-valid offscreen meshes mounted (only retire ones failing minZ/maxZ/hidden or covered by upper floor)
@@ -987,14 +1042,17 @@ export const overlayMethods = {
         if (isMoving && stillValidByLod) continue;
         if (vt.mesh?.restrictsLight || vt.mesh?.restrictsWeather) removedAnyLight = true;
         if (vt.mesh && vt.mesh.occlusionMode !== CONST.OCCLUSION_MODES.NONE) removedAnyOcc = true;
+        if (ts?.minZ !== undefined) this._roofTokenOccDirty = true;
         this._emit("virtualTileRetire", { key: fullId, vt, mesh: vt.mesh });
         if (vt.mesh) this.retireMesh(vt.mesh);
         this.activeVirtualTiles.delete(fullId);
         this._trackedOccVirtualTiles?.delete(fullId);
+        this._overlayMountRev = (this._overlayMountRev || 0) + 1;
         removedAny = true;
         changed = true;
       } else if (vt.mesh && !vt.mesh.visible) {
         vt.mesh.visible = true;
+        if (vt.tSpec?.minZ !== undefined) this._roofTokenOccDirty = true;
       }
     }
     if (removedAny) {

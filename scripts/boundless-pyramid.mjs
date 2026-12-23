@@ -193,10 +193,16 @@ export const pyramidMethods = {
           this._camVelY = (Number.isFinite(this._camVelY) ? this._camVelY : 0) * (1 - alpha) + vy * alpha;
         }
         if (Number.isFinite(this._camPrevScale) && this._camPrevScale > 0) {
-          const zVel = Math.log2(scale / this._camPrevScale) / dtSec;
-          if (Number.isFinite(zVel) && Math.abs(zVel) < 40) {
-            this._camZoomVel = (Number.isFinite(this._camZoomVel) ? this._camZoomVel : 0) * (1 - alpha) + zVel * alpha;
-            if (Math.abs(this._camZoomVel) >= 1.2) {
+          const logRatio = Math.log2(scale / this._camPrevScale);
+          const zVel = logRatio / dtSec;
+          if (Number.isFinite(zVel)) {
+            if (Math.abs(zVel) < 40) {
+              this._camZoomVel = (Number.isFinite(this._camZoomVel) ? this._camZoomVel : 0) * (1 - alpha) + zVel * alpha;
+              if (Math.abs(this._camZoomVel) >= 1.2) {
+                this._lastFastZoomMs = now;
+              }
+            } else if (Math.abs(logRatio) >= 0.25) {
+              // Instantaneous large zoom jump (>19% scale change in 1 frame): hold LOD briefly until settle
               this._lastFastZoomMs = now;
             }
           }
@@ -1067,7 +1073,7 @@ export const pyramidMethods = {
     if (anyTilesOrOverlaysChanged) {
       // `isPointUnderBakedRoof` depends only on layer LOD/roof mount states, overlays, tile edits, and token positions —
       // never on pure camera pan coordinates. Skip redundant full-token scans when only viewport tiles shifted!
-      let roofOccSig = `${this.activeOverlays.size}|${this.tileEditsRev || 0}`;
+      let roofOccSig = `${this.activeOverlays.size}|${this._overlayMountRev || 0}|${this.activeVirtualTiles.size}|${this.tileEditsRev || 0}`;
       for (let i = 0; i < orderedLayers.length; i++) {
         const l = orderedLayers[i];
         roofOccSig += `|${l.level?.id}:${l.lastTargetZ}:${l._roofsMountedMode ? 1 : 0}:${l._interiorTilesMounted ? 1 : 0}`;
@@ -1783,6 +1789,7 @@ export const pyramidMethods = {
       this._lastRoofOccH2 = occH2;
       this._lastRoofOccCount = occCount;
       this._depthDirty = true;
+      this._roofTokenOccDirty = true;
       if (canvas.masks?.depth) canvas.masks.depth.renderDirty = true;
     }
 

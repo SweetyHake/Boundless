@@ -297,6 +297,7 @@ function determineEdgeTypes(type, priority, config, sceneRect, origin) {
  */
 export function computeWorkerClockwiseSweep(sceneState, rawOrigin, config = {}) {
   const origin = { x: Math.round(rawOrigin.x), y: Math.round(rawOrigin.y) };
+  const origElev = Number.isFinite(rawOrigin?.elevation) ? rawOrigin.elevation : NaN;
   if (!(origin.x >= 0 && origin.x <= sceneState.width && origin.y >= 0 && origin.y <= sceneState.height)) {
     return new Float64Array(0);
   }
@@ -365,6 +366,9 @@ export function computeWorkerClockwiseSweep(sceneState, rawOrigin, config = {}) 
       const side = orient < 0 ? EDGE_DIRECTIONS.LEFT : EDGE_DIRECTIONS.RIGHT;
       if (src.direction && edgeDirectionMode !== EDGE_DIRECTION_MODES.BOTH) {
         if ((edgeDirectionMode === EDGE_DIRECTION_MODES.NORMAL) === (side === src.direction)) continue;
+      }
+      if (src.whTop !== undefined && Number.isFinite(origElev)) {
+        if (origElev >= src.whTop || origElev < src.whBottom) continue;
       }
       if (useThreshold && applyThreshold(src, type, origin, externalRadius)) continue;
     }

@@ -109,7 +109,21 @@ export class ChatLogLimiterState {
 
   async handleUpdateMessage(wrapped, message, options) {
     if (this.getConfig().enabled && message && this.#isUnloaded(message)) {
-      if (message.visible) this.#insertUnloaded(message.id);
+      if (message.visible) {
+        this.#insertUnloaded(message.id);
+      } else {
+        this.#forget(message.id);
+        if (!this.unloaded.length) {
+          const anchor = this.#anchor();
+          if (anchor) {
+            if (typeof anchor.removeAttribute === "function") anchor.removeAttribute("hidden");
+            anchor.hidden = false;
+          }
+        }
+      }
+      if (options?.notify && message.visible && typeof this.app.notify === "function") {
+        try { this.app.notify(message); } catch {}
+      }
       if (this.app.popout?.rendered) {
         await this.app.popout.updateMessage(message, { notify: false });
       }
@@ -125,6 +139,13 @@ export class ChatLogLimiterState {
       return wrapped(messageId, options);
     }
     if (this.#forget(messageId)) {
+      if (!this.unloaded.length) {
+        const anchor = this.#anchor();
+        if (anchor) {
+          if (typeof anchor.removeAttribute === "function") anchor.removeAttribute("hidden");
+          anchor.hidden = false;
+        }
+      }
       this.app.popout?.deleteMessage?.(messageId, options);
       return;
     }
@@ -147,7 +168,10 @@ export class ChatLogLimiterState {
 
     const keepMessages = Math.max(5, Number(cfg.keepMessages) || 30);
     const items = this.#items();
-    if ((!this.anchorId || (!this.unloaded.length && !this.#anchor())) && items.length) {
+    // Whenever `unloaded` is empty, earlier `#doRenderBatch` calls may have prepended older
+    // messages before the previous anchorId; always re-anchor to the actual oldest DOM item
+    // so chronological ordering is never scrambled on subsequent trims.
+    if (items.length && (!this.anchorId || !this.unloaded.length || !this.#anchor())) {
       this.anchorId = items[0].dataset.messageId;
     }
 
@@ -158,12 +182,16 @@ export class ChatLogLimiterState {
     let removed = loaded.slice(0, excess);
     if (cfg.loadOnScroll && typeof this.scroller.getBoundingClientRect === "function") {
       const scrollerRect = this.scroller.getBoundingClientRect();
-      const edge = scrollerRect.top - (this.scroller.clientHeight || 0);
-      const visibleIdx = removed.findIndex((li) => {
-        if (typeof li.getBoundingClientRect !== "function") return false;
-        return li.getBoundingClientRect().bottom >= edge;
-      });
-      if (visibleIdx >= 0) removed = removed.slice(0, visibleIdx);
+      // When the chat tab / sidebar is collapsed (`display: none`), rect dimensions are 0x0;
+      // skip viewport intersection clipping so background combat trimming still operates.
+      if (scrollerRect.height > 0 || scrollerRect.width > 0) {
+        const edge = scrollerRect.top - (this.scroller.clientHeight || 0);
+        const visibleIdx = removed.findIndex((li) => {
+          if (typeof li.getBoundingClientRect !== "function") return false;
+          return li.getBoundingClientRect().bottom >= edge;
+        });
+        if (visibleIdx >= 0) removed = removed.slice(0, visibleIdx);
+      }
     }
     if (!removed.length) return 0;
 

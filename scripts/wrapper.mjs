@@ -359,6 +359,10 @@ function findExistingHost(fullPath, owner, propKey) {
         byPath.paths.delete(fullPath);
         _hostsByPath.delete(fullPath);
         activePatches.delete(fullPath);
+        if (byPath.paths.size === 0) {
+          unregisterHostFromLibWrapper(byPath);
+          deleteHostRecords(byPath);
+        }
         return null;
       }
       host = byPath;

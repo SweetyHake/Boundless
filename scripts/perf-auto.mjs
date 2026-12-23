@@ -190,10 +190,14 @@ export function restoreAllStandardCulling() {
   restoreStandardDepthMaskAutoRender();
 }
 
+let _activeDoorAnims = 0;
+let _doorAnimPatched = false;
+let _stdSelectionCompatPatched = false;
+
 export function syncStandardDepthMaskOnDemand() {
   const dm = globalThis.canvas?.masks?.depth;
   if (!dm || dm.destroyed) return false;
-  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling || !isStandardSceneActive()) {
+  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling || !isStandardSceneActive() || _activeDoorAnims > 0) {
     restoreStandardDepthMaskAutoRender();
     return false;
   }
@@ -205,6 +209,103 @@ export function syncStandardDepthMaskOnDemand() {
     dm.renderDirty = true;
   }
   return true;
+}
+
+export function patchDoorMeshDepthMaskAutoRender() {
+  if (_doorAnimPatched) return true;
+  if (typeof globalThis.foundry?.canvas?.containers?.DoorMesh?.prototype?.animate !== "function") {
+    return false;
+  }
+  const handle = wrapPathMethod(
+    "foundry.canvas.containers.DoorMesh.prototype.animate",
+    async function (wrapped, ...args) {
+      const dm = globalThis.canvas?.masks?.depth;
+      const shouldSuspend = Boolean(
+        PERF_CONFIG.perfEnabled &&
+        PERF_CONFIG.perfAutoCulling &&
+        isStandardSceneActive() &&
+        dm &&
+        !dm.destroyed
+      );
+      if (shouldSuspend) {
+        _activeDoorAnims++;
+        if (dm._blStdOrigAutoRender !== undefined) {
+          dm.autoRender = true;
+          dm.renderDirty = true;
+        }
+      }
+      try {
+        return await wrapped(...args);
+      } finally {
+        if (shouldSuspend && dm === globalThis.canvas?.masks?.depth) {
+          _activeDoorAnims = Math.max(0, _activeDoorAnims - 1);
+          if (_activeDoorAnims === 0) {
+            syncStandardDepthMaskOnDemand();
+            markStandardDepthMaskDirty();
+          }
+        }
+      }
+    },
+    { type: "WRAPPER", key: "auto:doorMeshDepthAutoRender", perfMode: "FAST" }
+  );
+  if (handle) {
+    _doorAnimPatched = true;
+    return true;
+  }
+  return false;
+}
+
+function withStandardCulledPlaceablesRestored(layer, fn) {
+  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling || !_hasStandardCulling || !isStandardSceneActive()) {
+    return fn();
+  }
+  const list = layer?.placeables;
+  if (!Array.isArray(list) || !list.length) return fn();
+  const restored = [];
+  for (let i = 0; i < list.length; i++) {
+    const p = list[i];
+    if (!p || p.destroyed || !p._blStdCulled) continue;
+    p.renderable = true;
+    restored.push(p);
+  }
+  if (!restored.length) return fn();
+  try {
+    return fn();
+  } finally {
+    for (let i = 0; i < restored.length; i++) {
+      const p = restored[i];
+      if (!p || p.destroyed) continue;
+      if (p.controlled || p.hover || p.isPreview || (p.targeted?.size > 0)) {
+        const isToken = p.layer === globalThis.canvas?.tokens || p.document?.documentName === "Token";
+        if (isToken) restoreTokenStdCull(p);
+        else {
+          if (p.mesh) restoreStdCull(p.mesh);
+          restoreStdCull(p);
+        }
+      } else if (p._blStdCulled) {
+        p.renderable = false;
+      }
+    }
+  }
+}
+
+export function patchStandardCullingSelectionCompat() {
+  if (_stdSelectionCompatPatched) return true;
+  const targets = [
+    ["foundry.canvas.layers.PlaceablesLayer.prototype.controlAll", "auto:stdCullControlAll", 0],
+    ["foundry.canvas.layers.PlaceablesLayer.prototype.selectObjects", "auto:stdCullSelectObjects", 0],
+    ["foundry.canvas.layers.PlaceablesLayer.prototype._onSelectAllKey", "auto:stdCullSelectAllKey", 50],
+    ["foundry.canvas.layers.TokenLayer.prototype.targetObjects", "auto:stdCullTargetObjects", 0]
+  ];
+  let any = false;
+  for (const [path, key, priority] of targets) {
+    const h = wrapPathMethod(path, function (wrapped, ...args) {
+      return withStandardCulledPlaceablesRestored(this, () => wrapped(...args));
+    }, { type: "WRAPPER", key, priority, perfMode: "FAST" });
+    if (h) any = true;
+  }
+  if (any) _stdSelectionCompatPatched = true;
+  return any;
 }
 
 export function restoreStandardDepthMaskAutoRender() {
@@ -252,15 +353,23 @@ export function updateStandardSceneCulling() {
   // Tiles: only engage when scene has >= 12 tiles
   const tiles = c.tiles?.placeables ?? [];
   let tileInViewById = null;
+  let tileDepthDirty = false;
+  const isDepthTile = (tile) => Boolean(
+    tile?.document?.restrictions?.light ||
+    tile?.document?.restrictions?.weather ||
+    tile?.document?.occlusion?.mode
+  );
   if (tiles.length >= 12) {
     tileInViewById = new Map();
     for (let i = 0; i < tiles.length; i++) {
       const t = tiles[i];
       const mesh = t.mesh;
       if (!mesh || mesh.destroyed) continue;
+      const wasMeshCulled = Boolean(mesh._blStdCulled);
       if (t.controlled || t.hover || t.isPreview) {
         restoreStdCull(mesh);
         restoreStdCull(t);
+        if (wasMeshCulled && isDepthTile(t)) tileDepthDirty = true;
         if (t.id) tileInViewById.set(t.id, true);
         continue;
       }
@@ -287,12 +396,15 @@ export function updateStandardSceneCulling() {
       }
       if (t.id) tileInViewById.set(t.id, inView);
       if (applyStdCull(mesh, inView)) culledTiles++;
+      else if (wasMeshCulled && inView && isDepthTile(t)) tileDepthDirty = true;
       applyStdCull(t, inView);
     }
   } else {
     for (let i = 0; i < tiles.length; i++) {
+      const wasMeshCulled = Boolean(tiles[i]?.mesh?._blStdCulled);
       restoreStdCull(tiles[i].mesh);
       restoreStdCull(tiles[i]);
+      if (wasMeshCulled && isDepthTile(tiles[i])) tileDepthDirty = true;
     }
   }
 
@@ -511,6 +623,7 @@ export function updateStandardSceneCulling() {
 
   const culledLightMeshes = updateStandardLightMeshCulling();
   syncStandardDepthMaskOnDemand();
+  if (tileDepthDirty) markStandardDepthMaskDirty();
 
   perfStats.autoCulledTiles = culledTiles;
   perfStats.autoCulledAuxSprites = culledAuxSprites;
@@ -618,8 +731,12 @@ export function shouldStepLightAnimation(source, dt, now = performance.now(), mi
   const uid = source.updateId;
   const uidChanged = uid !== undefined && source._blLightAnimLastUid !== undefined && source._blLightAnimLastUid !== uid;
   if (uid !== undefined) source._blLightAnimLastUid = uid;
-  // On <= 64 Hz displays (dt >= 15.5 ms) or after a source refresh, always step immediately with accumulated dt.
-  if (numDt >= minIntervalMs || uidChanged) {
+  // PIXI Ticker passes `deltaTime` in 60-FPS frame units (~1.0 at 60Hz, ~0.42 at 144Hz),
+  // whereas legacy callers/tests may pass milliseconds directly (>= 4ms). Convert PIXI frame units to ms
+  // so 60Hz monitors (even with 15.0–15.4ms rAF jitter, dt >= 0.88) never drop every other frame.
+  const dtMs = (numDt > 0 && numDt < 4) ? (numDt * (1000 / 60)) : numDt;
+  const isSixtyHzOrSlower = (numDt > 0 && numDt < 4) ? (numDt >= 0.88) : (dtMs >= minIntervalMs);
+  if (isSixtyHzOrSlower || uidChanged) {
     const acc = (source._blLightAnimAccDt || 0) + numDt;
     source._blLightAnimAccDt = 0;
     source._blLightAnimLastAt = now;
@@ -980,12 +1097,16 @@ export function _resetTextureCacheTtlForTests() {
   _appliedTextureCacheTtl = null;
 }
 
-function scheduleVramCleanup() {
+function scheduleVramCleanup(delayMs = 3000) {
   if (_vramTimer) clearTimeout(_vramTimer);
   _vramTimer = setTimeout(() => {
     _vramTimer = null;
+    if (isCanvasBusyForWarmup(null, 1500)) {
+      scheduleVramCleanup(2500);
+      return;
+    }
     disposeStaleSceneVramTextures();
-  }, 3000);
+  }, delayMs);
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,6 +1312,11 @@ export function scheduleVisionShaderPrewarm(initialDelayMs = 200) {
       for (let i = 0; i < queue.length; i++) {
         await waitIdleSlot(800, 24);
         if (gen !== _shaderPrewarmGen || !globalThis.canvas?.ready || !PERF_CONFIG.perfEnabled) break;
+        if (isCanvasBusyForWarmup(null, 800)) {
+          await new Promise((r) => setTimeout(r, 400));
+          if (gen !== _shaderPrewarmGen || !globalThis.canvas?.ready || !PERF_CONFIG.perfEnabled) break;
+          if (isCanvasBusyForWarmup(null, 800)) continue;
+        }
         const { shader } = queue[i];
         const prog = shader?.program;
         if (!prog || (prog.glPrograms && Object.keys(prog.glPrograms).length > 0)) continue;
@@ -1218,7 +1344,15 @@ export function scheduleVisionShaderPrewarm(initialDelayMs = 200) {
       try { renderer.geometry.reset?.(); } catch {}
       try { renderer.shader.reset?.(); } catch {}
       try { renderer.renderTexture.bind(null); } catch {}
-      try { geom?.dispose?.(); } catch {}
+      try {
+        if (geom?.buffers) {
+          for (let bi = 0; bi < geom.buffers.length; bi++) {
+            try { geom.buffers[bi]?.destroy?.(); } catch {}
+          }
+        }
+        if (typeof geom?.destroy === "function") geom.destroy();
+        else geom?.dispose?.();
+      } catch {}
       try { rt?.destroy?.(true); } catch {}
     }
   }, initialDelayMs);
@@ -1384,6 +1518,11 @@ async function runStaticTexturePrewarmPass(gen, maxBytes) {
     const bt = item.bt;
     if (!bt || bt.destroyed || !bt.valid) continue;
     if (bt._glTextures && Object.keys(bt._glTextures).length > 0) continue;
+    if (isCanvasBusyForWarmup(null, 800)) {
+      await new Promise((r) => setTimeout(r, 400));
+      if (gen !== _tilePrewarmGen || !isStandardSceneActive() || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
+      if (isCanvasBusyForWarmup(null, 800)) continue;
+    }
     try {
       texSys.bind(bt);
       if (typeof renderer?.textureGC?.count === "number") bt.touched = renderer.textureGC.count;
@@ -1430,11 +1569,43 @@ export function scheduleStandardTileTexturePrewarm(initialDelayMs = 80) {
 // ---------------------------------------------------------------------------
 
 const DSN_WARMUP_DICE_TYPES = ["d20", "d6", "d8", "d10", "d12", "d4", "d100"];
+let _lastCanvasActivityMs = 0;
+
+function markCanvasActivityForWarmup() {
+  _lastCanvasActivityMs = performance.now();
+}
+
+function isCanvasBusyForWarmup(box, quietMs = 2500) {
+  if (box?.rolling || box?._preparingThrow || box?.running) return true;
+  if (globalThis.Boundless?.isActivelyMoving?.()) return true;
+  const anims = globalThis.foundry?.canvas?.animation?.CanvasAnimation?.animations;
+  if (anims && typeof anims === "object") {
+    for (const _ in anims) return true;
+  }
+  if (_lastCanvasActivityMs > 0 && (performance.now() - _lastCanvasActivityMs) < quietMs) {
+    return true;
+  }
+  return false;
+}
 
 function waitIdleSlot(timeoutMs = 1500, fallbackMs = 120) {
   return new Promise((resolve) => {
     if (typeof globalThis.requestIdleCallback === "function") {
-      globalThis.requestIdleCallback(() => resolve(), { timeout: timeoutMs });
+      if (timeoutMs > 0) {
+        globalThis.requestIdleCallback(() => resolve(), { timeout: timeoutMs });
+      } else {
+        // Non-forcing idle slot: wait for genuinely idle frame time so 144Hz motion never drops frames
+        const check = () => {
+          globalThis.requestIdleCallback((deadline) => {
+            if (!deadline || typeof deadline.timeRemaining !== "function" || deadline.timeRemaining() >= 8) {
+              resolve();
+            } else {
+              setTimeout(check, Math.max(80, fallbackMs));
+            }
+          });
+        };
+        check();
+      }
     } else {
       setTimeout(resolve, fallbackMs);
     }
@@ -1498,7 +1669,19 @@ export async function runDiceSoNiceWarmupStep(gen = _dsnWarmupGen, delayBetweenM
       const cacheKey = `${sig}::${dieType}`;
       if (_dsnWarmedKeys.has(cacheKey)) continue;
 
-      await waitIdleSlot(1500, 120);
+      if (delayBetweenMs > 0) {
+        await waitIdleSlot(0, 120);
+        let busyRetries = 0;
+        while (gen === _dsnWarmupGen && PERF_CONFIG.perfEnabled && isCanvasBusyForWarmup(box)) {
+          if (++busyRetries > 4) {
+            scheduleDiceSoNiceWarmup(8000, false);
+            return warmed;
+          }
+          await new Promise((r) => setTimeout(r, 1200));
+        }
+      } else {
+        await waitIdleSlot(1500, 120);
+      }
       if (gen !== _dsnWarmupGen || !PERF_CONFIG.perfEnabled) return warmed;
       if (box.rolling || box._preparingThrow) {
         if (delayBetweenMs > 0) await new Promise((r) => setTimeout(r, 400));
@@ -1548,7 +1731,7 @@ export async function runDiceSoNiceWarmupStep(gen = _dsnWarmupGen, delayBetweenM
   return warmed;
 }
 
-export function scheduleDiceSoNiceWarmup(initialDelayMs = 3500, retryOnMissingBox = true) {
+export function scheduleDiceSoNiceWarmup(initialDelayMs = 8000, retryOnMissingBox = true) {
   if (_dsnWarmupTimer) { clearTimeout(_dsnWarmupTimer); _dsnWarmupTimer = null; }
   _dsnWarmupGen++;
   const gen = _dsnWarmupGen;
@@ -1564,7 +1747,11 @@ export function scheduleDiceSoNiceWarmup(initialDelayMs = 3500, retryOnMissingBo
     const box = globalThis.game?.dice3d?.box;
     const scopedCache = (box?.diceScene?.renderer ?? box?.renderer)?.scopedTextureCache;
     if (!box || !scopedCache) {
-      if (retryOnMissingBox) scheduleDiceSoNiceWarmup(3000, false);
+      if (retryOnMissingBox) scheduleDiceSoNiceWarmup(5000, false);
+      return;
+    }
+    if (isCanvasBusyForWarmup(box)) {
+      scheduleDiceSoNiceWarmup(5000, false);
       return;
     }
     runDiceSoNiceWarmupStep(gen).catch(() => {});
@@ -1573,6 +1760,7 @@ export function scheduleDiceSoNiceWarmup(initialDelayMs = 3500, retryOnMissingBo
 
 export function _resetDsnWarmupForTests() {
   _dsnWarmupGen++;
+  _lastCanvasActivityMs = 0;
   if (_dsnWarmupTimer) { clearTimeout(_dsnWarmupTimer); _dsnWarmupTimer = null; }
   _dsnWarmedKeys.clear();
 }
@@ -1607,11 +1795,17 @@ function patchTextureLoaderConcurrency() {
 
   if (typeof TL.prototype.loadTexture === "function") {
     wrapPathMethod("foundry.canvas.TextureLoader.prototype.loadTexture", function (wrapped, src) {
-      if (!PERF_CONFIG.perfEnabled || !src || typeof src !== "string") {
+      if (!PERF_CONFIG.perfEnabled || !src || typeof src !== "string" || src.startsWith("data:") || src.startsWith("blob:")) {
         return wrapped(src);
       }
       const primary = Promise.resolve().then(() => wrapped(src));
       let stallTimer = null;
+      const clearStallTimer = () => {
+        if (stallTimer !== null) {
+          clearTimeout(stallTimer);
+          stallTimer = null;
+        }
+      };
       const timeoutSentinel = Symbol("texStall");
       const raced = Promise.race([
         primary,
@@ -1619,11 +1813,7 @@ function patchTextureLoaderConcurrency() {
           stallTimer = setTimeout(() => resolve(timeoutSentinel), TEXTURE_LOAD_STALL_TIMEOUT_MS);
         })
       ]);
-      return raced.then(async (res) => {
-        if (stallTimer !== null) {
-          clearTimeout(stallTimer);
-          stallTimer = null;
-        }
+      return raced.finally(clearStallTimer).then(async (res) => {
         if (res !== timeoutSentinel) return res;
         // Suppress late unhandled rejections from the stalled original promise
         primary.catch(() => {});
@@ -1640,8 +1830,13 @@ function patchTextureLoaderConcurrency() {
               retryTimer = setTimeout(() => resolve(null), TEXTURE_LOAD_RETRY_TIMEOUT_MS);
             })
           ]);
-          if (retryRes && typeof this?.setCache === "function") {
-            try { this.setCache(src, retryRes); } catch {}
+          if (retryRes) {
+            if (bustSrc !== src && typeof globalThis.PIXI?.Assets?.cache?.set === "function") {
+              try { globalThis.PIXI.Assets.cache.set(src, retryRes); } catch {}
+            }
+            if (typeof this?.setCache === "function") {
+              try { this.setCache(src, retryRes); } catch {}
+            }
           }
           return retryRes ?? null;
         } catch {
@@ -1680,9 +1875,12 @@ export function installAutoPerfEngine(controller) {
   if (globalThis.game?.settings?.get?.("core", "noCanvas")) return;
 
   Hooks.on("canvasReady", () => {
+    _activeDoorAnims = 0;
     syncTextureLoaderCacheTtl();
     patchLightSourceAnimate();
     patchCulledUpdateTransform();
+    patchDoorMeshDepthMaskAutoRender();
+    patchStandardCullingSelectionCompat();
     updateStandardSceneCulling();
     scheduleVisionShaderPrewarm();
     scheduleStandardTileTexturePrewarm();
@@ -1692,10 +1890,11 @@ export function installAutoPerfEngine(controller) {
   });
 
   Hooks.on("diceSoNiceReady", () => {
-    scheduleDiceSoNiceWarmup(1800, true);
+    scheduleDiceSoNiceWarmup(6000, true);
   });
 
   Hooks.on("canvasPan", () => {
+    markCanvasActivityForWarmup();
     if (!isStandardSceneActive()) return;
     markStandardDepthMaskDirty();
     scheduleStandardCullingOnPan();
@@ -1720,6 +1919,7 @@ export function installAutoPerfEngine(controller) {
   }
 
   Hooks.on("controlToken", (tok, controlled) => {
+    markCanvasActivityForWarmup();
     if (controlled && tok) {
       restoreTokenStdCull(tok);
     }
@@ -1751,12 +1951,22 @@ export function installAutoPerfEngine(controller) {
   for (const h of ["hoverTile", "hoverDrawing", "hoverToken", "hoverAmbientLight", "hoverAmbientSound", "hoverNote", "hoverWall"]) {
     Hooks.on(h, (obj, hovered) => {
       if (!hovered || !obj || obj.destroyed || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling || !isStandardSceneActive()) return;
+      if (h === "hoverToken") {
+        restoreTokenStdCull(obj);
+        return;
+      }
       restoreStdCull(obj.mesh);
       restoreStdCull(obj.shape);
       restoreStdCull(obj.controls ?? obj.controlIcon);
       restoreStdCull(obj);
     });
   }
+
+  Hooks.on("updateSetting", (setting) => {
+    if (setting?.key === "core.notesDisplayToggle" && isStandardSceneActive()) {
+      scheduleStandardCulling(true);
+    }
+  });
 
   Hooks.on("lightingRefresh", () => {
     if (isStandardSceneActive()) {
@@ -1766,12 +1976,28 @@ export function installAutoPerfEngine(controller) {
   });
 
   Hooks.on("updateToken", (doc, changes) => {
+    markCanvasActivityForWarmup();
     if (!isStandardSceneActive()) return;
     markStandardDepthMaskDirty();
     if (changes && ("x" in changes || "y" in changes || "width" in changes || "height" in changes || "level" in changes || "hidden" in changes)) {
-      restoreStdCull(doc?.object?.mesh);
-      restoreStdCull(doc?.object);
-      scheduleStandardCulling(false);
+      restoreTokenStdCull(doc?.object);
+      // Avoid running full-scene 2000-wall culling every 16ms during batch token movement animations;
+      // moved tokens were already un-culled synchronously above.
+      const anims = globalThis.foundry?.canvas?.animation?.CanvasAnimation?.animations;
+      let hasTokenAnim = false;
+      if (anims && typeof anims === "object") {
+        for (const k in anims) {
+          if (k.startsWith("Token.")) { hasTokenAnim = true; break; }
+        }
+      }
+      if (!hasTokenAnim) {
+        scheduleStandardCulling(false);
+      } else if (!_panCullTrailingTimer) {
+        _panCullTrailingTimer = setTimeout(() => {
+          _panCullTrailingTimer = null;
+          if (isStandardSceneActive()) scheduleStandardCulling(false);
+        }, 180);
+      }
     }
     if ((globalThis.canvas?.effects?.lightSources?.size ?? 0) < 4 && (globalThis.canvas?.effects?.darknessSources?.size ?? 0) < 4) return;
     if (changes && ("light" in changes || ((doc?.object?.light?.active || doc?.light?.negative) && ("x" in changes || "y" in changes || "level" in changes)))) {
@@ -1780,6 +2006,7 @@ export function installAutoPerfEngine(controller) {
   });
 
   Hooks.on("canvasTearDown", () => {
+    _activeDoorAnims = 0;
     restoreStandardDepthMaskAutoRender();
     cancelAutoPerfTimers();
     _hasStandardCulling = false;

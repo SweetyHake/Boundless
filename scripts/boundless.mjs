@@ -653,6 +653,10 @@ class MegaWorld1000 {
       this._mounting = false;
       applyLightingRenderScale();
       this._runStandardAutoPerf?.();
+      // Refresh vision sources in case initial canvas.draw() clamped LOS before resolving this native level
+      try {
+        canvas.perception?.update?.({ initializeVision: true, refreshVision: true });
+      } catch {}
       console.log(`${MODULE_ID} | Active level "${canvas.level?.name}" has no Boundless layers; running native Foundry rendering.`);
       return;
     }
@@ -804,7 +808,15 @@ class MegaWorld1000 {
     // Hydrate cached shadow polygons from IndexedDB before setting active=true
     const worldId = game.world?.id || "world";
     const visibleLevelIds = layers.map(l => l.level.id);
+    const yieldMountFrame = () => (
+      typeof globalThis.requestAnimationFrame === "function"
+        ? new Promise((r) => globalThis.requestAnimationFrame(r))
+        : Promise.resolve()
+    );
     await this.lightBatch.hydratePolyCacheFromDB(worldId, scene.id, visibleLevelIds);
+    // Break out of the synchronous `canvasReady` / `VIDEO.oncanplay` microtask when caches hit
+    // in-memory so Boundless mount work never stacks onto vanilla `canvas.draw()` into one LoAF.
+    await yieldMountFrame();
     if (this._mountGen !== mountGen || !globalThis.canvas?.ready || !globalThis.canvas?.app?.ticker || canvas.scene?.id !== scene.id || canvas.level?.id !== mountedLevelId) {
       if (this._mountGen === mountGen) this.unmount();
       return;
@@ -836,7 +848,13 @@ class MegaWorld1000 {
     }
     this.lightBatch.attachTo(canvas.effects);
 
+    const tPreloadStart = performance.now();
     await Promise.all(preloadTasks);
+    if (preloadTasks.length > 0 && (performance.now() - tPreloadStart) >= 2) {
+      // Break out of TileWorkerPool's `Worker.onmessage` microtask when z=0 tiles arrived
+      // asynchronously so decode completion never stacks with mount work into a single LoAF.
+      await yieldMountFrame();
+    }
     if (this._mountGen !== mountGen) return;
     if (!globalThis.canvas?.ready || !globalThis.canvas?.app?.ticker || canvas.scene?.id !== scene.id || canvas.level?.id !== mountedLevelId) {
       this.unmount();
@@ -931,9 +949,17 @@ class MegaWorld1000 {
       }
       if (!this.active) return;
     }
-    this.updateAll(true);
+    this.updatePyramid();
     this.syncZoomLimits({ animate: false });
     this._depthElevSyncNeeded = true;
+
+    // Yield one frame after z=0 tiles & pyramid are live before mounting dynamic light bubbles
+    // and firing third-party `boundlessMount` hooks so level switches stay under 50ms LoAF threshold.
+    await yieldMountFrame();
+    if (!this.active || this._mountGen !== mountGen || !globalThis.canvas?.ready || !globalThis.canvas?.app?.ticker || canvas.scene?.id !== scene.id || canvas.level?.id !== mountedLevelId) {
+      return;
+    }
+    this.updateSimAndLightBubbles(true, { skipSyncPerception: true });
 
     const lvlSummary = layers.map(l => `${l.level.name}[${l.level.elevation?.bottom}..${l.level.elevation?.top}]`).join(", ");
     console.log(
@@ -980,10 +1006,10 @@ class MegaWorld1000 {
     }
   }
 
-  updateAll(force = false) {
+  updateAll(force = false, opts = undefined) {
     this.updatePyramid();
     if (force) {
-      this.updateSimAndLightBubbles(true);
+      this.updateSimAndLightBubbles(true, opts);
     }
   }
 

@@ -214,15 +214,18 @@ export function installWebpUploadEngine() {
       if (converted && response?.path) {
         perfStats.webpUploadsConverted++;
         perfStats.webpBytesSaved += Math.max(0, (file?.size || 0) - (converted.size || 0));
-        try {
-          globalThis.ui?.notifications?.info?.(
-            globalThis.game?.i18n?.format?.("BOUNDLESS.Perf.WebpConverted", {
-              name: converted.name,
-              from: formatBytes(file.size),
-              to: formatBytes(converted.size)
-            }) ?? `${converted.name} ${formatBytes(file.size)} -> ${formatBytes(converted.size)}`
-          );
-        } catch {}
+        const uploadOpts = rest[1];
+        if (uploadOpts?.notify !== false) {
+          try {
+            globalThis.ui?.notifications?.info?.(
+              globalThis.game?.i18n?.format?.("BOUNDLESS.Perf.WebpConverted", {
+                name: converted.name,
+                from: formatBytes(file.size),
+                to: formatBytes(converted.size)
+              }) ?? `${converted.name} ${formatBytes(file.size)} -> ${formatBytes(converted.size)}`
+            );
+          } catch {}
+        }
       }
       return response;
     }, { key: "upload:webpConvert", type: "WRAPPER" });

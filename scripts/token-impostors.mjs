@@ -243,19 +243,31 @@ function getTokenRenderSpec(doc) {
 
   // For distinct-subject pop-out tokens (Hero in a Box / D&D 5e), the subject canvas is `subjectScaleAdj * max(1, subScale)`
   // larger than the 1x ring so heads/weapons extend cleanly beyond the ring at exact native Foundry v14 scale!
-  const subScale = ringEnabled ? Math.min(2.2, Math.max(0.5, Number(srcObj.ring?.subject?.scale) || 1)) : 1;
+  const subScale = ringEnabled ? Math.min(3.0, Math.max(0.5, Number(srcObj.ring?.subject?.scale) || 1)) : 1;
   const popoutQuadScale = hasDistinctSubject ? (subjectScaleAdj * Math.max(1.0, subScale)) : 1.0;
+  const absSx = Math.max(0.25, Math.abs(sx));
+  const absSy = Math.max(0.25, Math.abs(sy));
+  const maxAbsScale = Math.max(absSx, absSy);
+  const scaleAspectX = absSx / maxAbsScale;
+  const scaleAspectY = absSy / maxAbsScale;
   const texScale = ringEnabled
     ? popoutQuadScale
-    : Math.min(2.5, Math.max(0.25, Math.max(Math.abs(sx), Math.abs(sy))));
+    : Math.min(4.0, maxAbsScale);
+
+  const rawTint = srcObj.texture?.tint ?? doc.texture?.tint;
+  const texTint = (rawTint && rawTint !== "#ffffff" && rawTint !== "#FFFFFF" && rawTint !== 0xffffff)
+    ? parseCssColor(rawTint, "")
+    : "";
 
   const ringColor = ringEnabled ? parseCssColor(srcObj.ring?.colors?.ring, ringInfo?.defaultRingCss || "") : "";
   const bgColor = ringEnabled ? parseCssColor(srcObj.ring?.colors?.background, ringInfo?.defaultBkgCss || "") : "";
 
   // Use canonical ring key (independent of live doc._object?.ring) so mounting a native DTR token never doubles atlas slot usage
+  const aspectKey = Math.abs(scaleAspectX - scaleAspectY) > 0.02 ? `|${scaleAspectX.toFixed(2)}x${scaleAspectY.toFixed(2)}` : "";
+  const tintKey = texTint ? `|C${texTint}` : "";
   const slotKey = ringEnabled
-    ? `R${hasDistinctSubject ? "P" : "C"}|${ringPack}|${sizeUnits}|${artSrc}|${ringColor}|${bgColor}|${subScale.toFixed(2)}`
-    : `T|${artSrc}`;
+    ? `R${hasDistinctSubject ? "P" : "C"}|${ringPack}|${sizeUnits}|${artSrc}|${ringColor}|${bgColor}|${subScale.toFixed(2)}${tintKey}`
+    : `T|${artSrc}${aspectKey}${tintKey}`;
 
   return {
     slotKey,
@@ -270,6 +282,9 @@ function getTokenRenderSpec(doc) {
     popoutQuadScale,
     ringColor,
     bgColor,
+    texTint,
+    scaleAspectX,
+    scaleAspectY,
     subjectScale: subScale,
     flipX,
     flipY,
@@ -1081,13 +1096,47 @@ export class TokenImpostorLayer {
         }
       } else {
         // Draw authentic raw token art (e.g. top-down / standalone token) preserving full transparency & aspect
-        let dw = CONTENT_PX;
-        let dh = CONTENT_PX;
-        if (aspect > 1) dh = CONTENT_PX / aspect;
-        else if (aspect < 1) dw = CONTENT_PX * aspect;
+        let dw = CONTENT_PX * (slot.spec.scaleAspectX || 1);
+        let dh = CONTENT_PX * (slot.spec.scaleAspectY || 1);
+        if (aspect > 1) dh = dw / aspect;
+        else if (aspect < 1) dw = dh * aspect;
+        const maxSide = Math.max(dw, dh);
+        if (maxSide > CONTENT_PX) {
+          const fit = CONTENT_PX / maxSide;
+          dw *= fit;
+          dh *= fit;
+        }
         const ox = dstX + (CONTENT_PX - dw) * 0.5;
         const oy = dstY + (CONTENT_PX - dh) * 0.5;
         ctx.drawImage(drawable, ox, oy, dw, dh);
+      }
+
+      if (slot.spec.texTint) {
+        if (!this._tmpCanvas && typeof document !== "undefined") {
+          this._tmpCanvas = document.createElement("canvas");
+          this._tmpCanvas.width = CELL_PX;
+          this._tmpCanvas.height = CELL_PX;
+          this._tmpCtx = this._tmpCanvas.getContext("2d");
+          if (this._tmpCtx) {
+            this._tmpCtx.imageSmoothingEnabled = true;
+            this._tmpCtx.imageSmoothingQuality = "high";
+          }
+        }
+        const tctx = this._tmpCtx;
+        if (tctx && this.atlasCanvas) {
+          tctx.save();
+          tctx.globalCompositeOperation = "source-over";
+          tctx.clearRect(0, 0, CONTENT_PX, CONTENT_PX);
+          tctx.drawImage(this.atlasCanvas, dstX, dstY, CONTENT_PX, CONTENT_PX, 0, 0, CONTENT_PX, CONTENT_PX);
+          tctx.globalCompositeOperation = "multiply";
+          tctx.fillStyle = slot.spec.texTint;
+          tctx.fillRect(0, 0, CONTENT_PX, CONTENT_PX);
+          tctx.globalCompositeOperation = "destination-in";
+          tctx.drawImage(this.atlasCanvas, dstX, dstY, CONTENT_PX, CONTENT_PX, 0, 0, CONTENT_PX, CONTENT_PX);
+          tctx.restore();
+          ctx.clearRect(dstX, dstY, CONTENT_PX, CONTENT_PX);
+          ctx.drawImage(this._tmpCanvas, 0, 0, CONTENT_PX, CONTENT_PX, dstX, dstY, CONTENT_PX, CONTENT_PX);
+        }
       }
 
       ctx.restore();
@@ -1423,7 +1472,11 @@ export class TokenImpostorLayer {
     if (visCtx.tokenVision && !isVisionSource) {
       if (!visCtx.isGM && !owned) {
         if (!visCtx.hasActiveVision) return res;
-        if (isTokenInvisibleSafe(doc)) return res;
+        if (isTokenInvisibleSafe(doc)) {
+          // Allow special detection modes (See Invisibility, Truesight, Blindsight, Tremorsense) to reveal via testVisibility
+          const hasSpecialDetection = this._hasSpecialDetectionMode();
+          if (!hasSpecialDetection) return res;
+        }
         if (!this._passesVisionCheck(cx, cy, elev, w, h, visCtx.visionBoxes, obj)) return res;
       } else if (visCtx.isGM && visCtx.hasActiveVision && !obj?.controlled) {
         if (!this._passesVisionCheck(cx, cy, elev, w, h, visCtx.visionBoxes, obj)) return res;
@@ -1435,6 +1488,26 @@ export class TokenImpostorLayer {
     const overrideMult = hasFadeOverride ? this.fadeOverrides.get(doc.id) : 1.0;
     res.alpha = Math.max(0, Math.min(1, rawAlpha * overrideMult));
     return res;
+  }
+
+  _hasSpecialDetectionMode() {
+    const sources = canvas?.effects?.visionSources;
+    if (!sources?.size) return false;
+    for (const vs of sources) {
+      const modes = vs?.object?.document?.detectionModes;
+      if (!modes) continue;
+      const entries = Array.isArray(modes) ? modes : Object.entries(modes);
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        const id = Array.isArray(entry) ? entry[0] : entry?.id;
+        const m = Array.isArray(entry) ? entry[1] : entry;
+        if (!m?.enabled) continue;
+        if (id && id !== "basicSight" && id !== "lightPerception" && (m.range === null || m.range === Infinity || Number(m.range) > 0)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   _passesVisionCheck(cx, cy, elev, w, h, visionBoxes, obj = null) {

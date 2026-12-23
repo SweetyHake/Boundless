@@ -58,7 +58,9 @@ export const editsMethods = {
         ds: ov.ds || 0,
         doorSound: ov.doorSound || "",
         threshold: ov.threshold || null,
-        animation: (ov.animation?.type && ov.animation?.texture) ? ov.animation : null
+        animation: (ov.animation?.type && ov.animation?.texture) ? ov.animation : null,
+        ...(ov.gid ? { gid: ov.gid } : {}),
+        ...(ov.flags ? { flags: ov.flags } : {})
       };
     }
     if (!raw) return null;
@@ -80,7 +82,9 @@ export const editsMethods = {
         ds: defaultDs || 0,
         doorSound: extra?.doorSound || "",
         threshold: extra?.threshold || null,
-        animation: (extra?.animation?.type && extra?.animation?.texture) ? extra.animation : null
+        animation: (extra?.animation?.type && extra?.animation?.texture) ? extra.animation : null,
+        ...(extra?.gid ? { gid: extra.gid } : {}),
+        ...(extra?.flags ? { flags: extra.flags } : {})
       };
     }
     const [x1, y1, x2, y2, move, sight, light, sound, dir, extra] = raw;
@@ -98,6 +102,8 @@ export const editsMethods = {
       dir: dir || 0,
       door: 0,
       ds: 0,
+      ...(extra?.gid ? { gid: extra.gid } : {}),
+      ...(extra?.flags ? { flags: extra.flags } : {}),
       doorSound: "",
       threshold: extra?.threshold || null,
       animation: null
@@ -216,6 +222,12 @@ export const editsMethods = {
         rotation: ov.rotation ?? 0,
         darkMin: ov.darkMin ?? 0,
         darkMax: ov.darkMax ?? 1,
+        reverse: Boolean(ov.reverse),
+        shadows: Number.isFinite(Number(ov.shadows)) ? Number(ov.shadows) : 0,
+        contrast: Number.isFinite(Number(ov.contrast)) ? Number(ov.contrast) : 0,
+        saturation: Number.isFinite(Number(ov.saturation)) ? Number(ov.saturation) : 0,
+        ...(ov.gid ? { gid: ov.gid } : {}),
+        ...(ov.flags ? { flags: ov.flags } : {}),
         ...extractLightStyle(ov)
       };
     }
@@ -229,7 +241,8 @@ export const editsMethods = {
         color: color ?? null, alpha: alpha ?? 0.5, anim: anim || "",
         elevation: Number.isFinite(customElev) ? customElev : defaultElev,
         hidden: false, walls: true, angle: 360, rotation: 0, darkMin: 0, darkMax: 1,
-        speed: 3, intensity: 3, attenuation: 0.5, luminosity: 0.5, coloration: null
+        speed: 3, intensity: 3, reverse: false, attenuation: 0.5, luminosity: 0.5,
+        shadows: 0, contrast: 0, saturation: 0, coloration: null
       };
     }
     return {
@@ -243,6 +256,12 @@ export const editsMethods = {
       rotation: ex.rotation ?? 0,
       darkMin: ex.darkMin ?? 0,
       darkMax: ex.darkMax ?? 1,
+      reverse: Boolean(ex.reverse),
+      shadows: Number.isFinite(Number(ex.shadows)) ? Number(ex.shadows) : 0,
+      contrast: Number.isFinite(Number(ex.contrast)) ? Number(ex.contrast) : 0,
+      saturation: Number.isFinite(Number(ex.saturation)) ? Number(ex.saturation) : 0,
+      ...(ex.gid ? { gid: ex.gid } : {}),
+      ...(ex.flags ? { flags: ex.flags } : {}),
       ...extractLightStyle(ex)
     };
   },
@@ -282,7 +301,9 @@ export const editsMethods = {
         effects: ov.effects || undefined,
         darkMin: ov.darkMin ?? 0, darkMax: ov.darkMax ?? 1,
         elevation: Number.isFinite(ov.elevation) ? ov.elevation : defaultElev,
-        hidden: Boolean(ov.hidden)
+        hidden: Boolean(ov.hidden),
+        ...(ov.gid ? { gid: ov.gid } : {}),
+        ...(ov.flags ? { flags: ov.flags } : {})
       };
     }
     if (!raw) return null;
@@ -296,7 +317,9 @@ export const editsMethods = {
       effects: ex?.effects || undefined,
       darkMin: darkMin ?? 0, darkMax: darkMax ?? 1,
       elevation: Number.isFinite(customElev) ? customElev : defaultElev,
-      hidden: Boolean(ex?.hidden)
+      hidden: Boolean(ex?.hidden),
+      ...(ex?.gid ? { gid: ex.gid } : {}),
+      ...(ex?.flags ? { flags: ex.flags } : {})
     };
   },
 

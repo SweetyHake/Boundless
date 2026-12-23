@@ -1412,19 +1412,26 @@ export class TokenStreamer {
         // Prevent double-click / target leaks through fog of war or invisible/burrowed status without materializing lazy ActorDelta
         const inv = globalThis.CONFIG?.specialStatusEffects?.INVISIBLE || "invisible";
         const bur = globalThis.CONFIG?.specialStatusEffects?.BURROW || "burrow";
+        let isHiddenStatus = false;
         if (doc.isLazyDelta) {
           const baseSt = doc.baseActor?.statuses;
-          if (baseSt?.has?.(inv) || baseSt?.has?.(bur)) return false;
+          if (baseSt?.has?.(inv) || baseSt?.has?.(bur)) isHiddenStatus = true;
           const dEff = doc._source?.delta?.effects;
-          if (Array.isArray(dEff)) {
+          if (!isHiddenStatus && Array.isArray(dEff)) {
             for (let ei = 0; ei < dEff.length; ei++) {
               const ef = dEff[ei];
               if (!ef || ef.disabled) continue;
               const sts = ef.statuses;
-              if (Array.isArray(sts) ? (sts.includes(inv) || sts.includes(bur)) : (sts?.has?.(inv) || sts?.has?.(bur))) return false;
+              if (Array.isArray(sts) ? (sts.includes(inv) || sts.includes(bur)) : (sts?.has?.(inv) || sts?.has?.(bur))) {
+                isHiddenStatus = true;
+                break;
+              }
             }
           }
         } else if (doc.hasStatusEffect?.(inv) || doc.hasStatusEffect?.(bur)) {
+          isHiddenStatus = true;
+        }
+        if (isHiddenStatus && !this.impostors?._hasSpecialDetectionMode?.()) {
           return false;
         }
         if (canvas?.visibility?.tokenVision && typeof canvas.visibility.testVisibility === "function") {

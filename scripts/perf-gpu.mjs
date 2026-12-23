@@ -316,16 +316,18 @@ function patchWallSprites() {
       this._blEndA.anchor.set(0.5);
       this._blEndA.eventMode = "none";
       this.endpoints.addChild(this._blEndA);
-    } else if (this._blEndA.texture !== dotTex) {
-      this._blEndA.texture = dotTex;
+    } else {
+      if (this._blEndA.parent !== this.endpoints) this.endpoints.addChild(this._blEndA);
+      if (this._blEndA.texture !== dotTex) this._blEndA.texture = dotTex;
     }
     if (!this._blEndB || this._blEndB.destroyed) {
       this._blEndB = new PIXI.Sprite(dotTex);
       this._blEndB.anchor.set(0.5);
       this._blEndB.eventMode = "none";
       this.endpoints.addChild(this._blEndB);
-    } else if (this._blEndB.texture !== dotTex) {
-      this._blEndB.texture = dotTex;
+    } else {
+      if (this._blEndB.parent !== this.endpoints) this.endpoints.addChild(this._blEndB);
+      if (this._blEndB.texture !== dotTex) this._blEndB.texture = dotTex;
     }
 
     this._blEndA.visible = true;
@@ -510,6 +512,7 @@ export function hasRenderableSequencerContent(node, depth = 0) {
   }
   if (node.geometry?.graphicsData?.length > 0) return true;
   if (node.texture !== undefined && node.texture !== null) return true;
+  if (node.shader) return true;
   const kids = node.children;
   if (Array.isArray(kids) && kids.length > 0) {
     for (let i = 0; i < kids.length; i++) {
@@ -571,16 +574,24 @@ export function attachCursorCuller() {
     }
     const kids = this.children;
     if (!kids || kids.length === 0) return;
-    const vp = getStageViewportWorldRect(220);
-    if (!vp) return wrapped(renderer);
+    const screen = renderer?.screen;
+    if (!screen || !Number.isFinite(screen.width) || !Number.isFinite(screen.height)) {
+      return wrapped(renderer);
+    }
+    const pad = 220;
+    const minX = -pad;
+    const minY = -pad;
+    const maxX = screen.width + pad;
+    const maxY = screen.height + pad;
     if (this.sortableChildren && this.sortDirty) this.sortChildren();
 
     for (let i = 0; i < kids.length; i++) {
       const cur = kids[i];
       if (!cur || cur.destroyed || !cur.visible || !cur.renderable || cur.worldAlpha <= 0) continue;
+      // Cursor#updateTransform writes screen-space coordinates into `cur.position` (`cur.x`, `cur.y`).
       const cx = Number(cur.x);
       const cy = Number(cur.y);
-      if (Number.isFinite(cx) && Number.isFinite(cy) && (cx < vp.minX || cx > vp.maxX || cy < vp.minY || cy > vp.maxY)) {
+      if (Number.isFinite(cx) && Number.isFinite(cy) && (cx < minX || cx > maxX || cy < minY || cy > maxY)) {
         perfStats.cursorsCulledRender++;
         continue;
       }
@@ -1021,7 +1032,13 @@ function attachTokenUiBatcher() {
       }
 
       if (vp && !tok.controlled && !tok.hover && !tok.isPreview) {
-        const hasLargeExtension = hasCustom || Boolean(tok.turnMarker?.visible || tok._mask || (tok.filters && tok.filters.length));
+        const hasLargeExtension = hasCustom || Boolean(
+          tok.turnMarker?.visible ||
+          tok._mask ||
+          (tok.filters && tok.filters.length) ||
+          tok.detectionFilter != null ||
+          (tok._detectionLevel !== undefined && tok._detectionLevel < 2)
+        );
         if (!hasLargeExtension) {
           const tx = tok.x ?? tok.document?.x ?? 0;
           const ty = tok.y ?? tok.document?.y ?? 0;
@@ -1049,6 +1066,44 @@ function attachTokenUiBatcher() {
         }
         tok.render(renderer);
       } else {
+        // Preserve vanilla Z-isolation of Token#voidMesh (ERASE): if an upper token with an active
+        // voidMesh overlaps any earlier token in the current batch, flush the earlier batch first
+        // so the upper token's voidMesh erases the lower token's bars/effects/nameplate.
+        if (batchTokens.length > 0 && isChildRenderable(tok.voidMesh)) {
+          const tx = tok.x ?? tok.document?.x ?? 0;
+          const ty = tok.y ?? tok.document?.y ?? 0;
+          const tw = tok.w || 100;
+          const th = tok.h || 100;
+          const texScale = Math.max(
+            1,
+            Math.abs(Number(tok.document?.texture?.scaleX) || 1),
+            Math.abs(Number(tok.document?.texture?.scaleY) || 1),
+            tok.document?.ring?.enabled ? (Number(tok.document?.ring?.subject?.scale) || 1) : 1
+          );
+          const tPad = Math.max(tw, th) * Math.max(0.6, (texScale - 0.5) * 0.75);
+          const ax0 = tx - tPad;
+          const ay0 = ty - tPad;
+          const ax1 = tx + tw + tPad;
+          const ay1 = ty + th + tPad;
+          let overlapsBatch = false;
+          for (let bIdx = 0; bIdx < batchTokens.length; bIdx++) {
+            const prev = batchTokens[bIdx];
+            const px = prev.x ?? prev.document?.x ?? 0;
+            const py = prev.y ?? prev.document?.y ?? 0;
+            const pw = prev.w || 100;
+            const ph = prev.h || 100;
+            const pPad = Math.max(pw, ph) * 0.45;
+            if (ax0 < px + pw + pPad && ax1 > px - pPad && ay0 < py + ph + pPad && ay1 > py - pPad) {
+              overlapsBatch = true;
+              break;
+            }
+          }
+          if (overlapsBatch) {
+            renderBatchedTokenPasses(renderer, batchTokens, passMask);
+            batchTokens.length = 0;
+            passMask = 0;
+          }
+        }
         batchTokens.push(tok);
         if (isChildRenderable(tok.turnMarker)) passMask |= TP_TURN;
         const b = tok.border;
@@ -1555,7 +1610,11 @@ export function applyLightingRenderScale(force = false) {
   }
   const occlusionMask = globalThis.canvas?.masks?.occlusion;
   const depthMask = globalThis.canvas?.masks?.depth;
-  syncRenderTextureHiDpiCap(effects.illumination?.renderTexture, mode !== "full");
+  syncRenderTextureHiDpiCap(
+    effects.illumination?.renderTexture,
+    mode !== "full",
+    effects.illumination?.darknessLevelMeshes ?? effects.illumination
+  );
   syncRenderTextureHiDpiCap(visionMask?.renderTexture, mode !== "full", visionMask);
   syncRenderTextureHiDpiCap(occlusionMask?.renderTexture, mode !== "full", occlusionMask);
   syncRenderTextureHiDpiCap(depthMask?.renderTexture, mode !== "full", depthMask);
@@ -1643,6 +1702,15 @@ export function syncStageAntiAliasing(
     return "smaa";
   }
 
+  // In "auto" mode, only replace an actually active SMAAFilter; never add FXAA when AA is off (Low/Med performance).
+  if (PERF_CONFIG.perfAntiAliasing === "auto") {
+    const smaaWasActive = Boolean(smaa && !smaa.destroyed && (smaa._blOrigEnabled !== undefined ? smaa._blOrigEnabled : smaa.enabled));
+    if (!smaaWasActive) {
+      restoreSmaa();
+      return "smaa";
+    }
+  }
+
   // mode === "fxaa": replace heavy 3-pass SMAAFilter with single-pass PIXI.FXAAFilter
   const FxaaCls = globalThis.PIXI?.FXAAFilter;
   if (typeof FxaaCls !== "function") {
@@ -1675,12 +1743,20 @@ export function syncStageAntiAliasing(
 let _interfaceVoidPatched = false;
 
 export function hasVisibleTokenVoidMesh(tokens = globalThis.canvas?.tokens?.placeables) {
-  if (!tokens?.length) return false;
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i];
-    if (!t || t.destroyed || !t.visible || !t.renderable) continue;
-    const vm = t.voidMesh;
-    if (vm && !vm.destroyed && vm.visible && vm.renderable) return true;
+  const checkList = (list) => {
+    if (!list?.length) return false;
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      if (!t || t.destroyed || !t.visible || !t.renderable) continue;
+      const vm = t.voidMesh;
+      if (vm && !vm.destroyed && vm.visible && vm.renderable) return true;
+    }
+    return false;
+  };
+  if (checkList(tokens)) return true;
+  if (tokens === globalThis.canvas?.tokens?.placeables) {
+    const previews = globalThis.canvas?.tokens?.preview?.children;
+    if (checkList(previews)) return true;
   }
   return false;
 }
@@ -1725,13 +1801,22 @@ function syncHiDpiStageFilters(mode) {
   const c = globalThis.canvas;
   if (!c) return;
 
-  // Skip InterfaceCanvasGroup VoidFilter fullscreen FBO blit on scenes with zero tokens
-  // (when tokens exist, Token.voidMesh relies on InterfaceCanvasGroup's VoidFilter).
+  // When `patchInterfaceVoidFilter` is active, it dynamically bypasses VoidFilter per frame whenever
+  // zero visible tokens/previews have a voidMesh; avoid statically disabling `ifVoid.enabled` here so
+  // dragging a preview token onto an empty scene activates VoidFilter immediately on that very frame.
   const ifVoid = c.interface?.filters?.find?.(f => f?.constructor?.name === "VoidFilter");
   if (ifVoid && !ifVoid.destroyed) {
+    if (_interfaceVoidPatched) {
+      if (ifVoid._blOrigEnabled !== undefined) {
+        ifVoid.enabled = ifVoid._blOrigEnabled;
+        delete ifVoid._blOrigEnabled;
+      }
+      return;
+    }
     const hasTokens = Boolean(
       (c.tokens?.placeables?.length || 0) > 0
       || (c.tokens?.objects?.children?.length || 0) > 0
+      || (c.tokens?.preview?.children?.length || 0) > 0
       || (c.scene?.tokens?.size || 0) > 0
     );
     const disableVoid = Boolean(PERF_CONFIG.perfEnabled && mode !== "full" && !hasTokens);
@@ -1765,7 +1850,7 @@ const VIDEO_FRAME_WINDOW_MS = 6;
 const VIDEO_UPLOAD_BUDGET_PER_FRAME = 2;
 const VIDEO_CANPLAY_WINDOW_MS = 10;
 const VIDEO_CANPLAY_PER_FRAME = 2;
-const VIDEO_CANPLAY_BUDGET_MS = 3.0;
+const VIDEO_CANPLAY_BUDGET_MS = 2.5;
 const MIN_VISIBLE_VIDEO_TOKEN_PX = 36;
 const MAX_ACTIVE_VIDEO_TOKENS = 6;
 const MAX_ACTIVE_SMALL_VIDEO_TOKENS = 4;
@@ -1858,8 +1943,12 @@ function destroyPoolEntry(entry) {
   if (entry.base && !entry.base.destroyed) {
     try {
       const origDestroy = entry.origBaseDestroy;
-      if (typeof origDestroy === "function") origDestroy.call(entry.base);
-      else entry.base.destroy?.();
+      if (typeof origDestroy === "function") {
+        entry.base.destroy = origDestroy;
+        origDestroy.call(entry.base);
+      } else {
+        entry.base.destroy?.();
+      }
     } catch {}
   }
   entry.holders.clear();
@@ -1926,6 +2015,8 @@ export function pickOrCreateSharedVideoEntry(source, sync, maxPhases = VIDEO_POO
     if (!existing) {
       const fresh = {
         source,
+        src: source?.getAttribute?.("src") || source?.currentSrc || source?.src || "",
+        srcs: new Set(),
         kind,
         phase,
         maxPhases,
@@ -1968,6 +2059,11 @@ function computeSharedPhaseOffset(entry) {
 export async function acquireSharedVideoTexture(source, token, createCopy) {
   const sync = token?.document?.getFlag?.("core", "randomizeVideo") === false;
   const { entry, reused } = pickOrCreateSharedVideoEntry(source, sync);
+  const tokSrc = token?.document?.texture?.src || (token?.document?.ring?.enabled ? token?.document?.ring?.subject?.texture : "");
+  if (tokSrc) {
+    entry.srcs?.add?.(tokSrc);
+    if (!entry.src) entry.src = tokSrc;
+  }
   entry.waiting++;
   entry.emptySince = null;
   if (token) entry.holders.add(token);
@@ -2062,19 +2158,25 @@ export function patchSharedVideoTokenPool() {
       }
       const playing = options?.playing !== false;
       const loop = options?.loop !== false;
-      if (entry.started && playing && loop) {
+      if (!playing) {
+        return wrapped(video, options);
+      }
+      if (entry.started && loop) {
         // Subsequent tokens sharing this already-playing phase must not seek/jump the shared video
         if (options?.volume !== undefined && video.volume !== options.volume) video.volume = options.volume;
-        if (video.paused && !video.ended && !_culledVideos.has(video) && !globalThis.document?.hidden) {
+        const wasCulled = _culledVideos.delete(video);
+        if (wasCulled) scheduleVideoCullingSync(100);
+        if (video.paused && !video.ended && !globalThis.document?.hidden) {
           return Promise.resolve(video.play?.()).catch(() => {});
         }
         return;
       }
-      entry.started = true;
       const nextOpts = { ...options };
-      if (playing && loop) {
+      if (loop) {
         nextOpts.offset = computeSharedPhaseOffset(entry);
       }
+      // Do not mark entry.started while VideoHelper is gesture-locked, so #onFirstGesture re-applies the phase offset.
+      if (!this?.locked) entry.started = true;
       return wrapped(video, nextOpts);
     },
     { type: "MIXED", key: "gpu:videoPoolPlay", perfMode: "FAST" }
@@ -2091,6 +2193,182 @@ export function _resetVideoPoolForTests() {
   _videoPoolDrawingTokens.clear();
   _videoPoolDrawingTiles.clear();
   _videoPoolPatched = false;
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Video Thumbnail LRU Cache + In-Flight Dedup (CombatTracker 20x video tokens)
+// ---------------------------------------------------------------------------
+
+const VIDEO_THUMB_CACHE_MAX = 256;
+const _videoThumbCache = new Map();
+const _videoThumbInFlight = new Map();
+let _videoThumbPatched = false;
+
+function buildVideoThumbKey(src, options) {
+  if (typeof src !== "string" || !src) return null;
+  if (!options || typeof options !== "object") return `${src}|default`;
+  const parts = [src];
+  const keys = Object.keys(options).sort();
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const v = options[k];
+    if (typeof v === "function" || (v && typeof v === "object")) return null;
+    parts.push(`${k}=${String(v)}`);
+  }
+  return parts.join("|");
+}
+
+function findLoadedVideoForSrc(src) {
+  for (const entry of _videoPoolEntries) {
+    const v = entry?.video;
+    if (
+      v &&
+      v.readyState >= 2 &&
+      v.videoWidth > 0 &&
+      v.videoHeight > 0 &&
+      (entry.srcs?.has?.(src) || entry.src === src || entry.source?.getAttribute?.("src") === src || entry.source?.src === src)
+    ) {
+      return v;
+    }
+  }
+  const tokens = globalThis.canvas?.tokens?.placeables;
+  const getVid = globalThis.game?.video?.getVideoSource;
+  if (typeof getVid === "function") {
+    if (tokens?.length) {
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (!tok || tok.destroyed || tok.document?.texture?.src !== src) continue;
+        const v = getVid.call(globalThis.game.video, tok.mesh?.texture);
+        if (v && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) {
+          return v;
+        }
+      }
+    }
+    const tiles = globalThis.canvas?.tiles?.placeables;
+    if (tiles?.length) {
+      for (let i = 0; i < tiles.length; i++) {
+        const tile = tiles[i];
+        if (!tile || tile.destroyed || tile.document?.texture?.src !== src) continue;
+        const v = getVid.call(globalThis.game.video, tile.mesh?.texture);
+        if (v && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) {
+          return v;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function captureVideoElementThumbnail(video, options = {}) {
+  const doc = globalThis.document;
+  if (!doc || typeof doc.createElement !== "function") return null;
+  const vw = Number(video?.videoWidth) || 0;
+  const vh = Number(video?.videoHeight) || 0;
+  if (vw <= 0 || vh <= 0) return null;
+
+  const rawW = Number(options.width);
+  const rawH = Number(options.height);
+  const targetW = Math.max(1, Math.round(Number.isFinite(rawW) && rawW > 0 ? rawW : vw));
+  const targetH = Math.max(1, Math.round(Number.isFinite(rawH) && rawH > 0 ? rawH : vh));
+  const format = typeof options.format === "string" && options.format ? options.format : "image/webp";
+  const quality = Number.isFinite(Number(options.quality)) ? Number(options.quality) : 0.8;
+  const tx = Number(options.tx) || 0;
+  const ty = Number(options.ty) || 0;
+  const center = options.center !== false;
+
+  const canvas = doc.createElement("canvas");
+  canvas.width = targetW;
+  canvas.height = targetH;
+  try {
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    // Exact parity with Foundry v14 ImageHelper.compositeCanvasTexture (cover scale + pre-scale translate)
+    const currentRatio = vw / vh;
+    const targetRatio = targetW / targetH;
+    const s = currentRatio > targetRatio ? (targetH / vh) : (targetW / vw);
+    const dw = vw * s;
+    const dh = vh * s;
+    const dx = center ? (targetW - dw) * 0.5 : (tx * s);
+    const dy = center ? (targetH - dh) * 0.5 : (ty * s);
+    ctx.drawImage(video, dx, dy, dw, dh);
+    const dataUrl = canvas.toDataURL(format, quality);
+    return (typeof dataUrl === "string" && dataUrl.startsWith("data:image/")) ? dataUrl : null;
+  } catch {
+    return null;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+export function patchVideoThumbnailCache() {
+  if (_videoThumbPatched) return true;
+  const ok = wrapPathMethod(
+    "foundry.helpers.media.VideoHelper.prototype.createThumbnail",
+    function (wrapped, src, options = {}) {
+      if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVideoCulling || globalThis.game?.settings?.get?.("core", "noCanvas")) {
+        return wrapped(src, options);
+      }
+      const key = buildVideoThumbKey(src, options);
+      if (!key) return wrapped(src, options);
+
+      const cached = _videoThumbCache.get(key);
+      if (cached !== undefined) {
+        // Refresh LRU order & mirror vanilla VideoHelper#thumbs cache
+        _videoThumbCache.delete(key);
+        _videoThumbCache.set(key, cached);
+        this?.thumbs?.set?.(src, cached);
+        perfStats.videoThumbCacheHits++;
+        return Promise.resolve(cached);
+      }
+
+      const inflight = _videoThumbInFlight.get(key);
+      if (inflight) {
+        perfStats.videoThumbCacheHits++;
+        return inflight.then((result) => {
+          if (typeof result === "string" && result.length > 0) this?.thumbs?.set?.(src, result);
+          return result;
+        });
+      }
+
+      const helper = this;
+      const promise = (async () => {
+        // Fast path: capture a frame directly from an already-decoded <video> element on canvas/pool
+        // (~0.2ms, zero network request, zero duplicate <video> decode, zero loadTexture errors).
+        const loadedVideo = findLoadedVideoForSrc(src);
+        if (loadedVideo) {
+          const fastThumb = captureVideoElementThumbnail(loadedVideo, options);
+          if (fastThumb) return fastThumb;
+        }
+        return await wrapped(src, options);
+      })().then((result) => {
+        _videoThumbInFlight.delete(key);
+        if (typeof result === "string" && result.length > 0) {
+          if (_videoThumbCache.size >= VIDEO_THUMB_CACHE_MAX) {
+            _videoThumbCache.delete(_videoThumbCache.keys().next().value);
+          }
+          _videoThumbCache.set(key, result);
+          helper?.thumbs?.set?.(src, result);
+        }
+        return result;
+      }, (err) => {
+        _videoThumbInFlight.delete(key);
+        throw err;
+      });
+
+      _videoThumbInFlight.set(key, promise);
+      return promise;
+    },
+    { type: "MIXED", key: "gpu:videoThumbnailCache", perfMode: "FAST" }
+  );
+  if (ok) _videoThumbPatched = true;
+  return Boolean(ok);
+}
+
+export function _resetVideoThumbCacheForTests() {
+  _videoThumbCache.clear();
+  _videoThumbInFlight.clear();
+  _videoThumbPatched = false;
 }
 
 /** @type {WeakMap<HTMLVideoElement, { minIntervalMs: number, screenPx: number, protected: boolean }>} */
@@ -2266,14 +2544,53 @@ function isProtectedSceneVideo(src) {
   return false;
 }
 
-function clearDeferredCanPlayQueue() {
+function clearDeferredCanPlayQueue({ preserveUnfinished = false } = {}) {
   if (_canPlayRafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
     globalThis.cancelAnimationFrame(_canPlayRafId);
   }
   _canPlayRafId = null;
+  const remaining = [];
+  let syncFlushed = 0;
   for (let i = 0; i < _deferredCanPlayQueue.length; i++) {
-    const res = _deferredCanPlayQueue[i]?.resource;
-    if (res && !res.destroyed && typeof res._resolve === "function") {
+    const entry = _deferredCanPlayQueue[i];
+    const res = entry?.resource;
+    if (!res || res.destroyed) continue;
+    const src = res.source;
+    const ready = typeof src?.readyState === "number" ? src.readyState >= 2 : true;
+    // Already-valid video resources don't need a synchronous re-upload burst on teardown;
+    // just settle any pending load promise so TextureLoader never hangs.
+    if (res.valid && typeof res._resolve === "function") {
+      try {
+        const resolve = res._resolve;
+        res._resolve = null;
+        res._reject = null;
+        resolve(res);
+      } catch {}
+      continue;
+    }
+    if (preserveUnfinished && ready && syncFlushed >= 1 && typeof globalThis.requestAnimationFrame === "function") {
+      remaining.push(entry);
+      continue;
+    }
+    if (ready && typeof entry.wrapped === "function") {
+      try {
+        _flushingCanPlayQueue = true;
+        entry.wrapped();
+        syncFlushed++;
+        continue;
+      } catch {} finally {
+        _flushingCanPlayQueue = false;
+      }
+    }
+    // Video not yet buffered: re-attach original canplay listeners so cached VideoResource
+    // can still finish initializing if reused on the next scene/level.
+    if (src && typeof src.addEventListener === "function" && typeof res._onCanPlay === "function") {
+      try {
+        src.addEventListener("canplay", res._onCanPlay);
+        src.addEventListener("canplaythrough", res._onCanPlay);
+      } catch {}
+    }
+    if (typeof res._resolve === "function") {
       try {
         const resolve = res._resolve;
         res._resolve = null;
@@ -2284,10 +2601,17 @@ function clearDeferredCanPlayQueue() {
   }
   _deferredCanPlayQueue.length = 0;
   _deferredCanPlaySet.clear();
-  _canPlayBudgetUsed = 0;
+  for (let i = 0; i < remaining.length; i++) {
+    _deferredCanPlayQueue.push(remaining[i]);
+    _deferredCanPlaySet.add(remaining[i].resource);
+  }
+  _canPlayBudgetUsed = syncFlushed;
   _canPlayElapsedMs = 0;
-  _canPlayWindowStart = -Infinity;
+  _canPlayWindowStart = remaining.length ? performance.now() : -Infinity;
   _flushingCanPlayQueue = false;
+  if (remaining.length && typeof globalThis.requestAnimationFrame === "function") {
+    _canPlayRafId = globalThis.requestAnimationFrame(flushDeferredCanPlayQueue);
+  }
 }
 
 function flushDeferredCanPlayQueue() {
@@ -2408,7 +2732,10 @@ function extractVideoSources(obj) {
 }
 
 function isObjectVisibleInViewport(obj, vp, isToken = false) {
-  if (!obj || obj.destroyed || !obj.visible || obj.worldAlpha <= 0 || obj.document?.hidden) {
+  if (!obj || obj.destroyed || !obj.visible || obj.worldAlpha <= 0) {
+    return false;
+  }
+  if (obj.document?.hidden && !globalThis.game?.user?.isGM) {
     return false;
   }
   const isPriorityToken = isToken && (obj.controlled || obj.hover || obj.isPreview);
@@ -2538,6 +2865,17 @@ export function syncVideoTextureCulling(viewportOverride = undefined) {
       for (let j = 0; j < vids.length; j++) {
         const v = vids[j];
         if (protectedVideos.has(v)) continue;
+        // Never pause unmuted audible video tiles/tokens when panning off-screen, to avoid cutting or desyncing audio
+        if (v && v.muted === false && Number(v.volume) > 0) {
+          _videoLodMeta.set(v, { minIntervalMs: 0, screenPx: Infinity, protected: true });
+          if (_culledVideos.delete(v) && v.paused && !v.ended) {
+            try {
+              Promise.resolve(v.play?.()).catch(() => {});
+              perfStats.videoResumed++;
+            } catch {}
+          }
+          continue;
+        }
         const prev = ownership.get(v);
         if (!prev) {
           ownership.set(v, { inView, screenPx, priority: isPriority, distSq, isToken });
@@ -2687,6 +3025,7 @@ export function installGpuPerfEngine() {
     patchVideoResourceUpdates();
     patchVideoCanPlayStagger();
     patchSharedVideoTokenPool();
+    patchVideoThumbnailCache();
     patchSequencerEmptyLayer();
     if (!isPrimePerfActive()) {
       patchDnd5eMapLocationIcons();
@@ -2739,7 +3078,7 @@ export function installGpuPerfEngine() {
     detachWallsBatcher();
     detachCursorCuller();
     restoreCulledVideos();
-    clearDeferredCanPlayQueue();
+    clearDeferredCanPlayQueue({ preserveUnfinished: true });
     pruneSharedVideoPool(true);
     disposeStageFxaaFilter();
   });
