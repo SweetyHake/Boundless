@@ -580,6 +580,23 @@ function patchFogAndOcclusion() {
       perfStats.animPerceptionSkipped++;
       return;
     }
+    if (
+      PERF_CONFIG.perfEnabled &&
+      PERF_CONFIG.perfCpuPerception &&
+      flags?.refreshLighting &&
+      !flags.initializeLightSources &&
+      !flags.refreshLightSources &&
+      !flags.initializeVisionModes &&
+      _animUpdateCtx?.token &&
+      !_animUpdateCtx.token.emitsLight &&
+      !_animUpdateCtx.token.light?.active &&
+      _animUpdateCtx.context?.duration > 0 &&
+      _animUpdateCtx.context?.time > 0 &&
+      _animUpdateCtx.context.time < _animUpdateCtx.context.duration
+    ) {
+      const nextFlags = { ...flags, refreshLighting: false };
+      return wrapped(nextFlags, ...rest);
+    }
     return wrapped(flags, ...rest);
   }, { key: "cpu:occlusionGuard", type: "MIXED", priority: 10, perfMode: "FAST" });
 
@@ -1115,6 +1132,37 @@ function scheduleDeferredRestrictVisFlush(delayMs = 65) {
 
 const OFFSCREEN_VIS_FLUSH_BATCH = 4;
 const OFFSCREEN_VIS_PAN_BATCH = 5;
+const ONSCREEN_MOVING_VIS_IMMEDIATE_CAP = 6;
+const ONSCREEN_MOVING_VIS_RAF_BATCH = 6;
+const _deferredOnScreenVisTokens = new Set();
+let _deferredOnScreenVisRaf = null;
+
+function flushDeferredOnScreenTokenVisibility() {
+  _deferredOnScreenVisRaf = null;
+  if (!_deferredOnScreenVisTokens.size) return 0;
+  if (!globalThis.canvas?.ready) {
+    _deferredOnScreenVisTokens.clear();
+    return 0;
+  }
+  let flushed = 0;
+  for (const t of Array.from(_deferredOnScreenVisTokens)) {
+    _deferredOnScreenVisTokens.delete(t);
+    if (!t || t.destroyed || typeof t.renderFlags?.set !== "function") continue;
+    t.renderFlags.set({ refreshVisibility: true });
+    flushed++;
+    if (flushed >= ONSCREEN_MOVING_VIS_RAF_BATCH) break;
+  }
+  if (_deferredOnScreenVisTokens.size && typeof globalThis.requestAnimationFrame === "function") {
+    _deferredOnScreenVisRaf = globalThis.requestAnimationFrame(flushDeferredOnScreenTokenVisibility);
+  }
+  return flushed;
+}
+
+function scheduleDeferredOnScreenVisFlush() {
+  if (_deferredOnScreenVisRaf !== null) return;
+  if (typeof globalThis.requestAnimationFrame !== "function") return;
+  _deferredOnScreenVisRaf = globalThis.requestAnimationFrame(flushDeferredOnScreenTokenVisibility);
+}
 
 export function flushDeferredOffscreenTokenVisibility(onlyVisibleInViewport = false) {
   if (!_deferredOffscreenVisTokens.size) {
@@ -1250,6 +1298,8 @@ export function pruneUnchangedTokenVisibility() {
   const isTokenMoving = Boolean(_animUpdateCtx) || hasActiveTokenMoveAnimation();
   const offscreenVp = (isTokenMoving || tokens.length >= 24) ? getOffscreenAnimViewportRect(320) : null;
   let deferredOffscreen = 0;
+  let immediateOnScreenVis = 0;
+  let deferredOnScreen = 0;
 
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
@@ -1323,7 +1373,28 @@ export function pruneUnchangedTokenVisibility() {
 
     // vision-5e tracks imprecise detection in `_detectionLevel`/`_detectionFilter` and its `isVisible`
     // getter runs expensive multi-sense raycasts; calling it here would double-pay on state changes.
-    if ("_detectionLevel" in t || "_detectionFilter" in t) continue;
+    if ("_detectionLevel" in t || "_detectionFilter" in t) {
+      if (
+        isTokenMoving &&
+        !t.controlled &&
+        !t.hover &&
+        !t.isPreview &&
+        !t.vision?.active &&
+        !(t.targeted?.size > 0) &&
+        typeof globalThis.requestAnimationFrame === "function"
+      ) {
+        if (immediateOnScreenVis >= ONSCREEN_MOVING_VIS_IMMEDIATE_CAP) {
+          rf.delete("refreshVisibility");
+          detachEmptyRenderFlagsObject(t, rf);
+          _deferredOnScreenVisTokens.add(t);
+          deferredOnScreen++;
+          skipped++;
+        } else {
+          immediateOnScreenVis++;
+        }
+      }
+      continue;
+    }
 
     // Fast path 2: exact diff check — skip full Token._applyRenderFlags + refreshToken hook storm when nothing changed
     const prevVis = t.visible;
@@ -1348,6 +1419,9 @@ export function pruneUnchangedTokenVisibility() {
     perfStats.offscreenVisDeferred += deferredOffscreen;
     scheduleDeferredOffscreenVisFlush(160);
   }
+  if (deferredOnScreen > 0) {
+    scheduleDeferredOnScreenVisFlush();
+  }
   if (skipped > 0) perfStats.visibilityDiffSkipped += skipped;
   return skipped;
 }
@@ -1360,6 +1434,11 @@ function clearAnimFlushTimers() {
     _deferredOffscreenVisTimer = null;
   }
   _deferredOffscreenVisTokens.clear();
+  if (_deferredOnScreenVisRaf !== null && typeof globalThis.cancelAnimationFrame === "function") {
+    globalThis.cancelAnimationFrame(_deferredOnScreenVisRaf);
+    _deferredOnScreenVisRaf = null;
+  }
+  _deferredOnScreenVisTokens.clear();
   _lastOffscreenPanX = NaN;
   _lastOffscreenPanY = NaN;
   _lastOffscreenPanScale = NaN;
@@ -3098,9 +3177,18 @@ const SCOPED_SCENE_RESET_COLLECTIONS = new Set([
   "lights",
   "sounds",
   "notes",
-  "drawings"
+  "drawings",
+  "templates"
 ]);
-/** @type {WeakMap<object, { collection: string, ids: string[], ts: number }>} */
+const SCOPED_SCENE_CREATE_DELETE_COLLECTIONS = new Set([
+  "tokens",
+  "lights",
+  "sounds",
+  "notes",
+  "drawings",
+  "templates"
+]);
+/** @type {WeakMap<object, { collection: string, ids: string[] | null, ts: number }>} */
 const _pendingScopedSceneResets = new WeakMap();
 
 export function runScopedSceneReset(scene, wrapped) {
@@ -3117,10 +3205,12 @@ export function runScopedSceneReset(scene, wrapped) {
   }
   const coll = scene[entry.collection];
   if (!coll || typeof coll.get !== "function") return wrapped();
-  for (let i = 0; i < entry.ids.length; i++) {
-    const doc = coll.get(entry.ids[i]);
-    if (doc && typeof doc._safePrepareData === "function") {
-      doc._safePrepareData();
+  if (entry.ids) {
+    for (let i = 0; i < entry.ids.length; i++) {
+      const doc = coll.get(entry.ids[i]);
+      if (doc && typeof doc._safePrepareData === "function") {
+        doc._safePrepareData();
+      }
     }
   }
   perfStats.sceneResetsScoped++;
@@ -3136,12 +3226,8 @@ export function patchSceneScopedReset() {
   const okDispatch = wrapPathMethod(
     `${basePath}._dispatchDescendantDocumentEvents`,
     function (wrapped, event, collection, args, parent) {
-      if (
-        PERF_CONFIG.perfEnabled &&
-        PERF_CONFIG.perfCpuPerception &&
-        SCOPED_SCENE_RESET_COLLECTIONS.has(collection)
-      ) {
-        if (event === "preUpdate") {
+      if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception) {
+        if (event === "preUpdate" && SCOPED_SCENE_RESET_COLLECTIONS.has(collection)) {
           const updates = Array.isArray(args?.[0]) ? args[0] : null;
           if (updates?.length && updates.length <= 24) {
             const ids = [];
@@ -3153,7 +3239,12 @@ export function patchSceneScopedReset() {
               _pendingScopedSceneResets.set(this, { collection, ids, ts: performance.now() });
             }
           }
-        } else if (event === "onUpdate") {
+        } else if ((event === "preCreate" || event === "preDelete") && SCOPED_SCENE_CREATE_DELETE_COLLECTIONS.has(collection)) {
+          const batch = Array.isArray(args?.[0]) ? args[0] : null;
+          if (batch?.length && batch.length <= 24) {
+            _pendingScopedSceneResets.set(this, { collection, ids: null, ts: performance.now() });
+          }
+        } else if (event === "onUpdate" || event === "onCreate" || event === "onDelete") {
           _pendingScopedSceneResets.delete(this);
         }
       }
@@ -3201,9 +3292,15 @@ export function flushCoalescedControlVision() {
   if (!c?.ready) return;
   const tokens = c.tokens?.placeables;
   if (!tokens?.length) return;
+  const isGM = Boolean(globalThis.game?.user?.isGM);
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (!tok || tok.destroyed) continue;
+    // O(1) fast-skip tokens that neither have an active vision source nor can become one on control change
+    if (!tok.vision) {
+      if (!tok.hasSight) continue;
+      if (isGM && !tok.controlled && !tok.actor?.hasPlayerOwner) continue;
+    }
     if (typeof tok._isVisionSource === "function") {
       const want = Boolean(tok._isVisionSource());
       if (!tok.vision && !want) continue;

@@ -1,5 +1,6 @@
 import { MODULE_ID } from "./utils.mjs";
 import { PERF_CONFIG, perfStats, wrapPathMethod } from "./perf-patcher.mjs";
+import { isTokenHiddenByShowstopper } from "./module-compat.mjs";
 
 /**
  * Boundless Standard Scene Auto-Optimizer (Foundry VTT v14+).
@@ -120,6 +121,35 @@ const restoreStdCull = (obj) => {
   }
 };
 
+// Foundry v14's Token#_refreshVisibility sets `this.mesh.visible = this.visible && this.renderable`.
+// While a token is frustum-culled offscreen (`renderable = false`), any visibility refresh clears
+// `mesh.visible` to `false`; restore it when un-culling unless Foundry or Showstopper hides the token.
+const syncUnculledTokenMeshVisibility = (tok, wasTokCulled) => {
+  if (!wasTokCulled || !tok || tok.destroyed) return;
+  const mesh = tok.mesh;
+  if (mesh && !mesh.destroyed && mesh.visible === false && tok.visible !== false && !isTokenHiddenByShowstopper(tok)) {
+    mesh.visible = true;
+  }
+};
+
+const restoreTokenStdCull = (tok) => {
+  if (!tok || tok.destroyed) return;
+  const wasTokCulled = Boolean(tok._blStdCulled || tok.mesh?._blStdCulled);
+  restoreStdCull(tok.mesh);
+  restoreStdCull(tok);
+  syncUnculledTokenMeshVisibility(tok, wasTokCulled);
+};
+
+const applyTokenStdCull = (tok, inView) => {
+  if (!tok || tok.destroyed) return false;
+  const mesh = tok.mesh;
+  const wasTokCulled = Boolean(tok._blStdCulled || mesh?._blStdCulled);
+  const culledMesh = applyStdCull(mesh, inView);
+  applyStdCull(tok, inView);
+  if (inView) syncUnculledTokenMeshVisibility(tok, wasTokCulled);
+  return culledMesh;
+};
+
 export function restoreAllStandardCulling() {
   const c = globalThis.canvas;
   if (!c) return;
@@ -136,8 +166,7 @@ export function restoreAllStandardCulling() {
   }
   for (const d of c.drawings?.placeables ?? []) restoreStdCull(d.shape);
   for (const tok of c.tokens?.placeables ?? []) {
-    restoreStdCull(tok.mesh);
-    restoreStdCull(tok);
+    restoreTokenStdCull(tok);
   }
   for (const al of c.lighting?.placeables ?? []) restoreStdCull(al.controls ?? al.controlIcon);
   for (const as of c.sounds?.placeables ?? []) restoreStdCull(as.controls ?? as.controlIcon);
@@ -338,8 +367,7 @@ export function updateStandardSceneCulling() {
         (tok.animationContexts?.size > 0) ||
         (tok.targeted?.size > 0)
       ) {
-        restoreStdCull(mesh);
-        restoreStdCull(tok);
+        restoreTokenStdCull(tok);
         continue;
       }
       const w = Number(tok.w ?? tok.bounds?.width ?? 100) || 100;
@@ -349,13 +377,11 @@ export function updateStandardSceneCulling() {
       // Generous pad for 2x Dynamic Token Ring pop-out scale & shader padding
       const pad = Math.max(w, h) * 0.85;
       const inView = rectsIntersect(x0 - pad, y0 - pad, x0 + w + pad, y0 + h + pad, vp);
-      if (applyStdCull(mesh, inView)) culledTokenMeshes++;
-      applyStdCull(tok, inView);
+      if (applyTokenStdCull(tok, inView)) culledTokenMeshes++;
     }
   } else {
     for (let i = 0; i < tokens.length; i++) {
-      restoreStdCull(tokens[i]?.mesh);
-      restoreStdCull(tokens[i]);
+      restoreTokenStdCull(tokens[i]);
     }
   }
 
@@ -1348,7 +1374,11 @@ async function runStaticTexturePrewarmPass(gen, maxBytes) {
     const item = toUpload[i];
     const isLarge = item.w >= 1024 || item.h >= 1024;
     if (isLarge || smallBatch === 0) {
-      await waitIdleSlot(1200, 32);
+      if (typeof globalThis.requestAnimationFrame === "function") {
+        await new Promise((r) => globalThis.requestAnimationFrame(r));
+      } else {
+        await waitIdleSlot(120, 16);
+      }
       if (gen !== _tilePrewarmGen || !isStandardSceneActive() || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
     }
     const bt = item.bt;
@@ -1362,15 +1392,15 @@ async function runStaticTexturePrewarmPass(gen, maxBytes) {
     if (isLarge) {
       smallBatch = 0;
       if (item.w >= 2048 || item.h >= 2048) {
-        await new Promise((r) => setTimeout(r, 24));
+        await new Promise((r) => setTimeout(r, 16));
       }
     } else {
-      smallBatch = (smallBatch + 1) % 4;
+      smallBatch = (smallBatch + 1) % 2;
     }
   }
 }
 
-export function scheduleStandardTileTexturePrewarm(initialDelayMs = 250) {
+export function scheduleStandardTileTexturePrewarm(initialDelayMs = 80) {
   if (_tilePrewarmTimer) { clearTimeout(_tilePrewarmTimer); _tilePrewarmTimer = null; }
   if (_tilePrewarmFollowupTimer) { clearTimeout(_tilePrewarmFollowupTimer); _tilePrewarmFollowupTimer = null; }
   _tilePrewarmGen++;
@@ -1691,8 +1721,7 @@ export function installAutoPerfEngine(controller) {
 
   Hooks.on("controlToken", (tok, controlled) => {
     if (controlled && tok) {
-      restoreStdCull(tok.mesh);
-      restoreStdCull(tok);
+      restoreTokenStdCull(tok);
     }
   });
 

@@ -429,7 +429,7 @@ export function registerBoundlessHooks(controller) {
     controller._updateCameraVelocity(now);
     controller.scheduleCameraSave();
     controller.updatePyramid();
-    controller.scheduleViewportLightSync();
+    controller.scheduleViewportLightSync(180, { debounce: true });
     controller.selectionOverlay?.refresh?.(false);
   });
 

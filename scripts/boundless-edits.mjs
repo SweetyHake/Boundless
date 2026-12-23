@@ -318,22 +318,38 @@ export const editsMethods = {
   },
 
   resolveVirtualTile(levelId, tid, raw, level = null) {
-    const tKey = `t:${tid}`;
+    const rev = this.tileEditsRev || 0;
     const defaultElev = getLevelBaseElevation(level);
-    const levelMap = this.tileEdits.get(levelId);
+    const levelMap = this.tileEdits?.get?.(levelId);
+    let cache = this._resolvedTileCache;
+    if (!cache || this._resolvedTileCacheRev !== rev) {
+      cache = new Map();
+      this._resolvedTileCache = cache;
+      this._resolvedTileCacheRev = rev;
+    }
+    const cacheKey = `${levelId}::${tid}`;
+    const hit = cache.get(cacheKey);
+    if (hit && hit.raw === raw && hit.defaultElev === defaultElev && hit.levelMap === levelMap) {
+      return hit.spec;
+    }
+    const tKey = `t:${tid}`;
+    let spec = null;
     if (levelMap && levelMap.has(tKey)) {
       const ov = levelMap.get(tKey);
-      if (ov === null) return null;
-      const preserved = {};
-      if (raw && typeof raw === "object") {
-        for (const k of ["minZ", "maxZ", "sortLayer", "hoverFade", "surfaceMode", "walkable", "gid", "flags"]) {
-          if (raw[k] !== undefined) preserved[k] = raw[k];
+      if (ov !== null) {
+        const preserved = {};
+        if (raw && typeof raw === "object") {
+          for (const k of ["minZ", "maxZ", "sortLayer", "hoverFade", "surfaceMode", "walkable", "gid", "flags"]) {
+            if (raw[k] !== undefined) preserved[k] = raw[k];
+          }
         }
+        spec = { levelId, tid, tKey, ...preserved, ...ov, elevation: Number.isFinite(ov.elevation) ? ov.elevation : defaultElev };
       }
-      return { levelId, tid, tKey, ...preserved, ...ov, elevation: Number.isFinite(ov.elevation) ? ov.elevation : defaultElev };
+    } else if (raw) {
+      spec = { levelId, tid, tKey, ...raw, elevation: Number.isFinite(raw.elevation) ? raw.elevation : defaultElev };
     }
-    if (!raw) return null;
-    return { levelId, tid, tKey, ...raw, elevation: Number.isFinite(raw.elevation) ? raw.elevation : defaultElev };
+    cache.set(cacheKey, { raw, defaultElev, levelMap, spec });
+    return spec;
   },
 
   setVirtualTileEditLocal(levelId, tKey, value) {

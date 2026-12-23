@@ -1007,6 +1007,11 @@ class MegaWorld1000 {
       this._vpLightSyncTimer = null;
     }
     this._vpLightSyncDueAt = 0;
+    if (this._zoomSettleTimer) {
+      clearTimeout(this._zoomSettleTimer);
+      this._zoomSettleTimer = null;
+    }
+    this._lastRoofOccSyncSig = "";
     this.manifest = null;
     if (this._camSaveTimer !== null) {
       clearTimeout(this._camSaveTimer);
@@ -1030,9 +1035,12 @@ class MegaWorld1000 {
     this._lastPanMs = 0;
     this._camPrevX = null;
     this._camPrevY = null;
+    this._camPrevScale = null;
     this._camPrevMs = 0;
     this._camVelX = 0;
     this._camVelY = 0;
+    this._camZoomVel = 0;
+    this._lastFastZoomMs = 0;
     this._pruneNeeded = false;
     this._lastOccRefreshMs = 0;
     this._showstopperDirty = false;

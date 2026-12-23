@@ -107,18 +107,21 @@ export const lightingMethods = {
     }
   },
 
-  scheduleViewportLightSync(delayMs = 320) {
+  scheduleViewportLightSync(delayMs = 320, { debounce = false } = {}) {
     const safeDelay = Math.max(0, Number(delayMs) || 0);
     const due = performance.now() + safeDelay;
-    if (this._vpLightSyncTimer && (this._vpLightSyncDueAt || 0) <= due) return;
+    if (!debounce && this._vpLightSyncTimer && (this._vpLightSyncDueAt || 0) <= due) return;
     if (this._vpLightSyncTimer) clearTimeout(this._vpLightSyncTimer);
     this._vpLightSyncDueAt = due;
     this._vpLightSyncTimer = setTimeout(() => {
       this._vpLightSyncTimer = null;
       this._vpLightSyncDueAt = 0;
-      if (this.active && !this._mounting) {
-        this.updateSimAndLightBubbles(false);
+      if (!this.active || this._mounting) return;
+      if (safeDelay > 0 && this.isActivelyMoving?.()) {
+        this.scheduleViewportLightSync(90, { debounce: true });
+        return;
       }
+      this.updateSimAndLightBubbles(false);
     }, safeDelay);
   },
 
@@ -669,8 +672,9 @@ export const lightingMethods = {
       let lightsChanged = false;
       let moreVpAnimPending = false;
       // Always time-slice viewport-only animated lights (even on force/levelSwitch) so 18 lights never stall a single frame!
-      const MAX_NEW_VP_PROMOTES_PER_TICK = 2;
-      const VP_PROMOTE_BUDGET_MS = 1.6;
+      const highRefresh = (this._peakObservedFps || 60) > 85 || (globalThis.canvas?.app?.ticker?.maxFPS === 0);
+      const MAX_NEW_VP_PROMOTES_PER_TICK = highRefresh ? 1 : 2;
+      const VP_PROMOTE_BUDGET_MS = highRefresh ? 1.0 : 1.6;
       const tVpStart = performance.now();
       let newVpPromotes = 0;
 
@@ -814,7 +818,7 @@ export const lightingMethods = {
       }
 
       if (moreVpAnimPending && !this._mounting) {
-        this.scheduleViewportLightSync(24);
+        this.scheduleViewportLightSync(this.isActivelyMoving?.() ? 140 : 36, { debounce: Boolean(this.isActivelyMoving?.()) });
       }
     } finally {
       this._updatingBubbles = false;

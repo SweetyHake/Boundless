@@ -164,8 +164,10 @@ export const pyramidMethods = {
     if (!pivot || !Number.isFinite(pivot.x) || !Number.isFinite(pivot.y) || !Number.isFinite(scale) || scale <= 0) {
       this._camVelX = 0;
       this._camVelY = 0;
+      this._camZoomVel = 0;
       this._camPrevX = null;
       this._camPrevY = null;
+      this._camPrevScale = null;
       this._camPrevMs = 0;
       return;
     }
@@ -179,25 +181,58 @@ export const pyramidMethods = {
         const sh = (Number.isFinite(rawSh) && rawSh > 0) ? rawSh : 1000;
         const maxJump = Math.max(sw, sh) / scale * 2.5;
         const dist = Math.hypot(dx, dy);
+        const dtSec = dtMs / 1000;
+        const alpha = Math.min(1, dtSec * 14);
         if (!Number.isFinite(dist) || dist > maxJump) {
           this._camVelX = 0;
           this._camVelY = 0;
         } else {
-          const dtSec = dtMs / 1000;
           const vx = dx / dtSec;
           const vy = dy / dtSec;
-          const alpha = Math.min(1, dtSec * 14);
           this._camVelX = (Number.isFinite(this._camVelX) ? this._camVelX : 0) * (1 - alpha) + vx * alpha;
           this._camVelY = (Number.isFinite(this._camVelY) ? this._camVelY : 0) * (1 - alpha) + vy * alpha;
+        }
+        if (Number.isFinite(this._camPrevScale) && this._camPrevScale > 0) {
+          const zVel = Math.log2(scale / this._camPrevScale) / dtSec;
+          if (Number.isFinite(zVel) && Math.abs(zVel) < 40) {
+            this._camZoomVel = (Number.isFinite(this._camZoomVel) ? this._camZoomVel : 0) * (1 - alpha) + zVel * alpha;
+            if (Math.abs(this._camZoomVel) >= 1.2) {
+              this._lastFastZoomMs = now;
+            }
+          }
         }
       } else if (dtMs >= 250) {
         this._camVelX = 0;
         this._camVelY = 0;
+        this._camZoomVel = 0;
       }
     }
     this._camPrevX = pivot.x;
     this._camPrevY = pivot.y;
+    this._camPrevScale = scale;
     this._camPrevMs = now;
+  },
+
+  isZoomingFast(now = performance.now()) {
+    if (!this._camPrevMs) return false;
+    if ((now - this._camPrevMs) <= 120 && Math.abs(this._camZoomVel || 0) >= 1.2) return true;
+    return Boolean(this._lastFastZoomMs && (now - this._lastFastZoomMs) < 110);
+  },
+
+  _scheduleZoomSettle() {
+    if (this._zoomSettleTimer) return;
+    this._zoomSettleTimer = setTimeout(() => {
+      this._zoomSettleTimer = null;
+      if (!this.active || this._mounting) return;
+      if (this.isZoomingFast()) {
+        this._scheduleZoomSettle();
+        return;
+      }
+      this.updatePyramid();
+      if (this.pendingTileMounts.length > 0 || this.pendingOverlayMounts.length > 0 || this.pendingVirtualTileMounts.length > 0) {
+        this._tilesDirty = true;
+      }
+    }, 90);
   },
 
   _getCameraVelocity(now = performance.now()) {
@@ -993,28 +1028,35 @@ export const pyramidMethods = {
     // Process currently viewed level FIRST so its pyramid tiles & virtual props always jump ahead of hidden lower levels (e.g. basement)
     const orderedLayers = this._getOrderedLevelLayers();
     const sharedVtSeen = orderedLayers.length > 1 ? new Set() : null;
+    const zoomingFast = this.isZoomingFast();
+    if (zoomingFast) this._scheduleZoomSettle();
 
     for (const layer of orderedLayers) {
-      const targetZ = this._computeTargetZ(layer, vp.scale, { hysteresis: true });
+      // During rapid continuous zoom sweeps, hold the currently mounted pyramid LOD and defer
+      // overlay/virtual-tile churn until zoom settles (~90ms) so intermediate LODs never storm the main thread or GPU.
+      const holdLod = zoomingFast && Number.isInteger(layer.lastTargetZ) && layer.lastTargetZ > 0;
+      const targetZ = holdLod ? layer.lastTargetZ : this._computeTargetZ(layer, vp.scale, { hysteresis: true });
       layer.lastTargetZ = targetZ;
       if (targetZ > maxTargetZ) maxTargetZ = targetZ;
 
       // 1. Quadtree Pyramid streaming for this level (background floor + optional foreground walls)
-      if (this._syncPyramidChannel(layer, vp, "bg")) {
-        anyTilesOrOverlaysChanged = true;
-      }
-      if (this._syncPyramidChannel(layer, vp, "fg")) {
-        anyTilesOrOverlaysChanged = true;
-      }
-
-      // 2. Interactive House Overlays (roofs stay mounted at all zoom levels for seamless depth/light & token occlusion; walls show at targetZ >= 6)
-      if (this.syncOverlayMeshes(layer, targetZ, vp)) {
-        anyTilesOrOverlaysChanged = true;
+      if (!holdLod) {
+        if (this._syncPyramidChannel(layer, vp, "bg")) {
+          anyTilesOrOverlaysChanged = true;
+        }
+        if (this._syncPyramidChannel(layer, vp, "fg")) {
+          anyTilesOrOverlaysChanged = true;
+        }
       }
 
-      // 3. Virtual Streamed Tiles (`spec.tiles` + `sectors[sk].t`) for this level
-      if (this.syncVirtualTiles(layer, targetZ, vp, sharedVtSeen)) {
-        anyTilesOrOverlaysChanged = true;
+      // 2. Interactive House Overlays & 3. Virtual Streamed Tiles (deferred while zooming rapidly)
+      if (!holdLod) {
+        if (this.syncOverlayMeshes(layer, targetZ, vp)) {
+          anyTilesOrOverlaysChanged = true;
+        }
+        if (this.syncVirtualTiles(layer, targetZ, vp, sharedVtSeen)) {
+          anyTilesOrOverlaysChanged = true;
+        }
       }
     }
 
@@ -1023,9 +1065,18 @@ export const pyramidMethods = {
     this._syncBaseLayerVisibility(this.getViewportWorldRect(0.0));
     this._syncIndoorLightVisibility();
     if (anyTilesOrOverlaysChanged) {
-      // Sync roof token occlusion immediately in the same frame so zooming in never flashes tokens through unmounted roofs
-      this.syncRoofTokenOcclusion();
-      this._roofTokenOccDirty = false;
+      // `isPointUnderBakedRoof` depends only on layer LOD/roof mount states, overlays, tile edits, and token positions —
+      // never on pure camera pan coordinates. Skip redundant full-token scans when only viewport tiles shifted!
+      let roofOccSig = `${this.activeOverlays.size}|${this.tileEditsRev || 0}`;
+      for (let i = 0; i < orderedLayers.length; i++) {
+        const l = orderedLayers[i];
+        roofOccSig += `|${l.level?.id}:${l.lastTargetZ}:${l._roofsMountedMode ? 1 : 0}:${l._interiorTilesMounted ? 1 : 0}`;
+      }
+      if (this._roofTokenOccDirty || roofOccSig !== this._lastRoofOccSyncSig) {
+        this._lastRoofOccSyncSig = roofOccSig;
+        this.syncRoofTokenOcclusion();
+        this._roofTokenOccDirty = false;
+      }
       if (this.texMgr.needsPrune()) {
         this._pruneNeeded = true;
       }
@@ -1786,19 +1837,32 @@ export const pyramidMethods = {
       return this.texMgr._estimateBytes(tex);
     };
     const tFrameStart = performance.now();
-    const stepBudgetMs = isMoving ? 1.1 : 3.0;
+    const curFps = Number(globalThis.canvas?.app?.ticker?.FPS) || 60;
+    if (curFps > (this._peakObservedFps || 0)) this._peakObservedFps = curFps;
+    const highRefresh = (this._peakObservedFps || 60) > 85 || (globalThis.canvas?.app?.ticker?.maxFPS === 0);
+    const stepBudgetMs = isMoving ? 0.65 : (highRefresh ? 1.5 : 3.0);
     const HEAVY_UPLOAD_BYTES = 2 * 1024 * 1024;
-    const gpuUploadBudget = isMoving ? (5 * 1024 * 1024) : Math.min(9 * 1024 * 1024, MAX_GPU_UPLOAD_BYTES_PER_FRAME);
-    const maxHeavyUploads = isMoving ? 1 : 2;
-    const maxSmallUploads = isMoving ? 3 : 14;
+    const gpuUploadBudget = isMoving
+      ? (2.5 * 1024 * 1024)
+      : Math.min(highRefresh ? (4.5 * 1024 * 1024) : (9 * 1024 * 1024), MAX_GPU_UPLOAD_BYTES_PER_FRAME);
+    const maxHeavyUploads = isMoving ? 1 : (highRefresh ? 1 : 2);
+    const maxSmallUploads = isMoving ? 1 : (highRefresh ? 4 : 14);
     let frameGpuUploadBytes = 0;
     let frameHeavyUploads = 0;
     let frameSmallUploads = 0;
 
+    const MOVING_HEAVY_UPLOAD_COOLDOWN_MS = 28;
+    const zoomingFast = isMoving && this.isZoomingFast?.(tFrameStart);
+    if (zoomingFast) {
+      this._scheduleZoomSettle?.();
+      this._tilesDirty = true;
+      return;
+    }
     const canUploadFresh = (estBytes) => {
       if (estBytes <= 0) return true;
       if (estBytes > HEAVY_UPLOAD_BYTES) {
         if (frameHeavyUploads >= maxHeavyUploads) return false;
+        if (isMoving && (tFrameStart - (this._lastHeavyGpuUploadMs || 0)) < MOVING_HEAVY_UPLOAD_COOLDOWN_MS) return false;
       } else if (frameSmallUploads >= maxSmallUploads) {
         return false;
       }
@@ -1808,8 +1872,12 @@ export const pyramidMethods = {
     const recordFreshUpload = (estBytes) => {
       if (estBytes <= 0) return;
       frameGpuUploadBytes += estBytes;
-      if (estBytes > HEAVY_UPLOAD_BYTES) frameHeavyUploads++;
-      else frameSmallUploads++;
+      if (estBytes > HEAVY_UPLOAD_BYTES) {
+        frameHeavyUploads++;
+        this._lastHeavyGpuUploadMs = tFrameStart;
+      } else {
+        frameSmallUploads++;
+      }
     };
     const bindTextureNow = (tex) => {
       const bt = tex?.baseTexture;
@@ -1822,8 +1890,8 @@ export const pyramidMethods = {
     // Allow mounting up to 32 already-GPU-resident tiles per frame (~0.02ms each from pool) so cached LOD
     // transitions swap atomically in 1 frame instead of tearing across 3 frames, while still capping fresh uploads.
     if (this.pendingTileMounts.length > 0) {
-      const maxCachedMounts = isMoving ? 32 : 48;
-      const maxFreshMounts = isMoving ? 6 : 16;
+      const maxCachedMounts = isMoving ? 24 : 48;
+      const maxFreshMounts = isMoving ? 1 : (highRefresh ? 4 : 16);
       let mounted = 0;
       let freshMounted = 0;
       while (this.pendingTileMounts.length > 0 && mounted < maxCachedMounts) {
@@ -1857,8 +1925,8 @@ export const pyramidMethods = {
         }
       }
       if (this.pendingTileMounts.length > 0) this._tilesDirty = true;
-      // Avoid stacking overlay/virtual-tile mounts on the same moving frame as a heavy 1024x1024 GPU upload
-      if (isMoving && frameHeavyUploads > 0) {
+      // Avoid stacking overlay/virtual-tile mounts on the same moving frame as any fresh GPU upload
+      if (isMoving && (frameHeavyUploads > 0 || frameGpuUploadBytes > 0)) {
         if (this.pendingOverlayMounts.length > 0 || this.pendingVirtualTileMounts.length > 0) {
           this._tilesDirty = true;
         }
@@ -1909,7 +1977,7 @@ export const pyramidMethods = {
 
     // 3. Frame-budgeted virtual tile mounting
     if (this.pendingVirtualTileMounts.length > 0 && (performance.now() - tFrameStart) < stepBudgetMs) {
-      const maxVtMounts = isMoving ? 6 : 32;
+      const maxVtMounts = isMoving ? (zoomingFast ? 1 : 2) : 32;
       let mountedVt = 0;
       let anyVtLight = false;
       let anyVtOcc = false;

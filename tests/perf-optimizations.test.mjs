@@ -4247,11 +4247,15 @@ test("createLazyHiddenTabsController skips hidden ActorSheet tabs on re-renders,
   });
 
   const makeSection = (active, isTab = true) => {
-    let cleared = 0;
+    const inp = { disabled: false, dataset: {} };
     return {
-      get cleared() { return cleared; },
+      input: inp,
       classList: { contains: (c) => (c === "tab" && isTab) || (c === "active" && active) },
-      replaceChildren() { cleared++; }
+      querySelectorAll(sel) {
+        if (sel.includes("input")) return [inp];
+        if (sel.includes("data-bl-stale-disabled")) return inp.dataset.blStaleDisabled ? [inp] : [];
+        return [];
+      }
     };
   };
 
@@ -4286,23 +4290,265 @@ test("createLazyHiddenTabsController skips hidden ActorSheet tabs on re-renders,
   assert.equal(ctrl.filterRenderParts(sheet, firstOpts, false), 0);
   assert.deepEqual(firstOpts.parts, ["header", "sidebar", "details", "spells", "inventory"]);
 
-  // 2. Subsequent re-render (e.g. HP edit on details tab) skips hidden .tab sections and keeps non-.tab sections untouched
+  // 2. Subsequent re-render (e.g. non-HP edit on details tab) skips hidden .tab sections, disables stale inputs, keeps DOM intact
   const reOpts = { isFirstRender: false, parts: ["header", "sidebar", "details", "spells", "inventory", "alwaysVisible"] };
   assert.equal(ctrl.filterRenderParts(sheet, reOpts, false), 2);
   assert.deepEqual(reOpts.parts, ["header", "sidebar", "details", "alwaysVisible"]);
   assert.equal(deferredCount, 2);
-  assert.equal(sections.spells.cleared, 1);
-  assert.equal(sections.inventory.cleared, 1);
-  assert.equal(sections.details.cleared, 0);
-  assert.equal(sections.alwaysVisible.cleared, 0, "non-.tab sections are never cleared or deferred");
+  assert.equal(sections.spells.input.disabled, true);
+  assert.equal(sections.inventory.input.disabled, true);
+  assert.equal(sections.details.input.disabled, false);
+  assert.equal(sections.alwaysVisible.input.disabled, false, "non-.tab sections are never disabled or deferred");
   assert.equal(ctrl.hasDirtyTab(sheet, "spells"), true);
 
-  // 3. Switching to hidden dirty tab triggers targeted { parts: ["spells"] } render
+  // 3. Switching to hidden dirty tab restores stale-disabled inputs immediately AND triggers targeted render
   assert.equal(ctrl.onTabChanged(sheet, "spells", "primary"), true);
+  assert.equal(sections.spells.input.disabled, false, "switching to dirty tab immediately restores disabled inputs even if a module preserves DOM");
   assert.deepEqual(renderCalls, [{ parts: ["spells"] }]);
   assert.equal(ctrl.hasDirtyTab(sheet, "spells"), false);
   // Explicit caller parts render is never filtered out
   const explicitOpts = { isFirstRender: false, parts: ["spells"] };
   assert.equal(ctrl.filterRenderParts(sheet, explicitOpts, true), 0);
   assert.deepEqual(explicitOpts.parts, ["spells"]);
+
+  // 4. HP-only updateActor skips hidden HP-independent tabs WITHOUT disabling or dirtying them
+  sections.spells.input.disabled = false;
+  delete sections.spells.input.dataset.blStaleDisabled;
+  const hpOpts = {
+    isFirstRender: false,
+    renderContext: "updateActor",
+    renderData: { _id: "a1", system: { attributes: { hp: { value: 30 } } } },
+    parts: ["header", "sidebar", "details", "spells", "inventory"]
+  };
+  assert.equal(ctrl.filterRenderParts(sheet, hpOpts, false), 2);
+  assert.deepEqual(hpOpts.parts, ["header", "sidebar", "details"]);
+  assert.equal(sections.spells.input.disabled, false, "HP-only update preserves active spells inputs");
+  assert.equal(ctrl.hasDirtyTab(sheet, "spells"), false, "spells tab stays clean so switching to it is instant");
+});
+
+test("patchVideoCanPlayStagger does not reset budget mid-frame after a slow (>10ms) video upload", async () => {
+  const { patchVideoCanPlayStagger, _resetVideoBudgetStateForTests } = await import("../scripts/perf-gpu.mjs");
+  const { PERF_CONFIG, unregisterWrapper } = await import("../scripts/perf-patcher.mjs");
+  const prevPixi = globalThis.PIXI;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevVid = PERF_CONFIG.perfVideoCulling;
+  const prevPerfNow = performance.now;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfVideoCulling = true;
+  _resetVideoBudgetStateForTests();
+  try {
+    let fakeNow = 1000;
+    performance.now = () => fakeNow;
+    const rafQueue = [];
+    globalThis.requestAnimationFrame = (cb) => { rafQueue.push(cb); return rafQueue.length; };
+    globalThis.cancelAnimationFrame = () => {};
+    let ran = 0;
+    class SlowVideoResource {
+      constructor(id) {
+        this.id = id;
+        this.destroyed = false;
+        this.source = { removeEventListener() {} };
+      }
+      _onCanPlay() {
+        ran++;
+        // Simulate a 15ms cold WebGL video texture upload (exceeds 10ms window!)
+        fakeNow += 15;
+      }
+    }
+    globalThis.PIXI = { VideoResource: SlowVideoResource };
+    globalThis.libWrapper = {
+      register(_mod, target, fn) {
+        const parts = target.split(".");
+        const prop = parts.pop();
+        let owner = globalThis;
+        for (const p of parts) owner = owner[p];
+        const orig = owner[prop];
+        owner[prop] = function (...args) {
+          return fn.call(this, (...a) => orig.apply(this, a), ...args);
+        };
+      },
+      unregister() {}
+    };
+
+    assert.equal(patchVideoCanPlayStagger(), true);
+    const list = Array.from({ length: 4 }, (_, i) => new SlowVideoResource(i));
+    for (const r of list) r._onCanPlay();
+
+    // Only the FIRST slow upload may run synchronously; remaining 3 must queue to rAF!
+    assert.equal(ran, 1, "slow >10ms upload must never reset budget and let remaining burst run synchronously");
+    assert.equal(rafQueue.length, 1);
+
+    // Each rAF flush must also obey the 3ms time budget (1 slow video per rAF)
+    rafQueue.shift()();
+    assert.equal(ran, 2);
+    assert.equal(rafQueue.length, 1);
+    rafQueue.shift()();
+    assert.equal(ran, 3);
+    rafQueue.shift()();
+    assert.equal(ran, 4);
+    assert.equal(rafQueue.length, 0);
+  } finally {
+    performance.now = prevPerfNow;
+    _resetVideoBudgetStateForTests();
+    unregisterWrapper("gpu:videoCanPlayStagger");
+    globalThis.PIXI = prevPixi;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfVideoCulling = prevVid;
+  }
+});
+
+test("pyramidMethods.isZoomingFast tracks octave zoom velocity with hysteresis and ignores single wheel clicks", async () => {
+  const { pyramidMethods } = await import("../scripts/boundless-pyramid.mjs");
+  const prevCanvas = globalThis.canvas;
+  try {
+    const stage = { pivot: { x: 1000, y: 1000 }, scale: { x: 1.0 } };
+    globalThis.canvas = { stage, screenDimensions: [1920, 1080] };
+    const ctx = {
+      _camPrevX: null, _camPrevY: null, _camPrevScale: null, _camPrevMs: 0,
+      _camVelX: 0, _camVelY: 0, _camZoomVel: 0, _lastFastZoomMs: 0,
+      _updateCameraVelocity: pyramidMethods._updateCameraVelocity,
+      isZoomingFast: pyramidMethods.isZoomingFast
+    };
+
+    // Baseline frame
+    ctx._updateCameraVelocity(1000);
+    assert.equal(ctx.isZoomingFast(1000), false);
+
+    // Single slow wheel click (1.15x over 100ms -> ~2.0 oct/s raw, alpha=1 -> check gentle 1.05x over 100ms)
+    stage.scale.x = 1.04;
+    ctx._updateCameraVelocity(1100);
+    assert.equal(ctx.isZoomingFast(1100), false, "gentle zoom step must not trigger fast-zoom hold");
+
+    // Rapid continuous zoom sweep (1.04 -> 1.8 over 60ms across 4 frames)
+    for (let i = 1; i <= 4; i++) {
+      stage.scale.x = 1.04 * Math.pow(1.16, i);
+      ctx._updateCameraVelocity(1100 + i * 15);
+    }
+    assert.equal(ctx.isZoomingFast(1165), true, "continuous fast zoom sweep activates LOD hold");
+    // Hysteresis keeps fast-zoom active across brief reversal (<110ms)
+    assert.equal(ctx.isZoomingFast(1240), true, "hysteresis prevents thrashing at reversal apex");
+    // Settles cleanly after >120ms without fast zoom
+    assert.equal(ctx.isZoomingFast(1350), false, "fast-zoom hold releases promptly after zoom stops");
+  } finally {
+    globalThis.canvas = prevCanvas;
+  }
+});
+
+test("editsMethods.resolveVirtualTile caches resolved specs per tileEditsRev and invalidates on edits", async () => {
+  const { editsMethods } = await import("../scripts/boundless-edits.mjs");
+  const ctx = {
+    tileEdits: new Map(),
+    tileEditsRev: 1,
+    _resolvedTileCache: null,
+    _resolvedTileCacheRev: -1,
+    resolveVirtualTile: editsMethods.resolveVirtualTile
+  };
+  const level = { id: "lvl1", elevation: { bottom: 0, top: 10 } };
+  const raw = { src: "a.webp", x: 100, y: 200, w: 300, h: 400 };
+
+  const r1 = ctx.resolveVirtualTile("lvl1", 0, raw, level);
+  const r2 = ctx.resolveVirtualTile("lvl1", 0, raw, level);
+  assert.equal(r1, r2, "repeated calls at the same tileEditsRev return cached object reference");
+  assert.equal(r1.x, 100);
+
+  // Applying a tile edit increments tileEditsRev and invalidates cache
+  ctx.tileEdits.set("lvl1", new Map([["t:0", { x: 555 }]]));
+  ctx.tileEditsRev = 2;
+  const r3 = ctx.resolveVirtualTile("lvl1", 0, raw, level);
+  assert.notEqual(r3, r1);
+  assert.equal(r3.x, 555);
+});
+
+test("updateStandardSceneCulling restores token mesh.visible cleared by Foundry v14 _refreshVisibility while offscreen", async () => {
+  const { updateStandardSceneCulling, restoreAllStandardCulling } = await import("../scripts/perf-auto.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const prevCanvas = globalThis.canvas;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCull = PERF_CONFIG.perfAutoCulling;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfAutoCulling = true;
+  try {
+    const makeTok = (x, y, { visible = true, ssHide = false } = {}) => ({
+      x, y, w: 100, h: 100,
+      visible,
+      renderable: true,
+      destroyed: false,
+      controlled: false, hover: false, isPreview: false,
+      _ssHideMesh: ssHide,
+      document: { x, y },
+      mesh: { visible: visible && !ssHide, renderable: true, destroyed: false }
+    });
+    const tIn = makeTok(200, 200);
+    const tOutVisible = makeTok(5000, 5000);
+    const tOutHiddenByFog = makeTok(5200, 5200, { visible: false });
+    const tOutHiddenBySS = makeTok(5400, 5400, { visible: true, ssHide: true });
+
+    const stage = {
+      pivot: { x: 200, y: 200 },
+      scale: { x: 1, y: 1 },
+      worldTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 }
+    };
+    globalThis.canvas = {
+      ready: true,
+      scene: { id: "s1", flags: {} },
+      level: { id: "l1", flags: {} },
+      stage,
+      app: { renderer: { screen: { width: 1000, height: 800 } } },
+      tiles: { placeables: [] },
+      drawings: { placeables: [] },
+      tokens: { placeables: [tIn, tOutVisible, tOutHiddenByFog, tOutHiddenBySS] },
+      lighting: { placeables: [] },
+      sounds: { placeables: [] },
+      notes: { placeables: [] },
+      walls: { placeables: [] },
+      controls: { doors: { children: [] } },
+      effects: { lightSources: [], darknessSources: [] }
+    };
+
+    // 1. Zoomed into corner: offscreen tokens get culled (renderable = false)
+    updateStandardSceneCulling();
+    assert.equal(tIn.renderable, true);
+    assert.equal(tOutVisible.renderable, false);
+    assert.equal(tOutVisible.mesh.renderable, false);
+
+    // 2. Simulate Foundry v14 Token#_refreshVisibility() running while tokens are offscreen
+    for (const tok of globalThis.canvas.tokens.placeables) {
+      tok.mesh.visible = tok.visible && tok.renderable && !tok._ssHideMesh;
+    }
+    assert.equal(tOutVisible.mesh.visible, false, "Foundry clears mesh.visible while offscreen");
+
+    // 3. Zoom out so all tokens are inside viewport again
+    stage.scale = { x: 0.1, y: 0.1 };
+    stage.worldTransform = { a: 0.1, b: 0, c: 0, d: 0.1, tx: 0, ty: 0 };
+    updateStandardSceneCulling();
+
+    assert.equal(tOutVisible.renderable, true);
+    assert.equal(tOutVisible.mesh.renderable, true);
+    assert.equal(tOutVisible.mesh.visible, true, "visible offscreen token mesh.visible is restored on zoom-out");
+    assert.equal(tOutHiddenByFog.mesh.visible, false, "fog/hidden token stays mesh.visible=false");
+    assert.equal(tOutHiddenBySS.mesh.visible, false, "Showstopper-concealed token stays mesh.visible=false");
+
+    // 4. Also verify restoreAllStandardCulling restores mesh.visible when culling is turned off
+    stage.scale = { x: 1, y: 1 };
+    stage.worldTransform = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+    updateStandardSceneCulling();
+    tOutVisible.mesh.visible = tOutVisible.visible && tOutVisible.renderable;
+    assert.equal(tOutVisible.mesh.visible, false);
+    restoreAllStandardCulling();
+    assert.equal(tOutVisible.renderable, true);
+    assert.equal(tOutVisible.mesh.visible, true, "restoreAllStandardCulling also restores mesh.visible");
+    assert.equal(tOutHiddenByFog.mesh.visible, false);
+    assert.equal(tOutHiddenBySS.mesh.visible, false);
+  } finally {
+    restoreAllStandardCulling();
+    globalThis.canvas = prevCanvas;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfAutoCulling = prevCull;
+  }
 });

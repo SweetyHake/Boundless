@@ -567,7 +567,8 @@ export const overlayMethods = {
       this._retireSuppressedIndoorDynamicLights?.();
     }
     if (this.lightBatch.hideIndoorLights !== prevHidden || this.lightBatch.useBakedRoofMask !== prevBaked) {
-      this.scheduleViewportLightSync(this.isActivelyMoving() ? 35 : 0);
+      const moving = this.isActivelyMoving();
+      this.scheduleViewportLightSync(moving ? 120 : 0, { debounce: moving });
     }
   },
 
@@ -890,15 +891,15 @@ export const overlayMethods = {
     const effectiveZ = Math.max(targetZ, showInterior ? (layer.zOffset + 5) : 0);
 
     const isMoving = this.isActivelyMoving();
-    // Quantize the predictive prefetch box using a STABLE screen-derived cell size (independent of velocity lookahead width)
-    // so tileKey stays cached during smooth panning instead of thrashing every frame.
+    // Quantize the predictive prefetch box to power-of-two world cells so zoom sweeps don't invalidate
+    // tileKey on every single frame (changes only once per octave instead of every 1% scale step).
     const sw = globalThis.canvas?.app?.renderer?.screen?.width || 1920;
     const sh = globalThis.canvas?.app?.renderer?.screen?.height || 1080;
     const safeScale = Math.max(0.01, vp.scale || 1);
-    const vpCellW = Math.max(384, Math.round((sw / safeScale) * 0.35));
-    const vpCellH = Math.max(384, Math.round((sh / safeScale) * 0.35));
+    const vpCellW = 1 << Math.ceil(Math.log2(Math.max(512, (sw / safeScale) * 0.45)));
+    const vpCellH = 1 << Math.ceil(Math.log2(Math.max(512, (sh / safeScale) * 0.45)));
     const moveBucket = isMoving
-      ? `_m_${Math.floor(vp.x0 / vpCellW)}_${Math.floor(vp.y0 / vpCellH)}_${Math.floor(vp.x1 / vpCellW)}_${Math.floor(vp.y1 / vpCellH)}`
+      ? `_m_${vpCellW}_${Math.floor(vp.x0 / vpCellW)}_${Math.floor(vp.y0 / vpCellH)}_${Math.floor(vp.x1 / vpCellW)}_${Math.floor(vp.y1 / vpCellH)}`
       : "_s";
     let sharedDedupHash = 0;
     if (sharedVtSeen && sharedVtSeen.size > 0) {
@@ -1229,10 +1230,18 @@ export const overlayMethods = {
           for (const _ in spec.overlays) { hasOv = true; break; }
         }
         layer._hasRoofOverlays = hasOv;
-        let hasMinZ = Boolean(this.tileEdits?.get?.(layerId)?.size);
-        if (!hasMinZ && spec.tiles?.length) {
+        let hasMinZ = false;
+        if (spec.tiles?.length) {
           for (let ti = 0; ti < spec.tiles.length; ti++) {
             if (spec.tiles[ti]?.minZ !== undefined) { hasMinZ = true; break; }
+          }
+        }
+        if (!hasMinZ) {
+          const editsMap = this.tileEdits?.get?.(layerId);
+          if (editsMap?.size) {
+            for (const ov of editsMap.values()) {
+              if (ov && ov.minZ !== undefined) { hasMinZ = true; break; }
+            }
           }
         }
         layer._hasMinZTiles = hasMinZ;
@@ -1277,7 +1286,8 @@ export const overlayMethods = {
           Math.min(simGrid - 1, sx + 1), Math.min(simGrid - 1, sy + 1)
         );
         const curTargetZ = layer.lastTargetZ ?? 0;
-        const hasTileEditsOnLevel = Boolean(this.tileEdits?.get?.(layerId)?.size);
+        const levelEditsMap = this.tileEdits?.get?.(layerId);
+        const hasTileEditsOnLevel = Boolean(levelEditsMap?.size);
         const defaultLvlElev = getLevelBaseElevation(level);
         const checkUpperOcc = !level.isView && !layer.isUpper;
         for (const tid of candidateTids) {
@@ -1287,6 +1297,8 @@ export const overlayMethods = {
             const rawElev = Number.isFinite(rawTile.elevation) ? rawTile.elevation : defaultLvlElev;
             if (rawTile.minZ === undefined || rawTile.hidden || (rawTile.alpha ?? 1) < 0.35 || rawElev <= tokElev) continue;
             if (rawTile.maxZ !== undefined && curTargetZ > rawTile.maxZ) continue;
+          } else if (rawTile.minZ === undefined && levelEditsMap.get(`t:${tid}`)?.minZ === undefined) {
+            continue;
           }
           const tSpec = this.resolveVirtualTile(layerId, tid, rawTile, level);
           if (!tSpec || tSpec.hidden || (tSpec.alpha ?? 1) < 0.35 || (tSpec.elevation ?? 0) <= tokElev) continue;

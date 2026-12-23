@@ -378,6 +378,61 @@ const _widgetMerger = createSheetRenderMerger({
   onMerged: () => { perfStats.uiWidgetRendersMerged++; }
 });
 
+const HP_INDEPENDENT_TABS = new Set([
+  "spells",
+  "inventory",
+  "features",
+  "effects",
+  "biography",
+  "bastion",
+  "renown",
+  "specialTraits"
+]);
+
+export function isHpOnlyActorRender(options) {
+  if (!options || options.renderContext !== "updateActor") return false;
+  const data = options.renderData;
+  if (!data || typeof data !== "object") return false;
+  let hasSystem = false;
+  for (const k of Object.keys(data)) {
+    if (k === "_id" || k === "_stats") continue;
+    if (k === "system") { hasSystem = true; continue; }
+    return false;
+  }
+  if (!hasSystem || !data.system || typeof data.system !== "object") return false;
+  const sysKeys = Object.keys(data.system);
+  if (sysKeys.length !== 1 || sysKeys[0] !== "attributes") return false;
+  const attrs = data.system.attributes;
+  if (!attrs || typeof attrs !== "object") return false;
+  const attrKeys = Object.keys(attrs);
+  return attrKeys.length === 1 && attrKeys[0] === "hp";
+}
+
+function disableStaleSectionInputs(section) {
+  const inputs = section?.querySelectorAll?.("input, select, textarea");
+  if (!inputs?.length) return 0;
+  let disabled = 0;
+  for (let i = 0; i < inputs.length; i++) {
+    const el = inputs[i];
+    if (!el || el.disabled) continue;
+    el.disabled = true;
+    el.dataset.blStaleDisabled = "1";
+    disabled++;
+  }
+  return disabled;
+}
+
+function restoreStaleSectionInputs(section) {
+  const inputs = section?.querySelectorAll?.("[data-bl-stale-disabled]");
+  if (!inputs?.length) return;
+  for (let i = 0; i < inputs.length; i++) {
+    const el = inputs[i];
+    if (!el) continue;
+    el.disabled = false;
+    delete el.dataset.blStaleDisabled;
+  }
+}
+
 export function createLazyHiddenTabsController({
   isEnabled = () => Boolean(PERF_CONFIG.perfEnabled && PERF_CONFIG.perfSheetRenderMerge),
   onDeferred = () => { perfStats.sheetHiddenTabsDeferred++; }
@@ -430,6 +485,13 @@ export function createLazyHiddenTabsController({
             activeSheets.delete(sheet);
           }
         }
+        for (let i = 0; i < options.parts.length; i++) {
+          const p = options.parts[i];
+          if (/^[A-Za-z0-9_-]+$/.test(p)) {
+            const sec = sheet.element.querySelector?.(`[data-application-part="${p}"]`);
+            if (sec) restoreStaleSectionInputs(sec);
+          }
+        }
         return 0;
       }
 
@@ -437,7 +499,14 @@ export function createLazyHiddenTabsController({
       const activeTab = sheet.tabGroups?.primary;
       if (!tabIds || !activeTab || !tabIds.has(activeTab)) return 0;
 
+      // Always ensure the currently visible active tab has no lingering stale-disabled inputs
+      if (/^[A-Za-z0-9_-]+$/.test(activeTab)) {
+        const activeSec = sheet.element.querySelector?.(`[data-application-part="${activeTab}"]`);
+        if (activeSec) restoreStaleSectionInputs(activeSec);
+      }
+
       let dirty = dirtyBySheet.get(sheet);
+      const hpOnly = isHpOnlyActorRender(options);
       const nextParts = [];
       let deferred = 0;
 
@@ -450,9 +519,17 @@ export function createLazyHiddenTabsController({
         }
         const section = sheet.element.querySelector?.(`[data-application-part="${partId}"]`);
         if (section && section.classList?.contains?.("tab") && !section.classList?.contains?.("active")) {
-          // Clear stale hidden inputs so FormDataExtended cannot submit outdated values from a skipped tab.
-          if (typeof section.replaceChildren === "function") section.replaceChildren();
-          else section.innerHTML = "";
+          // If only HP changed and this hidden tab does not display HP, keep its intact DOM clean
+          // so switching to it later is instant (0ms) instead of rebuilding 5000+ DOM nodes.
+          if (hpOnly && HP_INDEPENDENT_TABS.has(partId) && !dirty?.has(partId)) {
+            deferred++;
+            onDeferred(partId, sheet);
+            continue;
+          }
+          // Disable inputs inside the skipped hidden tab WITHOUT removing its DOM structure:
+          // FormDataExtended ignores disabled controls (no stale-value overwrite), while sheet
+          // `_onRender` hooks (e.g. dnd5e `_renderAttunement`, Gridventory) still find expected nodes.
+          disableStaleSectionInputs(section);
           if (!dirty) {
             dirty = new Set();
             dirtyBySheet.set(sheet, dirty);
@@ -477,6 +554,10 @@ export function createLazyHiddenTabsController({
 
     onTabChanged(sheet, tab, group) {
       if (!sheet || !tab || (group && group !== "primary")) return false;
+      if (/^[A-Za-z0-9_-]+$/.test(tab)) {
+        const sec = sheet.element?.querySelector?.(`[data-application-part="${tab}"]`);
+        if (sec) restoreStaleSectionInputs(sec);
+      }
       const dirty = dirtyBySheet.get(sheet);
       if (!dirty?.has(tab)) return false;
       dirty.delete(tab);
@@ -508,6 +589,10 @@ export function createLazyHiddenTabsController({
         dirtyBySheet.delete(sheet);
         activeSheets.delete(sheet);
         if (!dirty?.size || !sheet.rendered) continue;
+        for (const tabId of dirty) {
+          const sec = sheet.element?.querySelector?.(`[data-application-part="${tabId}"]`);
+          if (sec) restoreStaleSectionInputs(sec);
+        }
         try {
           sheet.render({ parts: Array.from(dirty) });
         } catch {}

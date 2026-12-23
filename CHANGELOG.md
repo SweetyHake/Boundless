@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.3
+
+- Fix off-screen tokens staying invisible on zoom-out or scene return when Foundry v14 `Token#_refreshVisibility` clears `mesh.visible` while culled (`renderable = false`), safely preserving fog/hidden and Showstopper `_ssHideMesh` states
+- Fix `BaseActorSheet` lazy hidden-tab optimization crashing `_renderAttunement` and leaving stale disabled inputs on `inventory` / `spells` tabs by preserving hidden tab DOM, skipping HP-independent tabs cleanly on HP-only updates, and restoring inputs on tab switch
+- Fix bursty `PIXI.VideoResource#_onCanPlay` stagger resetting its per-frame budget after a slow (> 10 ms) cold video upload
+- Optimize high-refresh (144 Hz) streaming and zooming on large multi-level / 200 PPI maps: fast-zoom LOD hold with velocity hysteresis, debounced viewport light sync with tighter animated-light promotion slices, cached `resolveVirtualTile` lookups, power-of-two virtual-tile prefetch bucketing, and skipped redundant `syncRoofTokenOcclusion` scans during pure camera pans
+- Reduce CPU overhead during active movement and combat: time-sliced `rAF` chunking for stationary `vision-5e` tokens, extended scoped `Scene#reset()` coverage for `templates` and `preCreate`/`preDelete`, O(1) fast-skip for non-vision tokens in coalesced control vision, skipped redundant `refreshLighting` for non-light-emitting moving tokens, and `fastSig` caching in `applyLightingRenderScale`
+
 ## 1.4.2
 
 - Collapse triple `Actor#prepareData` calls during unlinked token updates (`ActorDelta#updateSource` / `#updateSyntheticActor`) into a single final preparation pass, cutting AoE damage CPU time by ~4x

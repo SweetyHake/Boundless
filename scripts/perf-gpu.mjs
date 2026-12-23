@@ -1477,7 +1477,10 @@ function syncRenderTextureHiDpiCap(rt, capToOne, ownerMask = null) {
   }
 }
 
-export function applyLightingRenderScale() {
+let _lastLightingScaleFastSig = "";
+let _lastLightingScaleEffects = null;
+
+export function applyLightingRenderScale(force = false) {
   if (isPrimePerfActive()) return;
   if (!globalThis.canvas?.ready) return;
   if (globalThis.Boundless?._mounting) return;
@@ -1486,9 +1489,20 @@ export function applyLightingRenderScale() {
 
   const mode = PERF_CONFIG.perfEnabled ? PERF_CONFIG.perfLightingScale : "full";
   const perfMode = globalThis.canvas?.performance?.mode ?? 2;
+  const rendererRes = Number(globalThis.canvas?.app?.renderer?.resolution) || 1;
+  const aaMode = PERF_CONFIG.perfEnabled ? PERF_CONFIG.perfAntiAliasing : "smaa";
+  const illumUid = effects.illumination?.renderTexture?.baseTexture?.uid ?? 0;
+  const visUid = globalThis.canvas?.masks?.vision?.renderTexture?.baseTexture?.uid ?? 0;
+  const darkCount = effects.darkness?.children?.length ?? 0;
+  const tokCount = globalThis.canvas?.tokens?.placeables?.length ?? 0;
+  const stageFilterCount = globalThis.canvas?.stage?.filters?.length ?? 0;
+  const fastSig = `${globalThis.canvas?.scene?.id ?? ""}|${mode}|${perfMode}|${rendererRes}|${aaMode}|${illumUid}|${visUid}|${darkCount}|${tokCount}|${stageFilterCount}`;
+  if (!force && effects === _lastLightingScaleEffects && fastSig === _lastLightingScaleFastSig) return;
+  _lastLightingScaleEffects = effects;
+  _lastLightingScaleFastSig = fastSig;
+
   const preset = resolveLightingScalePreset(mode, perfMode);
   const capHiDpi = mode === "auto";
-  const rendererRes = Number(globalThis.canvas?.app?.renderer?.resolution) || 1;
 
   const applyOne = (layer, mult, maxRes = 0) => {
     const filter = layer?.filter;
@@ -1751,6 +1765,7 @@ const VIDEO_FRAME_WINDOW_MS = 6;
 const VIDEO_UPLOAD_BUDGET_PER_FRAME = 2;
 const VIDEO_CANPLAY_WINDOW_MS = 10;
 const VIDEO_CANPLAY_PER_FRAME = 2;
+const VIDEO_CANPLAY_BUDGET_MS = 3.0;
 const MIN_VISIBLE_VIDEO_TOKEN_PX = 36;
 const MAX_ACTIVE_VIDEO_TOKENS = 6;
 const MAX_ACTIVE_SMALL_VIDEO_TOKENS = 4;
@@ -2097,6 +2112,7 @@ const _deferredCanPlaySet = new Set();
 let _canPlayRafId = null;
 let _canPlayWindowStart = -Infinity;
 let _canPlayBudgetUsed = 0;
+let _canPlayElapsedMs = 0;
 let _flushingCanPlayQueue = false;
 
 export function resolveVideoMinIntervalMs(screenPx) {
@@ -2269,6 +2285,7 @@ function clearDeferredCanPlayQueue() {
   _deferredCanPlayQueue.length = 0;
   _deferredCanPlaySet.clear();
   _canPlayBudgetUsed = 0;
+  _canPlayElapsedMs = 0;
   _canPlayWindowStart = -Infinity;
   _flushingCanPlayQueue = false;
 }
@@ -2280,9 +2297,11 @@ function flushDeferredCanPlayQueue() {
     ? VIDEO_CANPLAY_PER_FRAME
     : _deferredCanPlayQueue.length;
   let processed = 0;
+  const tStart = performance.now();
   _flushingCanPlayQueue = true;
   try {
     while (_deferredCanPlayQueue.length && processed < limit) {
+      if (processed > 0 && (performance.now() - tStart) >= VIDEO_CANPLAY_BUDGET_MS) break;
       const entry = _deferredCanPlayQueue.shift();
       if (!entry) continue;
       _deferredCanPlaySet.delete(entry.resource);
@@ -2294,6 +2313,9 @@ function flushDeferredCanPlayQueue() {
     }
   } finally {
     _flushingCanPlayQueue = false;
+    _canPlayWindowStart = performance.now();
+    _canPlayBudgetUsed = processed;
+    _canPlayElapsedMs = Math.max(0, _canPlayWindowStart - tStart);
   }
   if (_deferredCanPlayQueue.length) {
     if (typeof globalThis.requestAnimationFrame === "function") {
@@ -2324,13 +2346,23 @@ export function patchVideoCanPlayStagger() {
       return wrapped(...args);
     }
     const now = performance.now();
-    if ((now - _canPlayWindowStart) >= VIDEO_CANPLAY_WINDOW_MS) {
+    if (_deferredCanPlayQueue.length === 0 && (now - _canPlayWindowStart) >= VIDEO_CANPLAY_WINDOW_MS) {
       _canPlayWindowStart = now;
       _canPlayBudgetUsed = 0;
+      _canPlayElapsedMs = 0;
     }
-    if (_canPlayBudgetUsed < VIDEO_CANPLAY_PER_FRAME) {
+    if (_deferredCanPlayQueue.length === 0 && _canPlayBudgetUsed < VIDEO_CANPLAY_PER_FRAME && _canPlayElapsedMs < VIDEO_CANPLAY_BUDGET_MS) {
       _canPlayBudgetUsed++;
-      return wrapped(...args);
+      const t0 = performance.now();
+      try {
+        return wrapped(...args);
+      } finally {
+        const after = performance.now();
+        _canPlayElapsedMs += Math.max(0, after - t0);
+        // Anchor window end after synchronous upload so a slow (>10ms) first upload
+        // never resets the per-frame budget and lets a burst of 15 videos pile up in the same frame!
+        _canPlayWindowStart = after;
+      }
     }
     // Detach listeners now so the browser does not re-fire canplay/canplaythrough while queued
     const src = this.source;
@@ -2671,7 +2703,7 @@ export function installGpuPerfEngine() {
       patchInterfaceVoidFilter();
       attachTokenUiBatcher();
       attachWallsBatcher();
-      applyLightingRenderScale();
+      applyLightingRenderScale(true);
     } else {
       syncStageAntiAliasing();
     }
@@ -2701,6 +2733,8 @@ export function installGpuPerfEngine() {
   Hooks.on("updateTile", () => scheduleVideoCullingSync(120));
 
   Hooks.on("canvasTearDown", () => {
+    _lastLightingScaleFastSig = "";
+    _lastLightingScaleEffects = null;
     detachTokenUiBatcher();
     detachWallsBatcher();
     detachCursorCuller();
@@ -2715,7 +2749,7 @@ export function installGpuPerfEngine() {
   });
 
   Hooks.on("canvasResize", () => {
-    if (!isPrimePerfActive()) applyLightingRenderScale();
+    if (!isPrimePerfActive()) applyLightingRenderScale(true);
   });
 
   applyDisableUiBlur();
@@ -2734,7 +2768,7 @@ export function refreshGpuPerfSettings() {
     syncStageAntiAliasing();
     return;
   }
-  applyLightingRenderScale();
+  applyLightingRenderScale(true);
   const tokenBarsSig = `${PERF_CONFIG.perfEnabled ? 1 : 0}:${PERF_CONFIG.perfTokenUiBatching ? 1 : 0}`;
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfTokenUiBatching) {
     clearTokenUiBitmapCaches();

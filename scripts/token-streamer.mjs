@@ -1733,7 +1733,12 @@ export class TokenStreamer {
                 roofHidden.delete(tok);
                 if (onScr) {
                   tok.renderable = true;
-                  if (tok.mesh && !tok.mesh.destroyed) tok.mesh.renderable = true;
+                  if (tok.mesh && !tok.mesh.destroyed) {
+                    tok.mesh.renderable = true;
+                    if (tok.visible !== false && !isTokenHiddenByShowstopper(tok) && tok.mesh.visible === false) {
+                      tok.mesh.visible = true;
+                    }
+                  }
                 }
               }
             }
@@ -1811,7 +1816,12 @@ export class TokenStreamer {
         if (obj && !obj.destroyed && obj.parent === layer.objects) {
           if (onScr) {
             obj.renderable = true;
-            if (obj.mesh && !obj.mesh.destroyed) obj.mesh.renderable = true;
+            if (obj.mesh && !obj.mesh.destroyed) {
+              obj.mesh.renderable = true;
+              if (obj.visible !== false && !isTokenHiddenByShowstopper(obj) && obj.mesh.visible === false) {
+                obj.mesh.visible = true;
+              }
+            }
           }
           newlyMounted.push({ tok: obj, onScr });
           continue;
