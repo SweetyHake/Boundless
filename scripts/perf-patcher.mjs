@@ -86,6 +86,8 @@ export const perfStats = {
   videoPaused: 0,
   videoResumed: 0,
   videoBudgetPaused: 0,
+  videoPoolSharedHits: 0,
+  videoPoolEntries: 0,
   videoUpdatesRun: 0,
   videoUpdatesThrottled: 0,
   videoUpdatesDeferred: 0,
@@ -142,6 +144,7 @@ export const perfStats = {
   compatWarningsDeduped: 0,
   startupItemsDeferred: 0,
   startupItemsFlushed: 0,
+  sceneResetsScoped: 0,
 
   // UI & Sheets & Chat & Uploads
   sheetRendersMerged: 0,

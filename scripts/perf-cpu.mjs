@@ -147,6 +147,20 @@ let _exploredVer = 0;
 let _geometryVer = 1;
 let _edgeVer = 0;
 let _perceptionVer = 0;
+let _lastDynamicEdgeMutationMs = -Infinity;
+const DYNAMIC_EDGE_SYNC_WINDOW_MS = 250;
+
+export function isDynamicEdgeAnimating(now = performance.now()) {
+  return (now - _lastDynamicEdgeMutationMs) < DYNAMIC_EDGE_SYNC_WINDOW_MS;
+}
+
+export function notifyDynamicEdgeMutation(now = performance.now()) {
+  _edgeVer++;
+  _lastDynamicEdgeMutationMs = now;
+  if (_cellVisCache.size) _cellVisCache.clear();
+  _lightSrcGlobalSig = "";
+  invalidateVisionWorkerState();
+}
 const _enrichCache = new Map();
 let _enrichGen = 0;
 const _fogGuardSnap = new Map();
@@ -1078,6 +1092,7 @@ const ANIM_RESTRICT_VIS_DENSE_MS = 140;
 
 export function shouldThrottleAnimRestrictVisibility(vis, now = performance.now()) {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return false;
+  if (isDynamicEdgeAnimating(now)) return false;
   if (!hasActiveTokenMoveAnimation()) return false;
   const curActive = Boolean(vis?.visible);
   if (_lastRestrictVisActive !== curActive) return false;
@@ -1509,13 +1524,16 @@ function patchAnimVisionThrottle() {
     let state = _animSourceState.get(this);
 
     if (isAnimCall) {
+      const dynamicEdgesLive = isDynamicEdgeAnimating();
       const workerGeomVer = _geometryVer + _edgeVer * 1000003;
-      const workerAction = coordinateAnimatedVisionWithWorker(this, ctx, workerGeomVer);
+      const workerAction = dynamicEdgesLive
+        ? "sync"
+        : coordinateAnimatedVisionWithWorker(this, ctx, workerGeomVer);
       if (workerAction === "defer") {
         perfStats.animSourcesSkipped++;
         return;
       }
-      if (workerAction === "sync") {
+      if (workerAction === "sync" && !dynamicEdgesLive) {
         const now = performance.now();
         if (shouldThrottleAnimInitializeSources(this, ctx, state, now)) {
           perfStats.animSourcesSkipped++;
@@ -2045,6 +2063,24 @@ function patchCellVisibilityAndSweeps() {
     perfMode: "FAST"
   });
 
+  // Track direct runtime mutations to `CanvasEdges` (e.g. Showstopper animated doors swinging open/closed)
+  // so the off-thread vision worker and light/visibility caches never serve stale pre-animation wall edges.
+  wrapPathMethod("foundry.canvas.geometry.edges.CanvasEdges.prototype.set", function (wrapped, id, edge) {
+    const res = wrapped(id, edge);
+    if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && globalThis.canvas?.ready && this.level?.parent === globalThis.canvas.scene) {
+      notifyDynamicEdgeMutation();
+    }
+    return res;
+  }, { key: "cpu:trackCanvasEdgesSet", type: "WRAPPER", perfMode: "FAST" });
+
+  wrapPathMethod("foundry.canvas.geometry.edges.CanvasEdges.prototype.delete", function (wrapped, id) {
+    const res = wrapped(id);
+    if (res && PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && globalThis.canvas?.ready && this.level?.parent === globalThis.canvas.scene) {
+      notifyDynamicEdgeMutation();
+    }
+    return res;
+  }, { key: "cpu:trackCanvasEdgesDelete", type: "WRAPPER", perfMode: "FAST" });
+
   // Skip redundant full-scene `refreshLightSources()` + `LightingLayer#refreshFields()` (core FIXME)
   // when a vision-only token moves without touching any light/darkness source, geometry, darkness, or visionMode.
   const okLightRefresh = wrapFoundryMethod("EffectsCanvasGroup", "refreshLightSources", function (wrapped) {
@@ -2163,6 +2199,7 @@ export function resetCpuCaches({ flushPending = false } = {}) {
   _geometryVer++;
   _edgeVer++;
   _perceptionVer++;
+  _lastDynamicEdgeMutationMs = -Infinity;
   clearEnrichCache();
   _cellVisCache.clear();
   _cellFogCache.clear();
@@ -3053,6 +3090,88 @@ function patchFastClockwiseSweep() {
   return [Boolean(okEdges), Boolean(okVerts)];
 }
 
+const SCOPED_SCENE_RESET_COLLECTIONS = new Set([
+  "tokens",
+  "walls",
+  "tiles",
+  "lights",
+  "sounds",
+  "notes",
+  "drawings"
+]);
+/** @type {WeakMap<object, { collection: string, ids: string[], ts: number }>} */
+const _pendingScopedSceneResets = new WeakMap();
+
+export function runScopedSceneReset(scene, wrapped) {
+  const entry = scene ? _pendingScopedSceneResets.get(scene) : null;
+  if (!entry) return wrapped();
+  _pendingScopedSceneResets.delete(scene);
+  if (
+    !PERF_CONFIG.perfEnabled ||
+    !PERF_CONFIG.perfCpuPerception ||
+    !scene.dimensions ||
+    (performance.now() - entry.ts) > 50
+  ) {
+    return wrapped();
+  }
+  const coll = scene[entry.collection];
+  if (!coll || typeof coll.get !== "function") return wrapped();
+  for (let i = 0; i < entry.ids.length; i++) {
+    const doc = coll.get(entry.ids[i]);
+    if (doc && typeof doc._safePrepareData === "function") {
+      doc._safePrepareData();
+    }
+  }
+  perfStats.sceneResetsScoped++;
+}
+
+export function patchSceneScopedReset() {
+  const SceneCls = globalThis.CONFIG?.Scene?.documentClass ?? globalThis.foundry?.documents?.Scene;
+  if (!SceneCls?.prototype?.reset || !SceneCls?.prototype?._dispatchDescendantDocumentEvents) return false;
+  const basePath = globalThis.CONFIG?.Scene?.documentClass
+    ? "CONFIG.Scene.documentClass.prototype"
+    : "foundry.documents.Scene.prototype";
+
+  const okDispatch = wrapPathMethod(
+    `${basePath}._dispatchDescendantDocumentEvents`,
+    function (wrapped, event, collection, args, parent) {
+      if (
+        PERF_CONFIG.perfEnabled &&
+        PERF_CONFIG.perfCpuPerception &&
+        SCOPED_SCENE_RESET_COLLECTIONS.has(collection)
+      ) {
+        if (event === "preUpdate") {
+          const updates = Array.isArray(args?.[0]) ? args[0] : null;
+          if (updates?.length && updates.length <= 24) {
+            const ids = [];
+            for (let i = 0; i < updates.length; i++) {
+              const id = updates[i]?._id;
+              if (typeof id === "string" && id) ids.push(id);
+            }
+            if (ids.length === updates.length) {
+              _pendingScopedSceneResets.set(this, { collection, ids, ts: performance.now() });
+            }
+          }
+        } else if (event === "onUpdate") {
+          _pendingScopedSceneResets.delete(this);
+        }
+      }
+      return wrapped(event, collection, args, parent);
+    },
+    { key: "cpu:sceneScopedResetDispatch", type: "WRAPPER", perfMode: "FAST" }
+  );
+
+  const okReset = wrapPathMethod(
+    `${basePath}.reset`,
+    function (wrapped) {
+      return runScopedSceneReset(this, wrapped);
+    },
+    { key: "cpu:sceneScopedReset", type: "MIXED", perfMode: "FAST" }
+  );
+
+  return Boolean(okDispatch && okReset);
+}
+
 export function installCpuPerfEngine() {
   if (_cpuInstalled) return;
   _cpuInstalled = true;
@@ -3092,6 +3211,7 @@ export function installCpuPerfEngine() {
   patchRenderFlagsAndVisibilityDiff();
   patchCellVisibilityAndSweeps();
   patchFastClockwiseSweep();
+  patchSceneScopedReset();
   installVisionWorkerPatch(() => _geometryVer + _edgeVer * 1000003);
 
   Hooks.on("canvasReady", () => {

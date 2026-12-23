@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.1
+
+- Add shared video-token decoder pool (`VideoHelper#cloneTexture`) that deduplicates identical `.webm` animated tokens (including Dynamic Token Ring subjects) into 1-3 phase-staggered decoders while keeping native `HTMLVideoElement` compatibility and safely guarding `BaseTexture#destroy`
+- Optimize embedded document updates via scoped `Scene#reset()` (`patchSceneScopedReset`): single token, wall, tile, light, sound, note, and drawing updates now re-prepare only the modified document(s) instead of rebuilding all embedded documents on the scene, eliminating 25-200ms combat movement spikes
+- Track direct runtime `CanvasEdges#set` / `#delete` mutations (e.g. Showstopper animated doors) so the vision worker and animated-movement throttle immediately switch to live synchronous edges while doors swing
+- Preserve animated light shader uniforms (`ratio`, `brightnessPulse`, etc.) after `ls.refresh()` / `updateId` changes and explicit `animate(0)` resyncs during 60 Hz light throttling
+
 ## 1.4.0
 
 - Add World Optimizer for archiving inactive world documents (`Scene`, `Actor`, `Item`, `JournalEntry`, `RollTable`) to compendium packs with reference-graph protection, pin overrides, automatic archiving, one-click undo, and transparent on-demand unpack on UUID open

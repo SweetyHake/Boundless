@@ -1753,6 +1753,329 @@ const MIN_VISIBLE_VIDEO_TOKEN_PX = 36;
 const MAX_ACTIVE_VIDEO_TOKENS = 6;
 const MAX_ACTIVE_SMALL_VIDEO_TOKENS = 4;
 
+// Shared video-token decoder pool (deduplicates identical .webm tokens into 1-3 phase-staggered decoders)
+const VIDEO_POOL_MAX_PHASES = 3;
+const VIDEO_POOL_MIN_PER_PHASE = 3;
+const VIDEO_POOL_LINGER_MS = 2000;
+
+/** @type {Set<object>} */
+const _videoPoolEntries = new Set();
+/** @type {WeakMap<HTMLVideoElement, object>} */
+const _videoPoolByElement = new WeakMap();
+/** @type {Set<object>} */
+const _videoPoolDrawingTokens = new Set();
+/** @type {Set<object>} */
+const _videoPoolDrawingTiles = new Set();
+let _videoPoolPatched = false;
+let _videoPoolPruneTimer = null;
+
+function isExternalVideoPoolActive() {
+  return Boolean(globalThis.game?.modules?.get?.("burn-video-tokens")?.active);
+}
+
+function getCachedTextureVideoSource(src) {
+  if (!src) return null;
+  const getter = globalThis.foundry?.canvas?.getTexture ?? globalThis.getTexture;
+  if (typeof getter !== "function") return null;
+  try {
+    return getter(src)?.baseTexture?.resource?.source ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function findDrawingTokenForVideoSource(source) {
+  if (!source) return null;
+  for (const tile of _videoPoolDrawingTiles) {
+    if (getCachedTextureVideoSource(tile?.document?.texture?.src) === source) return null;
+  }
+  for (const tok of _videoPoolDrawingTokens) {
+    if (!tok || tok.destroyed || tok.isPreview || tok._original) continue;
+    const src = tok.document?.texture?.src;
+    const ringSrc = tok.document?.ring?.enabled ? tok.document?.ring?.subject?.texture : null;
+    if (getCachedTextureVideoSource(src) === source || (ringSrc && getCachedTextureVideoSource(ringSrc) === source)) {
+      return tok;
+    }
+  }
+  return null;
+}
+
+function countLivePoolHolders(entry) {
+  let count = entry.waiting || 0;
+  const base = entry.base;
+  if (!base) return count;
+  const seen = new Set();
+  const check = (tok) => {
+    if (!tok || tok.destroyed || seen.has(tok)) return;
+    if (tok.texture?.baseTexture === base || tok.mesh?.texture?.baseTexture === base || tok.ring?.subjectTexture?.baseTexture === base) {
+      seen.add(tok);
+      count++;
+    }
+  };
+  const placeables = globalThis.canvas?.tokens?.placeables;
+  if (placeables?.length) {
+    for (let i = 0; i < placeables.length; i++) check(placeables[i]);
+  }
+  for (const tok of _videoPoolDrawingTokens) check(tok);
+  for (const tok of entry.holders) {
+    if (!tok || tok.destroyed) {
+      entry.holders.delete(tok);
+      continue;
+    }
+    check(tok);
+  }
+  return count;
+}
+
+function destroyPoolEntry(entry) {
+  _videoPoolEntries.delete(entry);
+  if (entry.video) {
+    _videoPoolByElement.delete(entry.video);
+    _culledVideos.delete(entry.video);
+    try {
+      entry.video.pause?.();
+      entry.video.src = "";
+      entry.video.load?.();
+    } catch {}
+  }
+  if (entry.base && !entry.base.destroyed) {
+    try {
+      const origDestroy = entry.origBaseDestroy;
+      if (typeof origDestroy === "function") origDestroy.call(entry.base);
+      else entry.base.destroy?.();
+    } catch {}
+  }
+  entry.holders.clear();
+  perfStats.videoPoolEntries = _videoPoolEntries.size;
+}
+
+export function pruneSharedVideoPool(force = false) {
+  if (force && _videoPoolPruneTimer !== null) {
+    clearTimeout(_videoPoolPruneTimer);
+    _videoPoolPruneTimer = null;
+  }
+  const now = performance.now();
+  let needsRecheck = false;
+  for (const entry of Array.from(_videoPoolEntries)) {
+    if (force) {
+      destroyPoolEntry(entry);
+      continue;
+    }
+    if (!entry.base && entry.waiting > 0) continue;
+    const live = countLivePoolHolders(entry);
+    if (live > 0) {
+      entry.emptySince = null;
+      continue;
+    }
+    if (entry.emptySince === null) entry.emptySince = now;
+    if ((now - entry.emptySince) >= VIDEO_POOL_LINGER_MS) {
+      destroyPoolEntry(entry);
+    } else {
+      needsRecheck = true;
+    }
+  }
+  perfStats.videoPoolEntries = _videoPoolEntries.size;
+  if (needsRecheck && !force) scheduleSharedVideoPoolPrune(VIDEO_POOL_LINGER_MS + 100);
+}
+
+function scheduleSharedVideoPoolPrune(delayMs = VIDEO_POOL_LINGER_MS + 100) {
+  if (_videoPoolPruneTimer !== null) return;
+  _videoPoolPruneTimer = setTimeout(() => {
+    _videoPoolPruneTimer = null;
+    pruneSharedVideoPool(false);
+  }, Math.max(50, delayMs));
+}
+
+export function pickOrCreateSharedVideoEntry(source, sync, maxPhases = VIDEO_POOL_MAX_PHASES) {
+  const kind = sync ? "sync" : "free";
+  const group = [];
+  let totalHolders = 1;
+  for (const e of _videoPoolEntries) {
+    if (e.source === source && e.kind === kind && !e.failed && !(e.base?.destroyed)) {
+      const h = countLivePoolHolders(e);
+      e._cachedHolders = h;
+      group.push(e);
+      totalHolders += h;
+    }
+  }
+  const finiteDur = Number.isFinite(source?.duration) && source.duration > 0;
+  const targetPhases = (sync || !finiteDur)
+    ? 1
+    : Math.max(1, Math.min(maxPhases, Math.floor(totalHolders / VIDEO_POOL_MIN_PER_PHASE) || 1));
+
+  let best = null;
+  for (let phase = 0; phase < targetPhases; phase++) {
+    const existing = group.find(e => e.phase === phase);
+    if (!existing) {
+      const fresh = {
+        source,
+        kind,
+        phase,
+        maxPhases,
+        base: null,
+        origBaseDestroy: null,
+        video: null,
+        loading: null,
+        waiting: 0,
+        started: false,
+        failed: false,
+        emptySince: null,
+        holders: new Set()
+      };
+      _videoPoolEntries.add(fresh);
+      perfStats.videoPoolEntries = _videoPoolEntries.size;
+      return { entry: fresh, reused: false };
+    }
+    if (!best || (existing._cachedHolders < best._cachedHolders)) best = existing;
+  }
+  return { entry: best, reused: true };
+}
+
+function computeSharedPhaseOffset(entry) {
+  const dur = Number(entry?.video?.duration);
+  if (!Number.isFinite(dur) || dur <= 0) return 0;
+  if (entry.kind === "sync") return 0;
+  let anchor = null;
+  for (const e of _videoPoolEntries) {
+    if (e !== entry && e.video && e.source === entry.source && e.kind === "free" && e.started) {
+      anchor = e;
+      break;
+    }
+  }
+  if (!anchor) return Math.random() * dur;
+  const step = dur / Math.max(1, entry.maxPhases || VIDEO_POOL_MAX_PHASES);
+  const raw = (Number(anchor.video.currentTime) || 0) + (entry.phase - anchor.phase) * step;
+  return ((raw % dur) + dur) % dur;
+}
+
+export async function acquireSharedVideoTexture(source, token, createCopy) {
+  const sync = token?.document?.getFlag?.("core", "randomizeVideo") === false;
+  const { entry, reused } = pickOrCreateSharedVideoEntry(source, sync);
+  entry.waiting++;
+  entry.emptySince = null;
+  if (token) entry.holders.add(token);
+  try {
+    if (!entry.loading) {
+      entry.loading = (async () => {
+        try {
+          const tex = await createCopy();
+          const base = tex?.baseTexture;
+          if (!base || base.destroyed) throw new Error("Empty BaseTexture from cloneTexture");
+          const vid = base.resource?.source;
+          entry.base = base;
+          entry.video = vid ?? null;
+          if (vid) {
+            vid.loop = true;
+            _videoPoolByElement.set(vid, entry);
+          }
+          // Intercept per-token `baseTexture.destroy()` called by Foundry's `Token#_destroy()`
+          // so destroying one goblin does not tear down the shared video for sibling tokens.
+          entry.origBaseDestroy = base.destroy;
+          base.destroy = function () {
+            scheduleSharedVideoPoolPrune();
+          };
+          // Discard the wrapper PIXI.Texture without destroying the shared BaseTexture
+          if (typeof tex.destroy === "function") tex.destroy(false);
+        } catch (err) {
+          entry.failed = true;
+          _videoPoolEntries.delete(entry);
+          perfStats.videoPoolEntries = _videoPoolEntries.size;
+          throw err;
+        }
+      })();
+    }
+    await entry.loading;
+    if (reused) perfStats.videoPoolSharedHits++;
+    const TexCtor = globalThis.PIXI?.Texture;
+    return TexCtor ? new TexCtor(entry.base) : { baseTexture: entry.base };
+  } finally {
+    entry.waiting = Math.max(0, entry.waiting - 1);
+  }
+}
+
+export function patchSharedVideoTokenPool() {
+  if (_videoPoolPatched) return true;
+  if (isExternalVideoPoolActive()) return false;
+  const okTok = wrapPathMethod(
+    "foundry.canvas.placeables.Token.prototype._draw",
+    async function (wrapped, ...args) {
+      if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVideoCulling || isExternalVideoPoolActive()) {
+        return wrapped(...args);
+      }
+      _videoPoolDrawingTokens.add(this);
+      try {
+        return await wrapped(...args);
+      } finally {
+        _videoPoolDrawingTokens.delete(this);
+        if (this.destroyed) scheduleSharedVideoPoolPrune(200);
+      }
+    },
+    { type: "WRAPPER", key: "gpu:videoPoolTokenDraw", perfMode: "FAST" }
+  );
+  wrapPathMethod(
+    "foundry.canvas.placeables.Tile.prototype._draw",
+    async function (wrapped, ...args) {
+      _videoPoolDrawingTiles.add(this);
+      try {
+        return await wrapped(...args);
+      } finally {
+        _videoPoolDrawingTiles.delete(this);
+      }
+    },
+    { type: "WRAPPER", key: "gpu:videoPoolTileDraw", perfMode: "FAST" }
+  );
+  const okClone = wrapPathMethod(
+    "foundry.helpers.media.VideoHelper.prototype.cloneTexture",
+    async function (wrapped, source) {
+      if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVideoCulling || isExternalVideoPoolActive()) {
+        return wrapped(source);
+      }
+      const tok = findDrawingTokenForVideoSource(source);
+      if (!tok) return wrapped(source);
+      return acquireSharedVideoTexture(source, tok, () => wrapped(source));
+    },
+    { type: "MIXED", key: "gpu:videoPoolCloneTexture", perfMode: "FAST" }
+  );
+  wrapPathMethod(
+    "foundry.helpers.media.VideoHelper.prototype.play",
+    async function (wrapped, video, options = {}) {
+      const entry = video ? _videoPoolByElement.get(video) : null;
+      if (!entry || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVideoCulling || isExternalVideoPoolActive()) {
+        return wrapped(video, options);
+      }
+      const playing = options?.playing !== false;
+      const loop = options?.loop !== false;
+      if (entry.started && playing && loop) {
+        // Subsequent tokens sharing this already-playing phase must not seek/jump the shared video
+        if (options?.volume !== undefined && video.volume !== options.volume) video.volume = options.volume;
+        if (video.paused && !video.ended && !_culledVideos.has(video) && !globalThis.document?.hidden) {
+          return Promise.resolve(video.play?.()).catch(() => {});
+        }
+        return;
+      }
+      entry.started = true;
+      const nextOpts = { ...options };
+      if (playing && loop) {
+        nextOpts.offset = computeSharedPhaseOffset(entry);
+      }
+      return wrapped(video, nextOpts);
+    },
+    { type: "MIXED", key: "gpu:videoPoolPlay", perfMode: "FAST" }
+  );
+  if (okTok && okClone) {
+    _videoPoolPatched = true;
+    return true;
+  }
+  return false;
+}
+
+export function _resetVideoPoolForTests() {
+  pruneSharedVideoPool(true);
+  _videoPoolDrawingTokens.clear();
+  _videoPoolDrawingTiles.clear();
+  _videoPoolPatched = false;
+}
+
 /** @type {WeakMap<HTMLVideoElement, { minIntervalMs: number, screenPx: number, protected: boolean }>} */
 let _videoLodMeta = new WeakMap();
 /** @type {WeakMap<object, number>} VideoResource -> last upload timestamp (ms) */
@@ -2193,6 +2516,7 @@ export function installGpuPerfEngine() {
   }
 
   patchVideoResourceUpdates();
+  patchSharedVideoTokenPool();
   if (!_videoVisibilityBound && typeof globalThis.document?.addEventListener === "function") {
     _videoVisibilityBound = true;
     globalThis.document.addEventListener("visibilitychange", () => {
@@ -2202,6 +2526,7 @@ export function installGpuPerfEngine() {
 
   Hooks.once("ready", () => {
     patchVideoResourceUpdates();
+    patchSharedVideoTokenPool();
     patchSequencerEmptyLayer();
     if (!isPrimePerfActive()) {
       patchDnd5eMapLocationIcons();
@@ -2240,8 +2565,10 @@ export function installGpuPerfEngine() {
   });
   Hooks.on("deleteToken", () => {
     if (!isPrimePerfActive()) applyLightingRenderScale();
+    scheduleSharedVideoPoolPrune(200);
     scheduleVideoCullingSync(100);
   });
+  Hooks.on("destroyToken", () => scheduleSharedVideoPoolPrune(200));
   Hooks.on("updateTile", () => scheduleVideoCullingSync(120));
 
   Hooks.on("canvasTearDown", () => {
@@ -2249,6 +2576,7 @@ export function installGpuPerfEngine() {
     detachWallsBatcher();
     detachCursorCuller();
     restoreCulledVideos();
+    pruneSharedVideoPool(true);
     disposeStageFxaaFilter();
   });
 

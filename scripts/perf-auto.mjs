@@ -583,8 +583,17 @@ export function shouldStepLightAnimation(source, dt, now = performance.now(), mi
     return { run: true, dt };
   }
   const numDt = Number(dt) || 0;
-  // On <= 64 Hz displays (dt >= 15.5 ms), always step immediately with any accumulated remainder.
-  if (numDt >= minIntervalMs) {
+  // Explicit dt <= 0 uniform resync (e.g. after ls.refresh() during animated doors): pass straight through without consuming accumulated dt.
+  if (numDt <= 0) {
+    if (source.updateId !== undefined) source._blLightAnimLastUid = source.updateId;
+    return { run: true, dt: 0 };
+  }
+  // If the source was just re-initialized/refreshed (updateId changed), immediately run animate so shader uniforms (e.g. torch ratio) never stay reset.
+  const uid = source.updateId;
+  const uidChanged = uid !== undefined && source._blLightAnimLastUid !== undefined && source._blLightAnimLastUid !== uid;
+  if (uid !== undefined) source._blLightAnimLastUid = uid;
+  // On <= 64 Hz displays (dt >= 15.5 ms) or after a source refresh, always step immediately with accumulated dt.
+  if (numDt >= minIntervalMs || uidChanged) {
     const acc = (source._blLightAnimAccDt || 0) + numDt;
     source._blLightAnimAccDt = 0;
     source._blLightAnimLastAt = now;

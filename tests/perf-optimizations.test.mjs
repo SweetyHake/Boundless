@@ -3438,6 +3438,19 @@ test("shouldStepLightAnimation caps 144Hz light animations to ~60Hz while preser
     const src60 = {};
     assert.equal(shouldStepLightAnimation(src60, 16.67, 2000).run, true);
     assert.equal(shouldStepLightAnimation(src60, 16.67, 2016.67).run, true);
+
+    // Explicit dt=0 resync passes straight through without consuming accumulated dt
+    const srcSync = { updateId: 10 };
+    assert.equal(shouldStepLightAnimation(srcSync, 6.94, 3000).run, true);
+    assert.equal(shouldStepLightAnimation(srcSync, 6.94, 3007).run, false);
+    const s0 = shouldStepLightAnimation(srcSync, 0, 3008);
+    assert.equal(s0.run, true);
+    assert.equal(s0.dt, 0);
+    // Source refresh (updateId changed) immediately flushes so torch/pulse uniforms never stay reset
+    srcSync.updateId = 11;
+    const sUid = shouldStepLightAnimation(srcSync, 6.94, 3010);
+    assert.equal(sUid.run, true);
+    assert.ok(Math.abs(sUid.dt - 13.88) < 0.05);
   } finally {
     PERF_CONFIG.perfEnabled = prevEn;
     PERF_CONFIG.perfAutoCulling = prevCull;
@@ -3615,5 +3628,265 @@ test("syncVideoTextureCulling pauses tiny (<36px) distant video tokens and enfor
     globalThis.document = prevDoc;
     PERF_CONFIG.perfEnabled = prevEn;
     PERF_CONFIG.perfVideoCulling = prevVc;
+  }
+});
+
+test("shared video token pool deduplicates identical .webm tokens into 1-3 phases, guards BaseTexture.destroy, and yields to tiles", async () => {
+  const {
+    patchSharedVideoTokenPool,
+    pruneSharedVideoPool,
+    _resetVideoPoolForTests
+  } = await import("../scripts/perf-gpu.mjs");
+  const { PERF_CONFIG, perfStats, unregisterWrapper } = await import("../scripts/perf-patcher.mjs");
+
+  const prevFoundry = globalThis.foundry;
+  const prevCanvas = globalThis.canvas;
+  const prevGame = globalThis.game;
+  const prevPixi = globalThis.PIXI;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevVc = PERF_CONFIG.perfVideoCulling;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfVideoCulling = true;
+  _resetVideoPoolForTests();
+
+  try {
+    const sourceVid = { duration: 6.0, tagName: "VIDEO" };
+    let cloneCount = 0;
+    let baseDestroyCount = 0;
+    const playOffsets = [];
+
+    class FakeTexture {
+      constructor(base) { this.baseTexture = base; this.destroyed = false; }
+      destroy(destroyBase) {
+        this.destroyed = true;
+        if (destroyBase) this.baseTexture?.destroy?.();
+      }
+    }
+    class FakeVideoHelper {
+      async cloneTexture(src) {
+        cloneCount++;
+        const vid = {
+          tagName: "VIDEO",
+          duration: src.duration,
+          currentTime: 0,
+          volume: 0,
+          loop: false,
+          paused: true,
+          ended: false,
+          play() { this.paused = false; return Promise.resolve(); },
+          pause() { this.paused = true; },
+          load() {}
+        };
+        const base = {
+          destroyed: false,
+          resource: { source: vid },
+          destroy() { this.destroyed = true; baseDestroyCount++; }
+        };
+        return new FakeTexture(base);
+      }
+      async play(video, opts = {}) {
+        playOffsets.push(opts.offset);
+        if (Number.isFinite(opts.offset)) video.currentTime = opts.offset;
+        video.paused = false;
+      }
+    }
+    const vh = new FakeVideoHelper();
+
+    class FakeToken {
+      constructor(id, sync = false) {
+        this.id = id;
+        this.destroyed = false;
+        this.isPreview = false;
+        this.document = {
+          texture: { src: "goblin.webm" },
+          getFlag(_scope, key) { return key === "randomizeVideo" && sync ? false : undefined; }
+        };
+      }
+      async _draw() {
+        this.texture = await vh.cloneTexture(sourceVid);
+        await vh.play(this.texture.baseTexture.resource.source, { volume: 0, loop: true, playing: true, offset: 1.23 });
+      }
+    }
+    class FakeTile {
+      constructor() { this.document = { texture: { src: "goblin.webm" } }; }
+      async _draw() {
+        this.texture = await vh.cloneTexture(sourceVid);
+      }
+    }
+
+    globalThis.PIXI = { Texture: FakeTexture };
+    globalThis.game = { modules: new Map() };
+    globalThis.foundry = {
+      canvas: {
+        getTexture(src) { return src === "goblin.webm" ? { baseTexture: { resource: { source: sourceVid } } } : null; },
+        placeables: { Token: FakeToken, Tile: FakeTile }
+      },
+      helpers: { media: { VideoHelper: FakeVideoHelper } }
+    };
+    const wrappers = new Map();
+    globalThis.libWrapper = {
+      register(_mod, target, fn) {
+        const parts = target.split(".");
+        const prop = parts.pop();
+        let owner = globalThis;
+        for (const p of parts) owner = owner[p];
+        const orig = owner[prop];
+        wrappers.set(target, { owner, prop, orig });
+        owner[prop] = function (...args) {
+          return fn.call(this, (...a) => orig.apply(this, a), ...args);
+        };
+      },
+      unregister() {}
+    };
+
+    const tokens = Array.from({ length: 10 }, (_, i) => new FakeToken(`t${i}`, false));
+    const syncTokens = [new FakeToken("s0", true), new FakeToken("s1", true), new FakeToken("s2", true)];
+    globalThis.canvas = { tokens: { placeables: [...tokens, ...syncTokens] } };
+
+    assert.equal(patchSharedVideoTokenPool(), true);
+    const hitsBefore = perfStats.videoPoolSharedHits;
+
+    // 1. 10 identical free tokens -> at most 3 shared decoders (phases 0, 1, 2)
+    for (const t of tokens) await t._draw();
+    const freeBases = new Set(tokens.map(t => t.texture.baseTexture));
+    assert.equal(freeBases.size, 3, "10 identical animated tokens share 3 phase-staggered decoders");
+    assert.equal(cloneCount, 3, "only 3 underlying cloneTexture calls made for 10 tokens");
+    assert.equal(perfStats.videoPoolSharedHits - hitsBefore, 7, "7 tokens reused an existing pool decoder");
+    assert.equal(playOffsets.length, 3, "VideoHelper.play only seeks/starts each phase once, not per sibling token");
+
+    // 2. 3 sync tokens (randomizeVideo=false) -> 1 shared decoder
+    for (const t of syncTokens) await t._draw();
+    const syncBases = new Set(syncTokens.map(t => t.texture.baseTexture));
+    assert.equal(syncBases.size, 1, "3 sync tokens share a single decoder");
+    assert.equal(cloneCount, 4);
+
+    // 3. Destroying one token calls baseTexture.destroy() without tearing down shared BaseTexture for siblings
+    const victim = tokens[0];
+    const sharedBase = victim.texture.baseTexture;
+    victim.destroyed = true;
+    sharedBase.destroy();
+    assert.equal(sharedBase.destroyed, false, "sibling tokens keep shared BaseTexture alive");
+    assert.equal(baseDestroyCount, 0);
+
+    // 4. Tile using the same .webm gets its own unpooled clone
+    const tile = new FakeTile();
+    await tile._draw();
+    assert.equal(cloneCount, 5, "Tile._draw bypasses token video pool");
+    assert.equal(freeBases.has(tile.texture.baseTexture), false);
+
+    // 5. Force prune on canvasTearDown cleanly destroys all pooled BaseTextures
+    pruneSharedVideoPool(true);
+    assert.equal(baseDestroyCount, 4, "all 4 pooled BaseTextures cleanly destroyed on teardown");
+    assert.equal(perfStats.videoPoolEntries, 0);
+  } finally {
+    unregisterWrapper("gpu:videoPoolTokenDraw");
+    unregisterWrapper("gpu:videoPoolTileDraw");
+    unregisterWrapper("gpu:videoPoolCloneTexture");
+    unregisterWrapper("gpu:videoPoolPlay");
+    _resetVideoPoolForTests();
+    globalThis.foundry = prevFoundry;
+    globalThis.canvas = prevCanvas;
+    globalThis.game = prevGame;
+    globalThis.PIXI = prevPixi;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfVideoCulling = prevVc;
+  }
+});
+
+test("notifyDynamicEdgeMutation suspends animated-vision throttling during live door swings and resumes after 250ms", async () => {
+  const {
+    notifyDynamicEdgeMutation,
+    isDynamicEdgeAnimating,
+    shouldThrottleAnimRestrictVisibility,
+    resetCpuCaches
+  } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfCpuPerception = true;
+  resetCpuCaches();
+  try {
+    assert.equal(isDynamicEdgeAnimating(1000), false);
+    notifyDynamicEdgeMutation(1000);
+    assert.equal(isDynamicEdgeAnimating(1050), true, "active within 250ms after direct CanvasEdges mutation");
+    assert.equal(shouldThrottleAnimRestrictVisibility({ visible: true }, 1050), false, "restrictVisibility is not throttled while animated door edges move");
+    assert.equal(isDynamicEdgeAnimating(1300), false, "returns to worker/throttled fast path 250ms after door settles");
+  } finally {
+    resetCpuCaches();
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("patchSceneScopedReset avoids full 2000+ embedded document Scene.reset on single Token/Wall updates while keeping full reset for Levels and manual calls", async () => {
+  const { patchSceneScopedReset } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG, perfStats, unregisterWrapper } = await import("../scripts/perf-patcher.mjs");
+  const prevConfig = globalThis.CONFIG;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfCpuPerception = true;
+  try {
+    let fullResets = 0;
+    let tokPrep = 0;
+    let otherTokPrep = 0;
+    class FakeScene {
+      constructor() {
+        this.dimensions = { width: 7000, height: 7000 };
+        this.tokens = new Map([
+          ["t1", { _safePrepareData() { tokPrep++; } }],
+          ["t2", { _safePrepareData() { otherTokPrep++; } }]
+        ]);
+      }
+      _dispatchDescendantDocumentEvents() {}
+      reset() { fullResets++; }
+    }
+    globalThis.CONFIG = { Scene: { documentClass: FakeScene } };
+    globalThis.libWrapper = {
+      register(_mod, target, fn) {
+        const parts = target.split(".");
+        const prop = parts.pop();
+        let owner = globalThis;
+        for (const p of parts) owner = owner[p];
+        const orig = owner[prop];
+        owner[prop] = function (...args) {
+          return fn.call(this, (...a) => orig.apply(this, a), ...args);
+        };
+      },
+      unregister() {}
+    };
+
+    assert.equal(patchSceneScopedReset(), true);
+    const scene = new FakeScene();
+    const before = perfStats.sceneResetsScoped;
+
+    // 1. Token update -> scoped reset prepares only t1, skips full Scene.reset()
+    scene._dispatchDescendantDocumentEvents("preUpdate", "tokens", [[{ _id: "t1", x: 500 }]]);
+    scene.reset();
+    scene._dispatchDescendantDocumentEvents("onUpdate", "tokens", [[{ _id: "t1" }]]);
+    assert.equal(fullResets, 0, "single token update skips full Scene.reset");
+    assert.equal(tokPrep, 1, "updated token gets _safePrepareData");
+    assert.equal(otherTokPrep, 0, "untouched sibling tokens are not re-prepared");
+    assert.equal(perfStats.sceneResetsScoped, before + 1);
+
+    // 2. Level update -> runs full Scene.reset()
+    scene._dispatchDescendantDocumentEvents("preUpdate", "levels", [[{ _id: "lvl1" }]]);
+    scene.reset();
+    assert.equal(fullResets, 1, "level updates always run full Scene.reset");
+
+    // 3. Direct manual scene.reset() -> runs full Scene.reset()
+    scene.reset();
+    assert.equal(fullResets, 2, "manual scene.reset always runs full reset");
+  } finally {
+    unregisterWrapper("cpu:sceneScopedResetDispatch");
+    unregisterWrapper("cpu:sceneScopedReset");
+    globalThis.CONFIG = prevConfig;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
   }
 });
