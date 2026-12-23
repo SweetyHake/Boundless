@@ -91,6 +91,7 @@ export const perfStats = {
   videoUpdatesRun: 0,
   videoUpdatesThrottled: 0,
   videoUpdatesDeferred: 0,
+  videoCanPlayDeferred: 0,
   interfaceVoidFilterSkipped: 0,
 
   // CPU
@@ -145,10 +146,14 @@ export const perfStats = {
   startupItemsDeferred: 0,
   startupItemsFlushed: 0,
   sceneResetsScoped: 0,
+  controlVisionCoalesced: 0,
+  inactiveTokenResetsSkipped: 0,
+  actorDeltaPreparesSkipped: 0,
 
   // UI & Sheets & Chat & Uploads
   sheetRendersMerged: 0,
   sheetRendersDeferred: 0,
+  sheetHiddenTabsDeferred: 0,
   closedSheetsReleased: 0,
   uiWidgetRendersMerged: 0,
   chatMessagesUnloaded: 0,

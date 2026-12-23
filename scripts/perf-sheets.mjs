@@ -378,6 +378,180 @@ const _widgetMerger = createSheetRenderMerger({
   onMerged: () => { perfStats.uiWidgetRendersMerged++; }
 });
 
+export function createLazyHiddenTabsController({
+  isEnabled = () => Boolean(PERF_CONFIG.perfEnabled && PERF_CONFIG.perfSheetRenderMerge),
+  onDeferred = () => { perfStats.sheetHiddenTabsDeferred++; }
+} = {}) {
+  const dirtyBySheet = new WeakMap();
+  const activeSheets = new Set();
+
+  const getTabPartIds = (sheet) => {
+    const rawTabs = sheet?.constructor?.TABS;
+    if (!rawTabs) return null;
+    const ids = new Set();
+    if (Array.isArray(rawTabs)) {
+      for (const t of rawTabs) {
+        if (typeof t?.tab === "string" && t.tab) ids.add(t.tab);
+      }
+    } else if (typeof rawTabs === "object") {
+      const primary = rawTabs.primary?.tabs;
+      if (Array.isArray(primary)) {
+        for (const t of primary) {
+          if (typeof t?.id === "string" && t.id) ids.add(t.id);
+          else if (typeof t?.tab === "string" && t.tab) ids.add(t.tab);
+        }
+      }
+    }
+    return ids.size > 1 ? ids : null;
+  };
+
+  return {
+    filterRenderParts(sheet, options, callerSpecifiedParts) {
+      if (!sheet || !options) return 0;
+      if (!isEnabled()) {
+        dirtyBySheet.delete(sheet);
+        activeSheets.delete(sheet);
+        return 0;
+      }
+      if (options.isFirstRender || !sheet.rendered || !sheet.element || sheet.actor?.limited) {
+        dirtyBySheet.delete(sheet);
+        activeSheets.delete(sheet);
+        return 0;
+      }
+      if (sheet.element.classList?.contains?.("tidy5e-sheet")) return 0;
+      if (!Array.isArray(options.parts) || !options.parts.length) return 0;
+
+      if (callerSpecifiedParts) {
+        const existing = dirtyBySheet.get(sheet);
+        if (existing) {
+          for (const p of options.parts) existing.delete(p);
+          if (!existing.size) {
+            dirtyBySheet.delete(sheet);
+            activeSheets.delete(sheet);
+          }
+        }
+        return 0;
+      }
+
+      const tabIds = getTabPartIds(sheet);
+      const activeTab = sheet.tabGroups?.primary;
+      if (!tabIds || !activeTab || !tabIds.has(activeTab)) return 0;
+
+      let dirty = dirtyBySheet.get(sheet);
+      const nextParts = [];
+      let deferred = 0;
+
+      for (let i = 0; i < options.parts.length; i++) {
+        const partId = options.parts[i];
+        if (!tabIds.has(partId) || partId === activeTab || !/^[A-Za-z0-9_-]+$/.test(partId)) {
+          nextParts.push(partId);
+          dirty?.delete(partId);
+          continue;
+        }
+        const section = sheet.element.querySelector?.(`[data-application-part="${partId}"]`);
+        if (section && section.classList?.contains?.("tab") && !section.classList?.contains?.("active")) {
+          // Clear stale hidden inputs so FormDataExtended cannot submit outdated values from a skipped tab.
+          if (typeof section.replaceChildren === "function") section.replaceChildren();
+          else section.innerHTML = "";
+          if (!dirty) {
+            dirty = new Set();
+            dirtyBySheet.set(sheet, dirty);
+          }
+          dirty.add(partId);
+          activeSheets.add(sheet);
+          deferred++;
+          onDeferred(partId, sheet);
+        } else {
+          nextParts.push(partId);
+          dirty?.delete(partId);
+        }
+      }
+
+      if (deferred > 0) options.parts = nextParts;
+      if (dirty && !dirty.size) {
+        dirtyBySheet.delete(sheet);
+        activeSheets.delete(sheet);
+      }
+      return deferred;
+    },
+
+    onTabChanged(sheet, tab, group) {
+      if (!sheet || !tab || (group && group !== "primary")) return false;
+      const dirty = dirtyBySheet.get(sheet);
+      if (!dirty?.has(tab)) return false;
+      dirty.delete(tab);
+      if (!dirty.size) {
+        dirtyBySheet.delete(sheet);
+        activeSheets.delete(sheet);
+      }
+      if (sheet.rendered && !sheet.minimized) {
+        try {
+          sheet.render({ parts: [tab] });
+          return true;
+        } catch {}
+      }
+      return false;
+    },
+
+    onClose(sheet) {
+      dirtyBySheet.delete(sheet);
+      activeSheets.delete(sheet);
+    },
+
+    hasDirtyTab(sheet, tab) {
+      return Boolean(dirtyBySheet.get(sheet)?.has(tab));
+    },
+
+    flushAll() {
+      for (const sheet of Array.from(activeSheets)) {
+        const dirty = dirtyBySheet.get(sheet);
+        dirtyBySheet.delete(sheet);
+        activeSheets.delete(sheet);
+        if (!dirty?.size || !sheet.rendered) continue;
+        try {
+          sheet.render({ parts: Array.from(dirty) });
+        } catch {}
+      }
+    }
+  };
+}
+
+const _lazyHiddenTabs = createLazyHiddenTabsController();
+let _lazyTabsPatched = false;
+
+export function patchActorSheetLazyHiddenTabs() {
+  if (_lazyTabsPatched) return true;
+  const BaseActorSheet = globalThis.dnd5e?.applications?.actor?.BaseActorSheet;
+  if (
+    typeof BaseActorSheet?.prototype?._configureRenderOptions !== "function" ||
+    typeof BaseActorSheet?.prototype?.changeTab !== "function"
+  ) {
+    return false;
+  }
+
+  const basePath = "dnd5e.applications.actor.BaseActorSheet.prototype";
+  const okOpts = wrapPathMethod(`${basePath}._configureRenderOptions`, async function (wrapped, options) {
+    const callerSpecifiedParts = Array.isArray(options?.parts) && options.parts.length > 0;
+    const res = await wrapped(options);
+    _lazyHiddenTabs.filterRenderParts(this, options, callerSpecifiedParts);
+    return res;
+  }, { key: "sheets:lazyHiddenTabsOptions", type: "WRAPPER", perfMode: "FAST" });
+
+  const okTab = wrapPathMethod(`${basePath}.changeTab`, function (wrapped, tab, group, options) {
+    const res = wrapped(tab, group, options);
+    _lazyHiddenTabs.onTabChanged(this, tab, group);
+    return res;
+  }, { key: "sheets:lazyHiddenTabsChangeTab", type: "WRAPPER", perfMode: "FAST", ignoreConflictsWith: ["gridventory"] });
+
+  if (okOpts && okTab) _lazyTabsPatched = true;
+  return _lazyTabsPatched;
+}
+
+export function _resetLazyHiddenTabsForTests() {
+  _lazyTabsPatched = false;
+  _lazyHiddenTabs.flushAll();
+}
+
 function patchDiscoveredSheetClasses() {
   const targets = [
     ...collectDnd5eAndTidySheetTargets(globalThis).map(t => ({ ...t, merger: _merger, prefix: "sheets" })),
@@ -408,7 +582,10 @@ function patchDiscoveredSheetClasses() {
     if (typeof cls.prototype?.close === "function") {
       wrapPathMethod(`${path}.prototype.close`, function () {
         merger.onClose(this);
-        if (merger === _merger) _sheetReleaser.schedule(this);
+        if (merger === _merger) {
+          _lazyHiddenTabs.onClose(this);
+          _sheetReleaser.schedule(this);
+        }
       }, { key: `${prefix}:${path}:close`, type: "LISTENER" });
     }
     if (merger === _merger && typeof cls.prototype?.maximize === "function") {
@@ -423,11 +600,13 @@ function patchDiscoveredSheetClasses() {
     patched++;
   }
 
+  patchActorSheetLazyHiddenTabs();
   return patched;
 }
 
 export function refreshSheetPerfSettings() {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfSheetRenderMerge) {
+    _lazyHiddenTabs.flushAll();
     _merger.settleAll();
     _widgetMerger.settleAll();
     _sheetReleaser.clearAll();
@@ -446,6 +625,7 @@ export function installSheetPerfEngine() {
     _sheetReleaser.cancel(app);
   });
   Hooks.on("closeApplicationV2", (app) => {
+    _lazyHiddenTabs.onClose(app);
     _sheetReleaser.schedule(app);
   });
 }

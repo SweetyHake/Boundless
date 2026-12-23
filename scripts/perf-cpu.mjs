@@ -2207,6 +2207,7 @@ export function resetCpuCaches({ flushPending = false } = {}) {
   _lightSrcStateCache = new WeakMap();
   _lightSrcGlobalSig = "";
   _lightingFieldsDirty = false;
+  _controlVisionDirty = false;
   clearAnimFlushTimers();
   _measureCaches = new WeakMap();
   _fogGuardSnap.clear();
@@ -3172,6 +3173,267 @@ export function patchSceneScopedReset() {
   return Boolean(okDispatch && okReset);
 }
 
+let _controlVisionDepth = 0;
+let _controlVisionTarget = null;
+let _controlVisionDirty = false;
+let _controlVisionScheduled = false;
+
+export function isUnchangedActiveVisionSource(token) {
+  if (!token || token.destroyed) return false;
+  const v = token.vision;
+  if (!v || !v.active || v.object !== token) return false;
+  if (typeof token._isVisionSource === "function" && !token._isVisionSource()) return false;
+  const docLevel = token.document?.level;
+  if (docLevel && v.level?.id && v.level.id !== docLevel) return false;
+  const center = typeof token.getCenterPoint === "function" ? token.getCenterPoint() : token.center;
+  if (center && (Math.abs(v.x - center.x) > 0.5 || Math.abs(v.y - center.y) > 0.5)) return false;
+  const elev = Number(token.document?.elevation ?? 0);
+  if (Number.isFinite(v.elevation) && Math.abs(v.elevation - elev) > 1e-3) return false;
+  if (Number.isFinite(v.data?.rotation) && Number.isFinite(token.document?.rotation) && Math.abs(v.data.rotation - token.document.rotation) > 1e-3) return false;
+  return true;
+}
+
+export function flushCoalescedControlVision() {
+  _controlVisionScheduled = false;
+  if (!_controlVisionDirty) return;
+  _controlVisionDirty = false;
+  const c = globalThis.canvas;
+  if (!c?.ready) return;
+  const tokens = c.tokens?.placeables;
+  if (!tokens?.length) return;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok || tok.destroyed) continue;
+    if (typeof tok._isVisionSource === "function") {
+      const want = Boolean(tok._isVisionSource());
+      if (!tok.vision && !want) continue;
+      if (want && isUnchangedActiveVisionSource(tok)) continue;
+    }
+    try {
+      tok.initializeVisionSource();
+    } catch {}
+  }
+}
+
+export function patchControlVisionCoalesce() {
+  const TokenCls = globalThis.CONFIG?.Token?.objectClass ?? globalThis.foundry?.canvas?.placeables?.Token;
+  if (
+    !TokenCls?.prototype?._onControl ||
+    !TokenCls?.prototype?._onRelease ||
+    !TokenCls?.prototype?.initializeVisionSource
+  ) {
+    return false;
+  }
+  const basePath = globalThis.CONFIG?.Token?.objectClass
+    ? "CONFIG.Token.objectClass.prototype"
+    : "foundry.canvas.placeables.Token.prototype";
+
+  const okControl = wrapPathMethod(`${basePath}._onControl`, function (wrapped, ...args) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return wrapped(...args);
+    const prevTarget = _controlVisionTarget;
+    _controlVisionDepth++;
+    _controlVisionTarget = this;
+    try {
+      return wrapped(...args);
+    } finally {
+      _controlVisionDepth--;
+      _controlVisionTarget = prevTarget;
+    }
+  }, { key: "cpu:controlVisionOnControl", type: "WRAPPER", perfMode: "FAST" });
+
+  const okRelease = wrapPathMethod(`${basePath}._onRelease`, function (wrapped, ...args) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return wrapped(...args);
+    const prevTarget = _controlVisionTarget;
+    _controlVisionDepth++;
+    _controlVisionTarget = null;
+    try {
+      return wrapped(...args);
+    } finally {
+      _controlVisionDepth--;
+      _controlVisionTarget = prevTarget;
+    }
+  }, { key: "cpu:controlVisionOnRelease", type: "WRAPPER", perfMode: "FAST" });
+
+  const okInit = wrapPathMethod(`${basePath}.initializeVisionSource`, function (wrapped, opts) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception || _controlVisionDepth <= 0 || opts?.deleted) {
+      return wrapped(opts);
+    }
+    if (this === _controlVisionTarget) {
+      if (isUnchangedActiveVisionSource(this)) {
+        perfStats.controlVisionCoalesced++;
+        return;
+      }
+      return wrapped(opts);
+    }
+    _controlVisionDirty = true;
+    perfStats.controlVisionCoalesced++;
+    if (!_controlVisionScheduled) {
+      _controlVisionScheduled = true;
+      queueMicrotask(flushCoalescedControlVision);
+    }
+  }, { key: "cpu:controlVisionInit", type: "MIXED", perfMode: "FAST" });
+
+  return Boolean(okControl && okRelease && okInit);
+}
+
+let _actorPrepareDepth = 0;
+
+export function flushDeferredSceneTokenResets(scene) {
+  const tokens = scene?.tokens;
+  if (!tokens) return 0;
+  let flushed = 0;
+  for (const td of tokens) {
+    if (!td || !td._blDeferredActorReset) continue;
+    td._blDeferredActorReset = false;
+    try {
+      td.reset();
+      flushed++;
+    } catch {}
+  }
+  return flushed;
+}
+
+export function patchInactiveTokenResetGuard() {
+  const ActorCls = globalThis.CONFIG?.Actor?.documentClass ?? globalThis.foundry?.documents?.Actor;
+  const TokenDocCls = globalThis.CONFIG?.Token?.documentClass ?? globalThis.foundry?.documents?.TokenDocument;
+  if (!ActorCls?.prototype?.prepareData || !TokenDocCls?.prototype?.reset) return false;
+
+  const actorPath = globalThis.CONFIG?.Actor?.documentClass
+    ? "CONFIG.Actor.documentClass.prototype"
+    : "foundry.documents.Actor.prototype";
+  const tokenDocPath = globalThis.CONFIG?.Token?.documentClass
+    ? "CONFIG.Token.documentClass.prototype"
+    : "foundry.documents.TokenDocument.prototype";
+
+  const okActor = wrapPathMethod(`${actorPath}.prepareData`, function (wrapped, ...args) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return wrapped(...args);
+    _actorPrepareDepth++;
+    try {
+      return wrapped(...args);
+    } finally {
+      _actorPrepareDepth--;
+    }
+  }, { key: "cpu:inactiveTokenResetActorPrep", type: "WRAPPER", perfMode: "FAST" });
+
+  const okTokenReset = wrapPathMethod(`${tokenDocPath}.reset`, function (wrapped, ...args) {
+    if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && _actorPrepareDepth > 0) {
+      const scene = this?.parent;
+      const activeScene = globalThis.canvas?.ready ? globalThis.canvas?.scene : null;
+      const inInactiveScene = Boolean(
+        scene &&
+        scene.documentName === "Scene" &&
+        activeScene &&
+        scene !== activeScene &&
+        this.id &&
+        scene.tokens?.get?.(this.id) === this
+      );
+      if (inInactiveScene) {
+        this._blDeferredActorReset = true;
+        perfStats.inactiveTokenResetsSkipped++;
+        return;
+      }
+    }
+    if (this?._blDeferredActorReset) this._blDeferredActorReset = false;
+    return wrapped(...args);
+  }, { key: "cpu:inactiveTokenResetGuard", type: "MIXED", perfMode: "FAST" });
+
+  return Boolean(okActor && okTokenReset);
+}
+
+let _inUpdateSyntheticActorDepth = 0;
+let _suppressTempActorPrepareDepth = 0;
+let _activeSyntheticTarget = null;
+/** @type {WeakMap<object, { skipped: boolean }>} */
+const _deferredDeltaPrepareState = new WeakMap();
+
+export function patchActorDeltaSinglePrepare() {
+  const ActorDeltaCls = globalThis.CONFIG?.ActorDelta?.documentClass ?? globalThis.foundry?.documents?.ActorDelta;
+  const ActorCls = globalThis.CONFIG?.Actor?.documentClass ?? globalThis.foundry?.documents?.Actor;
+  if (
+    !ActorDeltaCls?.prototype?.updateSource ||
+    !ActorDeltaCls?.prototype?.updateSyntheticActor ||
+    !ActorDeltaCls?.prototype?.apply ||
+    !ActorCls?.prototype?.prepareData
+  ) {
+    return false;
+  }
+
+  const deltaPath = globalThis.CONFIG?.ActorDelta?.documentClass
+    ? "CONFIG.ActorDelta.documentClass.prototype"
+    : "foundry.documents.ActorDelta.prototype";
+  const actorPath = globalThis.CONFIG?.Actor?.documentClass
+    ? "CONFIG.Actor.documentClass.prototype"
+    : "foundry.documents.Actor.prototype";
+
+  const okUpdateSource = wrapPathMethod(`${deltaPath}.updateSource`, function (wrapped, changes, options) {
+    const syn = this?.syntheticActor;
+    if (
+      !PERF_CONFIG.perfEnabled ||
+      !PERF_CONFIG.perfCpuPerception ||
+      options?.dryRun ||
+      !syn ||
+      !this?.parent?.baseActor ||
+      _deferredDeltaPrepareState.has(syn)
+    ) {
+      return wrapped(changes, options);
+    }
+    const state = { skipped: false };
+    _deferredDeltaPrepareState.set(syn, state);
+    try {
+      return wrapped(changes, options);
+    } finally {
+      _deferredDeltaPrepareState.delete(syn);
+      if (state.skipped && this.syntheticActor === syn && !syn.destroyed) {
+        if (typeof syn._safePrepareData === "function") syn._safePrepareData();
+        else syn.prepareData?.();
+      }
+    }
+  }, { key: "cpu:actorDeltaUpdateSourceCoalesce", type: "WRAPPER", perfMode: "FAST" });
+
+  const okUpdateSynthetic = wrapPathMethod(`${deltaPath}.updateSyntheticActor`, function (wrapped, ...args) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return wrapped(...args);
+    _inUpdateSyntheticActorDepth++;
+    try {
+      return wrapped(...args);
+    } finally {
+      _inUpdateSyntheticActorDepth--;
+    }
+  }, { key: "cpu:actorDeltaUpdateSynthetic", type: "WRAPPER", perfMode: "FAST" });
+
+  const okApply = wrapPathMethod(`${deltaPath}.apply`, function (wrapped, ...args) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception || _inUpdateSyntheticActorDepth <= 0) {
+      return wrapped(...args);
+    }
+    const prevTarget = _activeSyntheticTarget;
+    _activeSyntheticTarget = this?.syntheticActor ?? null;
+    _suppressTempActorPrepareDepth++;
+    try {
+      return wrapped(...args);
+    } finally {
+      _suppressTempActorPrepareDepth--;
+      _activeSyntheticTarget = prevTarget;
+    }
+  }, { key: "cpu:actorDeltaApplySkipTempPrep", type: "WRAPPER", perfMode: "FAST" });
+
+  const okActorPrep = wrapPathMethod(`${actorPath}.prepareData`, function (wrapped, ...args) {
+    if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception) {
+      if (_suppressTempActorPrepareDepth > 0 && this !== _activeSyntheticTarget) {
+        perfStats.actorDeltaPreparesSkipped++;
+        return;
+      }
+      const deferred = _deferredDeltaPrepareState.get(this);
+      if (deferred) {
+        deferred.skipped = true;
+        perfStats.actorDeltaPreparesSkipped++;
+        return;
+      }
+    }
+    return wrapped(...args);
+  }, { key: "cpu:actorDeltaSinglePrepare", type: "MIXED", perfMode: "FAST" });
+
+  return Boolean(okUpdateSource && okUpdateSynthetic && okApply && okActorPrep);
+}
+
 export function installCpuPerfEngine() {
   if (_cpuInstalled) return;
   _cpuInstalled = true;
@@ -3212,8 +3474,14 @@ export function installCpuPerfEngine() {
   patchCellVisibilityAndSweeps();
   patchFastClockwiseSweep();
   patchSceneScopedReset();
+  patchControlVisionCoalesce();
+  patchInactiveTokenResetGuard();
+  patchActorDeltaSinglePrepare();
   installVisionWorkerPatch(() => _geometryVer + _edgeVer * 1000003);
 
+  Hooks.on("canvasInit", (c) => {
+    flushDeferredSceneTokenResets(c?.scene);
+  });
   Hooks.on("canvasReady", () => {
     resetCpuCaches();
     bindFogExploredListener();

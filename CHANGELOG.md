@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.2
+
+- Collapse triple `Actor#prepareData` calls during unlinked token updates (`ActorDelta#updateSource` / `#updateSyntheticActor`) into a single final preparation pass, cutting AoE damage CPU time by ~4x
+- Defer re-rendering of hidden inactive `BaseActorSheet` tabs (such as large `spells` and `inventory` tabs) on subsequent updates while clearing stale hidden DOM inputs for `FormDataExtended` safety, then render targeted `{ parts: [tab] }` on tab switch
+- Coalesce `Token#_onControl` and `#_onRelease` vision-source loops into one microtask pass and skip re-computing unchanged active vision sources during multi-token selection
+- Skip inactive-scene `TokenDocument#reset` cascades triggered during `Actor#prepareData` (e.g. status toggles across multi-scene worlds) and flush deferred tokens cleanly on `canvasInit`
+- Stagger bursty `PIXI.VideoResource#_onCanPlay` uploads across animation frames (2 per frame, skipping protected scene backgrounds and background tabs) to eliminate scene-entry video upload stalls
+
 ## 1.4.1
 
 - Add shared video-token decoder pool (`VideoHelper#cloneTexture`) that deduplicates identical `.webm` animated tokens (including Dynamic Token Ring subjects) into 1-3 phase-staggered decoders while keeping native `HTMLVideoElement` compatibility and safely guarding `BaseTexture#destroy`

@@ -3890,3 +3890,419 @@ test("patchSceneScopedReset avoids full 2000+ embedded document Scene.reset on s
     PERF_CONFIG.perfCpuPerception = prevCpu;
   }
 });
+
+test("patchControlVisionCoalesce reduces O(K*N) multi-token control vision initializations to a single coalesced pass", async () => {
+  const { patchControlVisionCoalesce } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG, perfStats, unregisterWrapper } = await import("../scripts/perf-patcher.mjs");
+  const prevConfig = globalThis.CONFIG;
+  const prevCanvas = globalThis.canvas;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfCpuPerception = true;
+  try {
+    let initCalls = 0;
+    const placeables = [];
+    class FakeToken {
+      constructor(id, x, y) {
+        this.id = id;
+        this.x = x;
+        this.y = y;
+        this.controlled = false;
+        this.destroyed = false;
+        this.vision = null;
+        this.document = { elevation: 0, level: "lvl1" };
+        this.layer = { placeables };
+      }
+      getCenterPoint() { return { x: this.x, y: this.y }; }
+      _isVisionSource() { return this.controlled; }
+      _onControl() {
+        this.controlled = true;
+        for (const t of this.layer.placeables) t.initializeVisionSource();
+      }
+      _onRelease() {
+        this.controlled = false;
+        for (const t of this.layer.placeables) t.initializeVisionSource();
+      }
+      initializeVisionSource({ deleted = false } = {}) {
+        initCalls++;
+        if (deleted || !this._isVisionSource()) {
+          this.vision = null;
+          return;
+        }
+        this.vision = { active: true, object: this, x: this.x, y: this.y, elevation: 0, level: { id: "lvl1" } };
+      }
+    }
+    for (let i = 0; i < 40; i++) placeables.push(new FakeToken(`t${i}`, i * 100, 100));
+    globalThis.CONFIG = { Token: { objectClass: FakeToken } };
+    globalThis.canvas = { ready: true, tokens: { placeables } };
+    globalThis.libWrapper = {
+      register(_mod, target, fn) {
+        const parts = target.split(".");
+        const prop = parts.pop();
+        let owner = globalThis;
+        for (const p of parts) owner = owner[p];
+        const orig = owner[prop];
+        owner[prop] = function (...args) {
+          return fn.call(this, (...a) => orig.apply(this, a), ...args);
+        };
+      },
+      unregister() {}
+    };
+
+    assert.equal(patchControlVisionCoalesce(), true);
+    const before = perfStats.controlVisionCoalesced;
+
+    // Select 8 tokens in a synchronous batch (without patch: 8 * 40 = 320 calls)
+    for (let i = 0; i < 8; i++) placeables[i]._onControl();
+    // Synchronously each controlled token already has its own vision initialized!
+    assert.equal(initCalls, 8, "each controlled token initializes itself synchronously once");
+    assert.ok(placeables[7].vision?.active, "newly controlled token vision is ready synchronously");
+    // Flush microtask
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(initCalls, 8, "coalesced flush skips already-active unchanged vision sources and non-sources");
+    assert.ok(perfStats.controlVisionCoalesced > before);
+
+    // Release all 8 tokens in a synchronous batch -> one coalesced teardown pass (8 releases)
+    initCalls = 0;
+    for (let i = 0; i < 8; i++) placeables[i]._onRelease();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(initCalls, 8, "releasing 8 tokens calls initializeVisionSource once per released token");
+    assert.equal(placeables[0].vision, null);
+  } finally {
+    unregisterWrapper("cpu:controlVisionOnControl");
+    unregisterWrapper("cpu:controlVisionOnRelease");
+    unregisterWrapper("cpu:controlVisionInit");
+    globalThis.CONFIG = prevConfig;
+    globalThis.canvas = prevCanvas;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("patchInactiveTokenResetGuard skips inactive-scene TokenDocument.reset during Actor.prepareData and flushes on canvasInit", async () => {
+  const { patchInactiveTokenResetGuard, flushDeferredSceneTokenResets } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG, perfStats, unregisterWrapper } = await import("../scripts/perf-patcher.mjs");
+  const prevConfig = globalThis.CONFIG;
+  const prevCanvas = globalThis.canvas;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfCpuPerception = true;
+  try {
+    const activeScene = { id: "s1", documentName: "Scene", tokens: new Map() };
+    const inactiveScene = { id: "s2", documentName: "Scene", tokens: new Map() };
+    class FakeTokenDoc {
+      constructor(id, scene) {
+        this.id = id;
+        this.parent = scene;
+        this.resets = 0;
+      }
+      reset() { this.resets++; }
+    }
+    const tdActive = new FakeTokenDoc("td1", activeScene);
+    const tdInactive = new FakeTokenDoc("td2", inactiveScene);
+    activeScene.tokens.set(tdActive.id, tdActive);
+    inactiveScene.tokens.set(tdInactive.id, tdInactive);
+    const prevFlushTokens = inactiveScene.tokens;
+    inactiveScene.tokens[Symbol.iterator] = () => prevFlushTokens.values();
+
+    class FakeActor {
+      prepareData() {
+        tdActive.reset();
+        tdInactive.reset();
+      }
+    }
+    globalThis.CONFIG = { Actor: { documentClass: FakeActor }, Token: { documentClass: FakeTokenDoc } };
+    globalThis.canvas = { ready: true, scene: activeScene };
+    globalThis.libWrapper = {
+      register(_mod, target, fn) {
+        const parts = target.split(".");
+        const prop = parts.pop();
+        let owner = globalThis;
+        for (const p of parts) owner = owner[p];
+        const orig = owner[prop];
+        owner[prop] = function (...args) {
+          return fn.call(this, (...a) => orig.apply(this, a), ...args);
+        };
+      },
+      unregister() {}
+    };
+
+    assert.equal(patchInactiveTokenResetGuard(), true);
+    const before = perfStats.inactiveTokenResetsSkipped;
+    const actor = new FakeActor();
+    actor.prepareData();
+    assert.equal(tdActive.resets, 1, "active scene token resets immediately");
+    assert.equal(tdInactive.resets, 0, "inactive scene token reset is skipped during Actor.prepareData");
+    assert.equal(tdInactive._blDeferredActorReset, true);
+    assert.equal(perfStats.inactiveTokenResetsSkipped, before + 1);
+
+    // Direct manual reset outside Actor.prepareData still runs
+    tdInactive.reset();
+    assert.equal(tdInactive.resets, 1);
+    assert.equal(tdInactive._blDeferredActorReset, false);
+
+    // Defer again, then switch scene via canvasInit flush
+    actor.prepareData();
+    assert.equal(tdInactive._blDeferredActorReset, true);
+    const flushed = flushDeferredSceneTokenResets(inactiveScene);
+    assert.equal(flushed, 1);
+    assert.equal(tdInactive.resets, 2);
+    assert.equal(tdInactive._blDeferredActorReset, false);
+  } finally {
+    unregisterWrapper("cpu:inactiveTokenResetActorPrep");
+    unregisterWrapper("cpu:inactiveTokenResetGuard");
+    globalThis.CONFIG = prevConfig;
+    globalThis.canvas = prevCanvas;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("patchVideoCanPlayStagger spreads bursty PIXI.VideoResource._onCanPlay uploads across frames", async () => {
+  const { patchVideoCanPlayStagger, _resetVideoBudgetStateForTests } = await import("../scripts/perf-gpu.mjs");
+  const { PERF_CONFIG, perfStats, unregisterWrapper } = await import("../scripts/perf-patcher.mjs");
+  const prevPixi = globalThis.PIXI;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevVid = PERF_CONFIG.perfVideoCulling;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfVideoCulling = true;
+  _resetVideoBudgetStateForTests();
+  try {
+    const rafQueue = [];
+    globalThis.requestAnimationFrame = (cb) => { rafQueue.push(cb); return rafQueue.length; };
+    globalThis.cancelAnimationFrame = () => {};
+    let ran = 0;
+    class FakeVideoResource {
+      constructor(id) {
+        this.id = id;
+        this.destroyed = false;
+        this.source = { removeEventListener() {} };
+      }
+      _onCanPlay() { ran++; }
+    }
+    globalThis.PIXI = { VideoResource: FakeVideoResource };
+    globalThis.libWrapper = {
+      register(_mod, target, fn) {
+        const parts = target.split(".");
+        const prop = parts.pop();
+        let owner = globalThis;
+        for (const p of parts) owner = owner[p];
+        const orig = owner[prop];
+        owner[prop] = function (...args) {
+          return fn.call(this, (...a) => orig.apply(this, a), ...args);
+        };
+      },
+      unregister() {}
+    };
+
+    assert.equal(patchVideoCanPlayStagger(), true);
+    const before = perfStats.videoCanPlayDeferred;
+    const resources = Array.from({ length: 6 }, (_, i) => new FakeVideoResource(i));
+    for (const r of resources) r._onCanPlay();
+
+    assert.equal(ran, 2, "only 2 video _onCanPlay uploads execute synchronously in the burst frame");
+    assert.equal(perfStats.videoCanPlayDeferred, before + 4);
+    assert.equal(rafQueue.length, 1);
+
+    // Frame 2: next 2
+    rafQueue.shift()();
+    assert.equal(ran, 4);
+    assert.equal(rafQueue.length, 1);
+
+    // Frame 3: final 2
+    rafQueue.shift()();
+    assert.equal(ran, 6);
+    assert.equal(rafQueue.length, 0);
+  } finally {
+    _resetVideoBudgetStateForTests();
+    unregisterWrapper("gpu:videoCanPlayStagger");
+    globalThis.PIXI = prevPixi;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfVideoCulling = prevVid;
+  }
+});
+
+test("patchActorDeltaSinglePrepare collapses 3x synthetic Actor.prepareData per unlinked HP update into 1 final pass", async () => {
+  const { patchActorDeltaSinglePrepare } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG, perfStats, unregisterWrapper } = await import("../scripts/perf-patcher.mjs");
+  const prevConfig = globalThis.CONFIG;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfCpuPerception = true;
+  try {
+    let realActorPrepares = 0;
+    let tempActorPrepares = 0;
+    class FakeActor {
+      constructor(data, isTemp = false) {
+        this._source = { ...data };
+        this.isTemp = isTemp;
+        this.destroyed = false;
+        this._safePrepareData();
+      }
+      _safePrepareData() { this.prepareData(); }
+      prepareData() {
+        if (this.isTemp) tempActorPrepares++;
+        else realActorPrepares++;
+        this.derivedHp = this._source.hp * 2;
+      }
+      toObject() { return { ...this._source }; }
+      updateSource(changes) {
+        Object.assign(this._source, changes);
+        this._safePrepareData();
+      }
+    }
+    class FakeActorDelta {
+      constructor(syn) {
+        this.syntheticActor = syn;
+        this.parent = { isLinked: false, baseActor: { toObject: () => ({ hp: 50 }) } };
+        this._delta = {};
+      }
+      apply() {
+        return new FakeActor({ ...this.parent.baseActor.toObject(), ...this._delta }, true);
+      }
+      updateSyntheticActor() {
+        const tmp = this.apply();
+        this.syntheticActor.updateSource(tmp.toObject());
+      }
+      updateSource(changes) {
+        // Mirrors Foundry v14 ActorDelta#updateSource: 1) syn.updateSource, 2) super -> updateSyntheticActor -> apply() + syn.updateSource
+        this.syntheticActor.updateSource(changes);
+        Object.assign(this._delta, changes);
+        this.updateSyntheticActor();
+        return changes;
+      }
+    }
+
+    globalThis.CONFIG = {
+      Actor: { documentClass: FakeActor },
+      ActorDelta: { documentClass: FakeActorDelta }
+    };
+    globalThis.libWrapper = {
+      register(_mod, target, fn) {
+        const parts = target.split(".");
+        const prop = parts.pop();
+        let owner = globalThis;
+        for (const p of parts) owner = owner[p];
+        const orig = owner[prop];
+        owner[prop] = function (...args) {
+          return fn.call(this, (...a) => orig.apply(this, a), ...args);
+        };
+      },
+      unregister() {}
+    };
+
+    assert.equal(patchActorDeltaSinglePrepare(), true);
+    const syn = new FakeActor({ hp: 50 }, false);
+    const delta = new FakeActorDelta(syn);
+    realActorPrepares = 0;
+    tempActorPrepares = 0;
+    const beforeSkip = perfStats.actorDeltaPreparesSkipped;
+
+    // 1. Update via ActorDelta#updateSource -> exactly 1 prepareData on real syntheticActor, 0 on temp actor!
+    delta.updateSource({ hp: 38 });
+    assert.equal(realActorPrepares, 1, "exactly one final prepareData runs on syntheticActor");
+    assert.equal(tempActorPrepares, 0, "throwaway temp actor inside apply() skips prepareData");
+    assert.equal(syn._source.hp, 38);
+    assert.equal(syn.derivedHp, 76, "derived data reflects final updated source");
+    assert.equal(perfStats.actorDeltaPreparesSkipped, beforeSkip + 3, "2 intermediate syn prepares + 1 temp actor prepare skipped");
+
+    // 2. Direct delta.apply() outside updateSyntheticActor still runs prepareData normally
+    const direct = delta.apply();
+    assert.equal(tempActorPrepares, 1, "direct delta.apply() returns a fully prepared Actor");
+    assert.equal(direct.derivedHp, 76);
+  } finally {
+    unregisterWrapper("cpu:actorDeltaUpdateSourceCoalesce");
+    unregisterWrapper("cpu:actorDeltaUpdateSynthetic");
+    unregisterWrapper("cpu:actorDeltaApplySkipTempPrep");
+    unregisterWrapper("cpu:actorDeltaSinglePrepare");
+    globalThis.CONFIG = prevConfig;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("createLazyHiddenTabsController skips hidden ActorSheet tabs on re-renders, clears stale DOM, and renders on changeTab", async () => {
+  const { createLazyHiddenTabsController } = await import("../scripts/perf-sheets.mjs");
+  let deferredCount = 0;
+  const ctrl = createLazyHiddenTabsController({
+    isEnabled: () => true,
+    onDeferred: () => { deferredCount++; }
+  });
+
+  const makeSection = (active, isTab = true) => {
+    let cleared = 0;
+    return {
+      get cleared() { return cleared; },
+      classList: { contains: (c) => (c === "tab" && isTab) || (c === "active" && active) },
+      replaceChildren() { cleared++; }
+    };
+  };
+
+  const sections = {
+    details: makeSection(true, true),
+    spells: makeSection(false, true),
+    inventory: makeSection(false, true),
+    alwaysVisible: makeSection(false, false)
+  };
+  const renderCalls = [];
+  class FakeCharSheet {
+    static TABS = [{ tab: "details" }, { tab: "spells" }, { tab: "inventory" }, { tab: "alwaysVisible" }];
+    constructor() {
+      this.rendered = true;
+      this.minimized = false;
+      this.actor = { limited: false };
+      this.tabGroups = { primary: "details" };
+      this.element = {
+        classList: { contains: () => false },
+        querySelector: (sel) => {
+          const m = sel.match(/data-application-part="([^"]+)"/);
+          return m ? sections[m[1]] : null;
+        }
+      };
+    }
+    render(opts) { renderCalls.push(opts); }
+  }
+  const sheet = new FakeCharSheet();
+
+  // 1. First render keeps all parts untouched
+  const firstOpts = { isFirstRender: true, parts: ["header", "sidebar", "details", "spells", "inventory"] };
+  assert.equal(ctrl.filterRenderParts(sheet, firstOpts, false), 0);
+  assert.deepEqual(firstOpts.parts, ["header", "sidebar", "details", "spells", "inventory"]);
+
+  // 2. Subsequent re-render (e.g. HP edit on details tab) skips hidden .tab sections and keeps non-.tab sections untouched
+  const reOpts = { isFirstRender: false, parts: ["header", "sidebar", "details", "spells", "inventory", "alwaysVisible"] };
+  assert.equal(ctrl.filterRenderParts(sheet, reOpts, false), 2);
+  assert.deepEqual(reOpts.parts, ["header", "sidebar", "details", "alwaysVisible"]);
+  assert.equal(deferredCount, 2);
+  assert.equal(sections.spells.cleared, 1);
+  assert.equal(sections.inventory.cleared, 1);
+  assert.equal(sections.details.cleared, 0);
+  assert.equal(sections.alwaysVisible.cleared, 0, "non-.tab sections are never cleared or deferred");
+  assert.equal(ctrl.hasDirtyTab(sheet, "spells"), true);
+
+  // 3. Switching to hidden dirty tab triggers targeted { parts: ["spells"] } render
+  assert.equal(ctrl.onTabChanged(sheet, "spells", "primary"), true);
+  assert.deepEqual(renderCalls, [{ parts: ["spells"] }]);
+  assert.equal(ctrl.hasDirtyTab(sheet, "spells"), false);
+  // Explicit caller parts render is never filtered out
+  const explicitOpts = { isFirstRender: false, parts: ["spells"] };
+  assert.equal(ctrl.filterRenderParts(sheet, explicitOpts, true), 0);
+  assert.deepEqual(explicitOpts.parts, ["spells"]);
+});

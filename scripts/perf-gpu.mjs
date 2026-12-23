@@ -1749,6 +1749,8 @@ let _videoCullLastRun = 0;
 // Adaptive video upload throttling (screen-size LOD, per-frame stagger budget, active decoder cap)
 const VIDEO_FRAME_WINDOW_MS = 6;
 const VIDEO_UPLOAD_BUDGET_PER_FRAME = 2;
+const VIDEO_CANPLAY_WINDOW_MS = 10;
+const VIDEO_CANPLAY_PER_FRAME = 2;
 const MIN_VISIBLE_VIDEO_TOKEN_PX = 36;
 const MAX_ACTIVE_VIDEO_TOKENS = 6;
 const MAX_ACTIVE_SMALL_VIDEO_TOKENS = 4;
@@ -2088,7 +2090,14 @@ let _deferredVideoRafId = null;
 let _videoBudgetWindowStart = -Infinity;
 let _videoBudgetUsed = 0;
 let _videoUploadPatched = false;
+let _videoCanPlayPatched = false;
 let _videoVisibilityBound = false;
+const _deferredCanPlayQueue = [];
+const _deferredCanPlaySet = new Set();
+let _canPlayRafId = null;
+let _canPlayWindowStart = -Infinity;
+let _canPlayBudgetUsed = 0;
+let _flushingCanPlayQueue = false;
 
 export function resolveVideoMinIntervalMs(screenPx) {
   if (!Number.isFinite(screenPx) || screenPx >= 120) return 0;
@@ -2229,8 +2238,125 @@ function patchVideoResourceUpdates() {
   if (reg) _videoUploadPatched = true;
 }
 
+function isProtectedSceneVideo(src) {
+  if (!src) return false;
+  const primary = globalThis.canvas?.primary;
+  if (!primary) return false;
+  for (const layerObj of [primary.background, primary.foreground]) {
+    if (!layerObj) continue;
+    if (layerObj.texture?.baseTexture?.resource?.source === src) return true;
+    if (layerObj.mesh?.texture?.baseTexture?.resource?.source === src) return true;
+  }
+  return false;
+}
+
+function clearDeferredCanPlayQueue() {
+  if (_canPlayRafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
+    globalThis.cancelAnimationFrame(_canPlayRafId);
+  }
+  _canPlayRafId = null;
+  for (let i = 0; i < _deferredCanPlayQueue.length; i++) {
+    const res = _deferredCanPlayQueue[i]?.resource;
+    if (res && !res.destroyed && typeof res._resolve === "function") {
+      try {
+        const resolve = res._resolve;
+        res._resolve = null;
+        res._reject = null;
+        resolve(res);
+      } catch {}
+    }
+  }
+  _deferredCanPlayQueue.length = 0;
+  _deferredCanPlaySet.clear();
+  _canPlayBudgetUsed = 0;
+  _canPlayWindowStart = -Infinity;
+  _flushingCanPlayQueue = false;
+}
+
+function flushDeferredCanPlayQueue() {
+  _canPlayRafId = null;
+  if (!_deferredCanPlayQueue.length) return;
+  const limit = (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfVideoCulling)
+    ? VIDEO_CANPLAY_PER_FRAME
+    : _deferredCanPlayQueue.length;
+  let processed = 0;
+  _flushingCanPlayQueue = true;
+  try {
+    while (_deferredCanPlayQueue.length && processed < limit) {
+      const entry = _deferredCanPlayQueue.shift();
+      if (!entry) continue;
+      _deferredCanPlaySet.delete(entry.resource);
+      if (!entry.resource || entry.resource.destroyed) continue;
+      try {
+        entry.wrapped();
+      } catch {}
+      processed++;
+    }
+  } finally {
+    _flushingCanPlayQueue = false;
+  }
+  if (_deferredCanPlayQueue.length) {
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      _canPlayRafId = globalThis.requestAnimationFrame(flushDeferredCanPlayQueue);
+    } else {
+      flushDeferredCanPlayQueue();
+    }
+  } else if (globalThis.canvas?.ready) {
+    scheduleVideoCullingSync(16);
+  }
+}
+
+export function patchVideoCanPlayStagger() {
+  if (_videoCanPlayPatched) return true;
+  const proto = globalThis.PIXI?.VideoResource?.prototype;
+  if (!proto || typeof proto._onCanPlay !== "function") return false;
+  const reg = wrapPathMethod("PIXI.VideoResource.prototype._onCanPlay", function (wrapped, ...args) {
+    if (
+      !PERF_CONFIG.perfEnabled ||
+      !PERF_CONFIG.perfVideoCulling ||
+      _flushingCanPlayQueue ||
+      !this ||
+      this.destroyed ||
+      globalThis.document?.hidden ||
+      typeof globalThis.requestAnimationFrame !== "function" ||
+      isProtectedSceneVideo(this.source)
+    ) {
+      return wrapped(...args);
+    }
+    const now = performance.now();
+    if ((now - _canPlayWindowStart) >= VIDEO_CANPLAY_WINDOW_MS) {
+      _canPlayWindowStart = now;
+      _canPlayBudgetUsed = 0;
+    }
+    if (_canPlayBudgetUsed < VIDEO_CANPLAY_PER_FRAME) {
+      _canPlayBudgetUsed++;
+      return wrapped(...args);
+    }
+    // Detach listeners now so the browser does not re-fire canplay/canplaythrough while queued
+    const src = this.source;
+    if (src && typeof src.removeEventListener === "function") {
+      try {
+        src.removeEventListener("canplay", this._onCanPlay);
+        src.removeEventListener("canplaythrough", this._onCanPlay);
+      } catch {}
+    }
+    if (!_deferredCanPlaySet.has(this)) {
+      _deferredCanPlaySet.add(this);
+      _deferredCanPlayQueue.push({ resource: this, wrapped: () => wrapped(...args) });
+      perfStats.videoCanPlayDeferred++;
+      if (_canPlayRafId === null) {
+        _canPlayRafId = globalThis.requestAnimationFrame(flushDeferredCanPlayQueue);
+      }
+    }
+  }, { key: "gpu:videoCanPlayStagger", type: "MIXED", perfMode: "FAST" });
+  if (reg) _videoCanPlayPatched = true;
+  return Boolean(reg);
+}
+
 export function _resetVideoBudgetStateForTests() {
   clearDeferredVideoQueue();
+  clearDeferredCanPlayQueue();
+  _videoCanPlayPatched = false;
   _videoLodMeta = new WeakMap();
   _videoLastUploadAt = new WeakMap();
   _videoLastFrameStamp = new WeakMap();
@@ -2516,6 +2642,7 @@ export function installGpuPerfEngine() {
   }
 
   patchVideoResourceUpdates();
+  patchVideoCanPlayStagger();
   patchSharedVideoTokenPool();
   if (!_videoVisibilityBound && typeof globalThis.document?.addEventListener === "function") {
     _videoVisibilityBound = true;
@@ -2526,6 +2653,7 @@ export function installGpuPerfEngine() {
 
   Hooks.once("ready", () => {
     patchVideoResourceUpdates();
+    patchVideoCanPlayStagger();
     patchSharedVideoTokenPool();
     patchSequencerEmptyLayer();
     if (!isPrimePerfActive()) {
@@ -2548,6 +2676,7 @@ export function installGpuPerfEngine() {
       syncStageAntiAliasing();
     }
     applyDisableUiBlur();
+    scheduleVideoCullingSync(16);
     setTimeout(() => syncVideoTextureCulling(), 300);
   });
 
@@ -2576,6 +2705,7 @@ export function installGpuPerfEngine() {
     detachWallsBatcher();
     detachCursorCuller();
     restoreCulledVideos();
+    clearDeferredCanPlayQueue();
     pruneSharedVideoPool(true);
     disposeStageFxaaFilter();
   });
@@ -2596,6 +2726,9 @@ let _lastTokenBarsSig = null;
 
 export function refreshGpuPerfSettings() {
   applyDisableUiBlur();
+  if ((!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfVideoCulling) && _deferredCanPlayQueue.length) {
+    flushDeferredCanPlayQueue();
+  }
   syncVideoTextureCulling();
   if (isPrimePerfActive()) {
     syncStageAntiAliasing();
