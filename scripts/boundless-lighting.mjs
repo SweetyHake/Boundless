@@ -23,7 +23,8 @@ function isLightSourceDead(ls) {
   if (ls.attached === false) return true;
   const il = ls.layers?.illumination?.mesh;
   const co = ls.layers?.coloration?.mesh;
-  if (il?.destroyed || co?.destroyed) return true;
+  const dk = ls.layers?.darkness?.mesh;
+  if (il?.destroyed || co?.destroyed || dk?.destroyed) return true;
   return false;
 }
 
@@ -67,6 +68,7 @@ export const lightingMethods = {
     const darkness = canvas.environment?.darknessLevel ?? 0;
     const rangedChanged = this.lightBatch.syncDarknessLevel(darkness);
     this.lightBatch.attachTo(effects);
+    this.lightBatch.syncVisionModeVisibility?.();
     this._optimizeEffectsLayers(effects);
     if (this._lightFades?.size > 0) this._stepDynamicLightFades(0);
     this.tokenStreamer.onVisibilityChanged();
@@ -136,14 +138,34 @@ export const lightingMethods = {
     return false;
   },
 
+  _isIndoorLightVisibleToActiveVision(meta) {
+    if (!meta || !canvas?.effects?.visionSources?.size) return false;
+    const pxPerFt = (canvas.dimensions?.size || 100) / Math.max(0.001, Number(canvas.dimensions?.distance) || 5);
+    for (const vs of canvas.effects.visionSources) {
+      if (!vs?.active) continue;
+      const vsLevelId = vs.data?.level || canvas.level?.id;
+      if (vsLevelId && meta.levelId && vsLevelId !== meta.levelId) continue;
+      if (vs.light?.contains?.(meta.lx, meta.ly)) return true;
+      if (this.isPointUnderBakedRoof?.(vsLevelId, vs.x, vs.y, vs.elevation ?? 0)) {
+        const vRad = Math.min(MAX_LOS_RADIUS_PX, Math.max(vs.radius || 0, 60 * pxPerFt));
+        const maxD = vRad + (meta.dimPx || 0);
+        const dx = meta.lx - vs.x;
+        const dy = meta.ly - vs.y;
+        if (dx * dx + dy * dy <= maxD * maxD) return true;
+      }
+    }
+    return false;
+  },
+
   _retireSuppressedIndoorDynamicLights() {
     if (!this.active || !this.dynamicLights?.size || !this.lightBatch) return false;
     let retiredAny = false;
     for (const [lid, ls] of Array.from(this.dynamicLights.entries())) {
       const meta = this.lightBatch.lightMetaById.get(lid);
       if (!meta?.isIndoor) continue;
-      // Preserve indoor lights spilling through an open door so light does not snap off on macro zoom
-      if (!this.lightBatch.hideIndoorLights && this._isLightNearOpenDoor(meta)) continue;
+      // Preserve indoor lights spilling through an open door or illuminating an active vision source inside a room
+      // so tokens with sight.range=0 inside lit buildings never go blind on macro zoom-out
+      if (!this.lightBatch.hideIndoorLights && (this._isLightNearOpenDoor(meta) || this._isIndoorLightVisibleToActiveVision(meta))) continue;
       this._lightFades?.delete?.(lid);
       this._emit("dynamicLightRetire", { id: lid, light: ls, meta });
       if (ls && !ls.destroyed) { try { ls.destroy(); } catch {} }
@@ -229,15 +251,20 @@ export const lightingMethods = {
         }
       }
 
-      // 1b. Nearest lights to active visionSources (skip when box-selecting a crowd > 6 visionSources)
+      // 1b. Nearest lights to active visionSources (cap checked sources to 16 when a huge crowd is selected,
+      //     never disabling vision-driven dynamic lights outright when > 6 tokens are active!)
       const MAX_VISION_DYN_LIGHTS = 24;
-      if (canvas.effects?.visionSources?.size && canvas.effects.visionSources.size <= 6) {
+      const MAX_CHECKED_VISION_SOURCES = 16;
+      if (canvas.effects?.visionSources?.size) {
         const visionCandidates = new Map(); // lid -> minDistSq
+        let checkedVision = 0;
         for (const vs of canvas.effects.visionSources) {
           if (!vs?.active) continue;
+          if (++checkedVision > MAX_CHECKED_VISION_SOURCES) break;
           const vsLevelId = vs.data?.level || canvas.level?.id;
           const layer = this.levelLayers.get(vsLevelId);
           if (!layer?.spec?.sectors) continue;
+          const vsUnderRoof = Boolean(suppressUnseenIndoorForMacroRoof && this.isPointUnderBakedRoof?.(vsLevelId, vs.x, vs.y, vs.elevation ?? 0));
           const { simGrid, simSectorPx, spec } = layer;
           const vRad = Math.min(MAX_LOS_RADIUS_PX, Math.max(vs.radius || 0, 60 * pxPerFt));
           const sx0 = Math.max(0, Math.floor((vs.x - vRad - LIGHT_PAD_WORLD_PX) / simSectorPx));
@@ -256,7 +283,8 @@ export const lightingMethods = {
                 const lid = this.lightBatch.resolveLightId?.(rawLid) || rawLid;
                 if (neededDynLights.has(lid)) continue;
                 const meta = this.lightBatch.lightMetaById.get(lid);
-                if (!isMetaEligibleDyn(meta, vs)) continue;
+                const allowMacroIndoor = Boolean(vsUnderRoof || vs.light?.contains?.(meta?.lx, meta?.ly));
+                if (!isMetaEligibleDyn(meta, allowMacroIndoor)) continue;
                 const dx = meta.lx - vs.x;
                 const dy = meta.ly - vs.y;
                 const maxD = vRad + meta.dimPx;
@@ -278,7 +306,8 @@ export const lightingMethods = {
               const lid = this.lightBatch.resolveLightId?.(rawLid) || rawLid;
               if (neededDynLights.has(lid)) continue;
               const meta = this.lightBatch.lightMetaById.get(lid);
-              if (!isMetaEligibleDyn(meta, vs)) continue;
+              const allowMacroIndoor = Boolean(vsUnderRoof || vs.light?.contains?.(meta?.lx, meta?.ly));
+              if (!isMetaEligibleDyn(meta, allowMacroIndoor)) continue;
               const dx = meta.lx - vs.x;
               const dy = meta.ly - vs.y;
               const maxD = vRad + meta.dimPx;
@@ -409,42 +438,55 @@ export const lightingMethods = {
         }
       }
 
-      // Pre-index moved virtual walls (wallEdits dragged outside their original home sector) BEFORE addSimBubble
-      // so walls moved into previously empty sectors still enter neededSim and mount physics/LOS edges.
-      const movedWallsByLevelSk = new Map();
+      // Pre-index moved virtual walls (wallEdits dragged outside their original home sector) BEFORE addSimBubble,
+      // cached by wallEditsRev + visible levels so movement ticks avoid re-scanning wallEdits.
+      let movedWallsSig = `${this.wallEditsRev || 0}|`;
       for (const layer of this.visibleLevelLayers) {
         const lid = layer.level?.id;
         const lvlEdits = lid ? this.wallEdits?.get?.(lid) : null;
-        const sectors = layer.spec?.sectors;
-        const simSectorPx = layer.simSectorPx;
-        const simGrid = layer.simGrid;
-        if (!lvlEdits?.size || !sectors || !simSectorPx || !simGrid) continue;
-        const bySk = new Map();
-        for (const [wKey, ov] of lvlEdits) {
-          if (!ov) continue;
-          const parts = wKey.split(":");
-          if (parts.length !== 3) continue;
-          const [origSk, kind, idxStr] = parts;
-          const idx = Number(idxStr);
-          const raw = sectors[origSk]?.[kind]?.[idx] ?? null;
-          const seg = this.resolveVirtualWall(lid, kind, origSk, idx, raw);
-          if (!seg || !Array.isArray(seg.c) || seg.c.length < 4) continue;
-          const [x1, y1, x2, y2] = seg.c;
-          const sx0 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.min(x1, x2) / simSectorPx)));
-          const sy0 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.min(y1, y2) / simSectorPx)));
-          const sx1 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.max(x1, x2) / simSectorPx)));
-          const sy1 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.max(y1, y2) / simSectorPx)));
-          for (let sy = sy0; sy <= sy1; sy++) {
-            for (let sx = sx0; sx <= sx1; sx++) {
-              const tSk = `${sx}_${sy}`;
-              if (tSk === origSk) continue;
-              let list = bySk.get(tSk);
-              if (!list) { list = []; bySk.set(tSk, list); }
-              list.push({ kind, origSk, idx, seg });
+        movedWallsSig += `${lid || ""}:${lvlEdits?.size || 0}|`;
+      }
+      let movedWallsByLevelSk = (this._movedWallsCacheSig === movedWallsSig && this._movedWallsCacheMap)
+        ? this._movedWallsCacheMap
+        : null;
+      if (!movedWallsByLevelSk) {
+        movedWallsByLevelSk = new Map();
+        for (const layer of this.visibleLevelLayers) {
+          const lid = layer.level?.id;
+          const lvlEdits = lid ? this.wallEdits?.get?.(lid) : null;
+          const sectors = layer.spec?.sectors;
+          const simSectorPx = layer.simSectorPx;
+          const simGrid = layer.simGrid;
+          if (!lvlEdits?.size || !sectors || !simSectorPx || !simGrid) continue;
+          const bySk = new Map();
+          for (const [wKey, ov] of lvlEdits) {
+            if (!ov) continue;
+            const parts = wKey.split(":");
+            if (parts.length !== 3) continue;
+            const [origSk, kind, idxStr] = parts;
+            const idx = Number(idxStr);
+            const raw = sectors[origSk]?.[kind]?.[idx] ?? null;
+            const seg = this.resolveVirtualWall(lid, kind, origSk, idx, raw);
+            if (!seg || !Array.isArray(seg.c) || seg.c.length < 4) continue;
+            const [x1, y1, x2, y2] = seg.c;
+            const sx0 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.min(x1, x2) / simSectorPx)));
+            const sy0 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.min(y1, y2) / simSectorPx)));
+            const sx1 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.max(x1, x2) / simSectorPx)));
+            const sy1 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.max(y1, y2) / simSectorPx)));
+            for (let sy = sy0; sy <= sy1; sy++) {
+              for (let sx = sx0; sx <= sx1; sx++) {
+                const tSk = `${sx}_${sy}`;
+                if (tSk === origSk) continue;
+                let list = bySk.get(tSk);
+                if (!list) { list = []; bySk.set(tSk, list); }
+                list.push({ kind, origSk, idx, seg });
+              }
             }
           }
+          if (bySk.size) movedWallsByLevelSk.set(lid, bySk);
         }
-        if (bySk.size) movedWallsByLevelSk.set(lid, bySk);
+        this._movedWallsCacheSig = movedWallsSig;
+        this._movedWallsCacheMap = movedWallsByLevelSk;
       }
 
       // 2. Physics Wall Edges per Level (`level.edges`): around active tokens (controlled, player-owned,
@@ -661,7 +703,7 @@ export const lightingMethods = {
         }
       }
 
-      const actorEdgesChanged = Boolean(edgesChanged && (force || actorSimKey !== this._lastActorSimKey));
+      let actorEdgesChanged = Boolean(edgesChanged && (force || actorSimKey !== this._lastActorSimKey));
       if (actorEdgesChanged || !this._lastActorSimKey) this._lastActorSimKey = actorSimKey;
 
       const lightTouchesChangedSector = (meta) => {
@@ -726,6 +768,9 @@ export const lightingMethods = {
             }
             this._lightFades.delete(lid);
             this._emit("dynamicLightRetire", { id: lid, light: ls, meta: this.lightBatch.lightMetaById.get(lid) || null });
+            if (CONFIG.Canvas?.darknessSourceClass && ls instanceof CONFIG.Canvas.darknessSourceClass) {
+              actorEdgesChanged = true;
+            }
             if (ls && !ls.destroyed) { try { ls.destroy(); } catch {} }
             this.dynamicLights.delete(lid);
             this.lightBatch.setLightWeight(lid, 1.0);
@@ -773,7 +818,13 @@ export const lightingMethods = {
           const meta = this.lightBatch.lightMetaById.get(lid);
           if (!meta) continue;
           const [lx, ly, dimFt, brightFt, color, alpha, anim] = meta.raw;
-          const ls = new LightCls({ sourceId: `MegaLight.${lid}` });
+          const isNegativeLight = Boolean(meta.negative || (meta.luminosity ?? 0.5) < 0);
+          const DarkCls = CONFIG.Canvas?.darknessSourceClass;
+          const SourceCls = (isNegativeLight && DarkCls) ? DarkCls : LightCls;
+          const ls = new SourceCls({ sourceId: `MegaLight.${lid}` });
+          if (isNegativeLight && DarkCls && ls instanceof DarkCls) {
+            actorEdgesChanged = true;
+          }
           const isVpOnly = vpAnimOnlyIds.has(lid);
           ls._boundlessVpAnimOnly = isVpOnly;
           const initData = {
@@ -785,6 +836,7 @@ export const lightingMethods = {
             color, alpha,
             attenuation: meta.attenuation ?? 0.5,
             luminosity: meta.luminosity ?? 0.5,
+            ...(isNegativeLight ? { negative: true } : {}),
             shadows: meta.shadows ?? 0,
             contrast: meta.contrast ?? 0,
             saturation: meta.saturation ?? 0,

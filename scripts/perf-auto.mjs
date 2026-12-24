@@ -1,6 +1,7 @@
 import { MODULE_ID } from "./utils.mjs";
 import { PERF_CONFIG, perfStats, wrapPathMethod } from "./perf-patcher.mjs";
 import { isTokenHiddenByShowstopper } from "./module-compat.mjs";
+import { flushAllDeferredTokenVisibilitySync } from "./perf-cpu.mjs";
 
 /**
  * Boundless Standard Scene Auto-Optimizer (Foundry VTT v14+).
@@ -194,10 +195,75 @@ let _activeDoorAnims = 0;
 let _doorAnimPatched = false;
 let _stdSelectionCompatPatched = false;
 
+function hasLivingMapTileAnimation(doc) {
+  if (!doc || !globalThis.game?.modules?.get?.("burn-living-map")?.active) return false;
+  const f = doc.flags?.["burn-living-map"];
+  if (!f || typeof f !== "object") return false;
+  for (const k of Object.keys(f)) {
+    const v = f[k];
+    if (v === true || (typeof v === "number" && v > 0) || (typeof v === "string" && v.length > 0 && v !== "none" && v !== "0")) {
+      return true;
+    }
+    if (Array.isArray(v) && v.length > 0) {
+      return true;
+    }
+    if (v && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isEmpyreaRoofTile(doc) {
+  if (!doc) return false;
+  if (hasTileOcclusion(doc)) return true;
+  const f = doc.flags?.["empyrea-api"];
+  return Boolean(f && (f.roofFogReveal === true || f.roof === true));
+}
+
+const VIDEO_FILE_EXT_RE = /\.(?:webm|mp4|m4v|ogg|ogv)(?:$|[?#])/i;
+
+function isVideoAssetPath(src) {
+  if (typeof src !== "string" || !src) return false;
+  const hasExt = globalThis.foundry?.helpers?.media?.VideoHelper?.hasVideoExtension;
+  if (typeof hasExt === "function") {
+    try { return Boolean(hasExt(src)); } catch {}
+  }
+  return VIDEO_FILE_EXT_RE.test(src);
+}
+
+function hasAnimatedDepthTileOnScene() {
+  const c = globalThis.canvas;
+  if (!c) return false;
+  const blmActive = Boolean(globalThis.game?.modules?.get?.("burn-living-map")?.active);
+  if (blmActive && Number(c.scene?.flags?.["burn-living-map"]?.clouds) > 0) {
+    return true;
+  }
+  const tiles = c.tiles?.placeables;
+  if (!Array.isArray(tiles) || !tiles.length) return false;
+  for (let i = 0; i < tiles.length; i++) {
+    const t = tiles[i];
+    const doc = t?.document;
+    if (!doc || doc.hidden) continue;
+    const isDepth = Boolean(doc.restrictions?.light || doc.restrictions?.weather || hasTileOcclusion(doc));
+    if (!isDepth) continue;
+    const src = t.mesh?.texture?.baseTexture?.resource?.source;
+    if (t.mesh?.isVideo || src?.tagName === "VIDEO" || isVideoAssetPath(doc.texture?.src)) return true;
+    if (blmActive && hasLivingMapTileAnimation(doc)) return true;
+  }
+  return false;
+}
+
 export function syncStandardDepthMaskOnDemand() {
   const dm = globalThis.canvas?.masks?.depth;
   if (!dm || dm.destroyed) return false;
-  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling || !isStandardSceneActive() || _activeDoorAnims > 0) {
+  if (
+    !PERF_CONFIG.perfEnabled ||
+    !PERF_CONFIG.perfAutoCulling ||
+    !isStandardSceneActive() ||
+    _activeDoorAnims > 0 ||
+    hasAnimatedDepthTileOnScene()
+  ) {
     restoreStandardDepthMaskAutoRender();
     return false;
   }
@@ -209,6 +275,14 @@ export function syncStandardDepthMaskOnDemand() {
     dm.renderDirty = true;
   }
   return true;
+}
+
+function hasTileOcclusion(doc) {
+  const occ = doc?.occlusion;
+  if (!occ) return false;
+  if (occ.modes && typeof occ.modes.size === "number") return occ.modes.size > 0;
+  if (Array.isArray(occ.modes)) return occ.modes.length > 0;
+  return Boolean(occ.mode);
 }
 
 export function patchDoorMeshDepthMaskAutoRender() {
@@ -248,6 +322,80 @@ export function patchDoorMeshDepthMaskAutoRender() {
     },
     { type: "WRAPPER", key: "auto:doorMeshDepthAutoRender", perfMode: "FAST" }
   );
+  if (typeof globalThis.foundry?.canvas?.animation?.CanvasAnimation?.animate === "function") {
+    wrapPathMethod(
+      "foundry.canvas.animation.CanvasAnimation.animate",
+      async function (wrapped, attributes, options) {
+        let animatesDepthTile = false;
+        if (
+          PERF_CONFIG.perfEnabled &&
+          PERF_CONFIG.perfAutoCulling &&
+          isStandardSceneActive() &&
+          Array.isArray(attributes)
+        ) {
+          for (let i = 0; i < attributes.length; i++) {
+            const p = attributes[i]?.parent;
+            if (!p) continue;
+            const doc = p.object?.document ?? p.document;
+            if (doc?.documentName === "Tile" && (hasTileOcclusion(doc) || doc.restrictions?.light || doc.restrictions?.weather)) {
+              animatesDepthTile = true;
+              break;
+            }
+          }
+        }
+        const dm = animatesDepthTile ? globalThis.canvas?.masks?.depth : null;
+        const shouldSuspend = Boolean(dm && !dm.destroyed);
+        if (shouldSuspend) {
+          _activeDoorAnims++;
+          if (dm._blStdOrigAutoRender !== undefined) {
+            dm.autoRender = true;
+            dm.renderDirty = true;
+          }
+        }
+        try {
+          return await wrapped(attributes, options);
+        } finally {
+          if (shouldSuspend && dm === globalThis.canvas?.masks?.depth) {
+            _activeDoorAnims = Math.max(0, _activeDoorAnims - 1);
+            if (_activeDoorAnims === 0) {
+              syncStandardDepthMaskOnDemand();
+              markStandardDepthMaskDirty();
+            }
+          }
+        }
+      },
+      { type: "WRAPPER", key: "auto:tileCanvasAnimDepthAutoRender", perfMode: "FAST" }
+    );
+  }
+  if (typeof globalThis.foundry?.canvas?.containers?.DoorMesh?.prototype?.refresh === "function") {
+    wrapPathMethod(
+      "foundry.canvas.containers.DoorMesh.prototype.refresh",
+      function () {
+        // Modules like Showstopper door-peek update DoorMesh via `mesh.refresh()` without `DoorMesh#animate`
+        markStandardDepthMaskDirty();
+      },
+      { type: "LISTENER", key: "auto:doorMeshRefreshDepthDirty", perfMode: "FAST" }
+    );
+  }
+  const depthMaskPath = typeof globalThis.foundry?.canvas?.layers?.CanvasDepthMask?.prototype?._update === "function"
+    ? "foundry.canvas.layers.CanvasDepthMask.prototype._update"
+    : (typeof globalThis.foundry?.canvas?.layers?.masks?.CanvasDepthMask?.prototype?._update === "function"
+      ? "foundry.canvas.layers.masks.CanvasDepthMask.prototype._update"
+      : null);
+  if (depthMaskPath) {
+    wrapPathMethod(
+      depthMaskPath,
+      function (wrapped, ...args) {
+        const wasElevationDirty = Boolean(this?._elevationDirty);
+        const res = wrapped(...args);
+        if (wasElevationDirty && this?._blStdOrigAutoRender !== undefined) {
+          this.renderDirty = true;
+        }
+        return res;
+      },
+      { type: "WRAPPER", key: "auto:depthMaskElevationDirtySync", perfMode: "FAST" }
+    );
+  }
   if (handle) {
     _doorAnimPatched = true;
     return true;
@@ -256,11 +404,19 @@ export function patchDoorMeshDepthMaskAutoRender() {
 }
 
 function withStandardCulledPlaceablesRestored(layer, fn) {
-  if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling || !_hasStandardCulling || !isStandardSceneActive()) {
+  if (!PERF_CONFIG.perfEnabled) {
+    return fn();
+  }
+  const isTokenLayer = layer === globalThis.canvas?.tokens || layer?.documentName === "Token";
+  if (!PERF_CONFIG.perfAutoCulling || !_hasStandardCulling || !isStandardSceneActive()) {
+    if (isTokenLayer && PERF_CONFIG.perfCpuPerception) flushAllDeferredTokenVisibilitySync();
     return fn();
   }
   const list = layer?.placeables;
-  if (!Array.isArray(list) || !list.length) return fn();
+  if (!Array.isArray(list) || !list.length) {
+    if (isTokenLayer && PERF_CONFIG.perfCpuPerception) flushAllDeferredTokenVisibilitySync();
+    return fn();
+  }
   const restored = [];
   for (let i = 0; i < list.length; i++) {
     const p = list[i];
@@ -268,6 +424,7 @@ function withStandardCulledPlaceablesRestored(layer, fn) {
     p.renderable = true;
     restored.push(p);
   }
+  if (isTokenLayer && PERF_CONFIG.perfCpuPerception) flushAllDeferredTokenVisibilitySync();
   if (!restored.length) return fn();
   try {
     return fn();
@@ -357,8 +514,11 @@ export function updateStandardSceneCulling() {
   const isDepthTile = (tile) => Boolean(
     tile?.document?.restrictions?.light ||
     tile?.document?.restrictions?.weather ||
-    tile?.document?.occlusion?.mode
+    hasTileOcclusion(tile?.document)
   );
+  // empyrea-api roofFogReveal reads `!tile.mesh.renderable` as roof occlusion; keep occluded roof meshes
+  // unculled while empyrea-api is active so off-screen roofs are never carved out of FoW/vision.
+  const empyreaApiActive = Boolean(globalThis.game?.modules?.get?.("empyrea-api")?.active);
   if (tiles.length >= 12) {
     tileInViewById = new Map();
     for (let i = 0; i < tiles.length; i++) {
@@ -366,7 +526,13 @@ export function updateStandardSceneCulling() {
       const mesh = t.mesh;
       if (!mesh || mesh.destroyed) continue;
       const wasMeshCulled = Boolean(mesh._blStdCulled);
-      if (t.controlled || t.hover || t.isPreview) {
+      if (
+        t.controlled ||
+        t.hover ||
+        t.isPreview ||
+        (empyreaApiActive && isEmpyreaRoofTile(t.document)) ||
+        hasLivingMapTileAnimation(t.document)
+      ) {
         restoreStdCull(mesh);
         restoreStdCull(t);
         if (wasMeshCulled && isDepthTile(t)) tileDepthDirty = true;
@@ -601,7 +767,8 @@ export function updateStandardSceneCulling() {
   const walls = c.walls?.placeables ?? [];
   const wallsVisible = Boolean(c.walls?.active || c.walls?.highlightObjects) && c.walls?.objects?.visible !== false && c.walls?.visible !== false;
   if (wallsVisible && walls.length >= 60) {
-    const wallVp = computeExpandedViewport(c.stage, c.app?.renderer?.screen, 0.08, 60) ?? vp;
+    // Margin must exceed shouldRunPanStandardCulling's 140px pan threshold at all zooms to prevent wall edge pop-in.
+    const wallVp = computeExpandedViewport(c.stage, c.app?.renderer?.screen, 0.15, 220) ?? vp;
     for (let i = 0; i < walls.length; i++) {
       const w = walls[i];
       if (!w || w.destroyed) continue;
@@ -1061,6 +1228,7 @@ export function disposeStaleSceneVramTextures() {
 // ---------------------------------------------------------------------------
 
 export function syncTextureLoaderCacheTtl() {
+  syncTextureLoaderWorkerMode();
   const TL = globalThis.foundry?.canvas?.TextureLoader ?? globalThis.TextureLoader;
   if (!TL || typeof TL.CACHE_TTL !== "number") return null;
   const desc = Object.getOwnPropertyDescriptor(TL, "CACHE_TTL");
@@ -1079,7 +1247,7 @@ export function syncTextureLoaderCacheTtl() {
   }
 
   const profile = _controllerRef?.texMgr?.effectiveProfile ?? _controllerRef?.texMgr?.vramProfile ?? _controllerRef?.vramProfile;
-  const desiredTtl = profile === "low" ? 60_000 : (profile === "medium" ? 90_000 : 120_000);
+  const desiredTtl = profile === "low" ? 60_000 : ((profile === "balanced" || profile === "medium") ? 90_000 : 120_000);
   // Respect any stricter (shorter) TTL already configured by another module or user script.
   const currentIsOurs = _appliedTextureCacheTtl !== null && TL.CACHE_TTL === _appliedTextureCacheTtl;
   if (!currentIsOurs && TL.CACHE_TTL > 0 && TL.CACHE_TTL < desiredTtl) {
@@ -1550,7 +1718,7 @@ export function scheduleStandardTileTexturePrewarm(initialDelayMs = 80) {
 
   const profile = _controllerRef?.texMgr?.effectiveProfile ?? _controllerRef?.texMgr?.vramProfile ?? _controllerRef?.vramProfile;
   if (profile === "low") return;
-  const maxBytes = profile === "medium" ? 512 * 1024 * 1024 : 1536 * 1024 * 1024;
+  const maxBytes = (profile === "balanced" || profile === "medium") ? 512 * 1024 * 1024 : 1536 * 1024 * 1024;
 
   _tilePrewarmTimer = setTimeout(async () => {
     _tilePrewarmTimer = null;
@@ -1766,16 +1934,186 @@ export function _resetDsnWarmupForTests() {
 }
 
 // ---------------------------------------------------------------------------
-// 2c. TextureLoader Concurrency Cap & Stall Recovery (eliminates 38% hang on 100+ asset scenes)
+// 2c. TextureLoader Concurrency Cap, WorkerManager Bypass & Stall Recovery
 // ---------------------------------------------------------------------------
 
 const DEFAULT_TEXTURE_LOAD_CONCURRENCY = 12;
-const TEXTURE_LOAD_STALL_TIMEOUT_MS = 15_000;
-const TEXTURE_LOAD_RETRY_TIMEOUT_MS = 10_000;
+const TEXTURE_LOAD_STALL_TIMEOUT_MS = 30_000;
+const TEXTURE_LOAD_RETRY_TIMEOUT_MS = 30_000;
+const TEXTURE_LOAD_MAX_WAIT_MULTIPLIER = 4;
+const TEXTURE_LOAD_MAX_CONCURRENT_RETRIES = 2;
 let _textureLoadPatched = false;
+let _origPixiPreferWorkers = null;
+let _lastTextureProgressAt = 0;
+let _activeStallRetries = 0;
+const _stallRetryWaiters = [];
+
+function releaseStallRetrySlot(maxConcurrentRetries) {
+  _activeStallRetries = Math.max(0, _activeStallRetries - 1);
+  while (_stallRetryWaiters.length > 0 && _activeStallRetries < maxConcurrentRetries) {
+    const wake = _stallRetryWaiters.shift();
+    if (typeof wake === "function" && wake()) break;
+  }
+}
+
+function isDistinctTextureAsset(lateAsset, winnerAsset) {
+  if (!lateAsset || lateAsset === winnerAsset) return false;
+  const lateBase = lateAsset.baseTexture ?? lateAsset;
+  const winnerBase = winnerAsset?.baseTexture ?? winnerAsset;
+  if (lateBase && winnerBase && lateBase === winnerBase) return false;
+  return true;
+}
+
+function disposeSupersededRetryAsset(bustSrc, lateAsset, winnerAsset, capturedPromiseEntries = null) {
+  if (!lateAsset) {
+    evictStalledPixiPromiseCache(bustSrc);
+    return;
+  }
+  if (!isDistinctTextureAsset(lateAsset, winnerAsset)) return;
+  const assets = globalThis.PIXI?.Assets;
+  const pc = assets?.loader?.promiseCache;
+  const lateBase = lateAsset.baseTexture ?? null;
+  const hadBase = Boolean(lateBase);
+  const isDisposed = () => Boolean(
+    lateAsset.destroyed === true ||
+    lateBase?.destroyed === true ||
+    (hadBase && !lateAsset.baseTexture)
+  );
+  const restored = [];
+  const restoreCapturedPromises = () => {
+    if (!pc || typeof pc !== "object" || !Array.isArray(capturedPromiseEntries)) return;
+    for (let i = 0; i < capturedPromiseEntries.length; i++) {
+      const [key, entry] = capturedPromiseEntries[i];
+      if (key && !(key in pc)) {
+        try {
+          pc[key] = entry;
+          restored.push([key, entry]);
+        } catch {}
+      }
+    }
+  };
+  const cleanupPromiseCache = () => {
+    if (pc && typeof pc === "object" && restored.length > 0) {
+      for (let i = 0; i < restored.length; i++) {
+        const [key, entry] = restored[i];
+        if (pc[key] === entry) {
+          try { delete pc[key]; } catch {}
+        }
+      }
+      restored.length = 0;
+    } else if (!capturedPromiseEntries) {
+      evictStalledPixiPromiseCache(bustSrc);
+    }
+  };
+  const fallbackDispose = () => {
+    try {
+      const cache = assets?.cache;
+      if (typeof cache?.remove === "function") {
+        if (typeof cache.has !== "function" || cache.has(bustSrc)) {
+          cache.remove(bustSrc);
+        }
+        const baseHref = globalThis.location?.href;
+        if (baseHref) {
+          const abs = new URL(bustSrc, baseHref).href;
+          if (abs && abs !== bustSrc && (typeof cache.has !== "function" || cache.has(abs))) {
+            cache.remove(abs);
+          }
+        }
+      }
+    } catch {}
+    try { lateAsset.destroy?.(true); } catch {}
+  };
+  const finishCleanup = () => {
+    if (!isDisposed()) fallbackDispose();
+    cleanupPromiseCache();
+  };
+  // Temporarily restore captured loader.promiseCache entries for PIXI.Assets.unload:
+  // PixiJS v7 Loader#unload looks up promiseCache[toAbsolute(src)] to invoke parser.unload(asset).
+  if (typeof assets?.unload === "function") {
+    try {
+      restoreCapturedPromises();
+      const unloadRes = assets.unload(bustSrc);
+      if (unloadRes && typeof unloadRes.then === "function") {
+        unloadRes.then(finishCleanup, () => {
+          fallbackDispose();
+          cleanupPromiseCache();
+        });
+      } else {
+        finishCleanup();
+      }
+      return;
+    } catch {
+      // Fall through to manual cache eviction + destroy
+    }
+  }
+  fallbackDispose();
+  cleanupPromiseCache();
+}
+
+function findPixiLoadTexturesParser() {
+  const parsers = globalThis.PIXI?.Assets?.loader?.parsers;
+  if (!Array.isArray(parsers)) return null;
+  for (let i = 0; i < parsers.length; i++) {
+    const p = parsers[i];
+    if (p && p.name === "loadTextures" && p.config && typeof p.config === "object") {
+      return p;
+    }
+  }
+  return null;
+}
+
+/**
+ * PixiJS v7's internal WorkerManager (`preferWorkers: true`) uses a LIFO queue (`queue.pop()`),
+ * has no `worker.onerror` recovery (permanently leaking crashed/stalled workers until pool=0),
+ * and has no fetch timeout — which can deadlock scene texture loading on WebView2/Chromium.
+ * Main-thread `fetch() + createImageBitmap(blob)` still decodes off-thread in Chromium's native
+ * image decode pool with identical frame time and zero worker-pool deadlocks.
+ */
+export function syncTextureLoaderWorkerMode() {
+  const parser = findPixiLoadTexturesParser();
+  if (!parser) return null;
+  if (_origPixiPreferWorkers === null && "preferWorkers" in parser.config) {
+    _origPixiPreferWorkers = Boolean(parser.config.preferWorkers);
+  }
+  if (!PERF_CONFIG.perfEnabled) {
+    if (_origPixiPreferWorkers !== null) {
+      parser.config.preferWorkers = _origPixiPreferWorkers;
+    }
+    return parser.config.preferWorkers;
+  }
+  if (parser.config.preferWorkers !== false) {
+    parser.config.preferWorkers = false;
+  }
+  return parser.config.preferWorkers;
+}
+
+function evictStalledPixiPromiseCache(src) {
+  const pc = globalThis.PIXI?.Assets?.loader?.promiseCache;
+  if (!pc || typeof pc !== "object" || !src) return null;
+  let captured = null;
+  const take = (key) => {
+    if (!key || !(key in pc)) return;
+    const entry = pc[key];
+    try { delete pc[key]; } catch {}
+    if (entry !== undefined) {
+      if (!captured) captured = [];
+      captured.push([key, entry]);
+    }
+  };
+  take(src);
+  try {
+    const baseHref = globalThis.location?.href;
+    if (baseHref) {
+      const abs = new URL(src, baseHref).href;
+      if (abs && abs !== src) take(abs);
+    }
+  } catch {}
+  return captured;
+}
 
 export function resolveTextureLoadOptions(sources, options) {
   if (!PERF_CONFIG.perfEnabled) return options;
+  syncTextureLoaderWorkerMode();
   if (options && Number(options.maxConcurrent) > 0) return options;
   let count = 0;
   if (Array.isArray(sources)) count = sources.length;
@@ -1784,7 +2122,45 @@ export function resolveTextureLoadOptions(sources, options) {
   return { ...(options && typeof options === "object" ? options : {}), maxConcurrent: DEFAULT_TEXTURE_LOAD_CONCURRENCY };
 }
 
-function patchTextureLoaderConcurrency() {
+function createActivityAwareTimeout(startedAt, idleMs, maxTotalMs, isSettled) {
+  let timer = null;
+  let cancelled = false;
+  const cancel = () => {
+    cancelled = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const promise = new Promise((resolve) => {
+    const scheduleCheck = (delayMs) => {
+      timer = setTimeout(() => {
+        timer = null;
+        if (cancelled || isSettled()) return;
+        const now = performance.now();
+        const elapsed = now - startedAt;
+        const sinceProgress = _lastTextureProgressAt > startedAt
+          ? (now - _lastTextureProgressAt)
+          : elapsed;
+        if (elapsed >= maxTotalMs || sinceProgress >= idleMs) {
+          resolve(true);
+          return;
+        }
+        const nextDelay = Math.max(1, Math.min(idleMs - sinceProgress, maxTotalMs - elapsed));
+        scheduleCheck(nextDelay);
+      }, delayMs);
+    };
+    scheduleCheck(idleMs);
+  });
+  return { promise, cancel };
+}
+
+export function patchTextureLoaderConcurrency({
+  stallTimeoutMs = TEXTURE_LOAD_STALL_TIMEOUT_MS,
+  retryTimeoutMs = TEXTURE_LOAD_RETRY_TIMEOUT_MS,
+  maxConcurrentRetries = TEXTURE_LOAD_MAX_CONCURRENT_RETRIES
+} = {}) {
+  syncTextureLoaderWorkerMode();
   if (_textureLoadPatched) return false;
   const TL = globalThis.foundry?.canvas?.TextureLoader;
   if (!TL?.prototype?.load) return false;
@@ -1798,51 +2174,273 @@ function patchTextureLoaderConcurrency() {
       if (!PERF_CONFIG.perfEnabled || !src || typeof src !== "string" || src.startsWith("data:") || src.startsWith("blob:")) {
         return wrapped(src);
       }
+      syncTextureLoaderWorkerMode();
+      const startedAt = performance.now();
+      const maxWaitMs = Math.max(stallTimeoutMs, stallTimeoutMs * TEXTURE_LOAD_MAX_WAIT_MULTIPLIER);
       const primary = Promise.resolve().then(() => wrapped(src));
-      let stallTimer = null;
-      const clearStallTimer = () => {
-        if (stallTimer !== null) {
-          clearTimeout(stallTimer);
-          stallTimer = null;
-        }
-      };
+      let primarySettled = false;
+      let primaryAsset = null;
+      const stallWait = createActivityAwareTimeout(startedAt, stallTimeoutMs, maxWaitMs, () => primarySettled);
+      primary.then((val) => {
+        primarySettled = true;
+        primaryAsset = val || null;
+        stallWait.cancel();
+        if (val) _lastTextureProgressAt = performance.now();
+      }, () => {
+        primarySettled = true;
+        stallWait.cancel();
+      });
       const timeoutSentinel = Symbol("texStall");
       const raced = Promise.race([
         primary,
-        new Promise((resolve) => {
-          stallTimer = setTimeout(() => resolve(timeoutSentinel), TEXTURE_LOAD_STALL_TIMEOUT_MS);
-        })
+        stallWait.promise.then(() => timeoutSentinel)
       ]);
-      return raced.finally(clearStallTimer).then(async (res) => {
+      return raced.finally(stallWait.cancel).then(async (res) => {
         if (res !== timeoutSentinel) return res;
         // Suppress late unhandled rejections from the stalled original promise
         primary.catch(() => {});
-        console.warn(`${MODULE_ID} | TextureLoader stalled >${TEXTURE_LOAD_STALL_TIMEOUT_MS}ms, retrying with cache-bust: ${src}`);
-        const bustFn = globalThis.foundry?.utils?.getCacheBustURL;
-        const bustSrc = typeof bustFn === "function" ? bustFn(src) : `${src}${src.includes("?") ? "&" : "?"}bl=${Date.now()}`;
-        let retryTimer = null;
+
+        const retryMaxWaitMs = Math.max(retryTimeoutMs, retryTimeoutMs * 2);
+        if (primaryAsset) {
+          _lastTextureProgressAt = performance.now();
+          return primaryAsset;
+        }
+        // Cap concurrent cache-bust retries so slow networks never double in-flight bandwidth (N -> 2N),
+        // while queueing excess stalled textures so they retry once a slot frees up instead of starving.
+        if (_activeStallRetries < maxConcurrentRetries) {
+          _activeStallRetries++;
+        } else {
+          const waitOutcome = await new Promise((resolve) => {
+            let waitDone = false;
+            const removeWaiter = () => {
+              const idx = _stallRetryWaiters.indexOf(tryAcquireSlot);
+              if (idx !== -1) _stallRetryWaiters.splice(idx, 1);
+            };
+            const finishWait = (outcome) => {
+              if (waitDone) return false;
+              waitDone = true;
+              removeWaiter();
+              extendedWait.cancel();
+              resolve(outcome);
+              return true;
+            };
+            const extendedWait = createActivityAwareTimeout(
+              performance.now(),
+              retryTimeoutMs,
+              retryMaxWaitMs,
+              () => waitDone
+            );
+            const tryAcquireSlot = () => {
+              if (waitDone || primaryAsset || _activeStallRetries >= maxConcurrentRetries) return false;
+              _activeStallRetries++;
+              if (!finishWait({ type: "slot" })) {
+                _activeStallRetries = Math.max(0, _activeStallRetries - 1);
+                return false;
+              }
+              return true;
+            };
+            if (maxConcurrentRetries > 0) {
+              _stallRetryWaiters.push(tryAcquireSlot);
+            }
+            primary.then(
+              (val) => {
+                if (val) finishWait({ type: "primary", asset: val });
+                else if (maxConcurrentRetries <= 0) finishWait({ type: "primary", asset: null });
+              },
+              () => {
+                if (maxConcurrentRetries <= 0) finishWait({ type: "primary", asset: null });
+              }
+            );
+            extendedWait.promise.then(() => finishWait({ type: "timeout", asset: null }));
+          });
+          if (waitOutcome.type !== "slot") {
+            if (waitOutcome.asset) _lastTextureProgressAt = performance.now();
+            return waitOutcome.asset;
+          }
+          if (primaryAsset) {
+            releaseStallRetrySlot(maxConcurrentRetries);
+            _lastTextureProgressAt = performance.now();
+            return primaryAsset;
+          }
+        }
+
+        let bustSrc = null;
+        let retryWait = null;
         try {
+          // Evict the hung promise from PIXI.Assets.loader.promiseCache so subsequent requests do not re-await it
+          evictStalledPixiPromiseCache(src);
+          syncTextureLoaderWorkerMode();
+          console.warn(`${MODULE_ID} | TextureLoader stalled >${Math.round(performance.now() - startedAt)}ms, retrying with cache-bust: ${src}`);
+          const bustFn = globalThis.foundry?.utils?.getCacheBustURL;
+          const candidate = typeof bustFn === "function" ? bustFn(src) : null;
+          bustSrc = (typeof candidate === "string" && candidate)
+            ? candidate
+            : `${src}${src.includes("?") ? "&" : "?"}bl=${Date.now()}`;
+
           const retryProm = Promise.resolve().then(() => wrapped(bustSrc));
           retryProm.catch(() => {});
-          const retryRes = await Promise.race([
-            retryProm,
-            new Promise((resolve) => {
-              retryTimer = setTimeout(() => resolve(null), TEXTURE_LOAD_RETRY_TIMEOUT_MS);
-            })
-          ]);
+          // Race the still-running primary load against the cache-bust retry:
+          // - First truthy asset wins immediately (never discard a finishing primary).
+          // - A quick null/error from retry never aborts a still-running primary.
+          // - If both fail/resolve null, settle immediately without waiting out retryTimeoutMs.
+          let raceDone = false;
+          let primaryDone = primarySettled;
+          let retryDone = false;
+          retryWait = createActivityAwareTimeout(performance.now(), retryTimeoutMs, retryMaxWaitMs, () => raceDone);
+          const winner = await new Promise((resolve) => {
+            const finish = (outcome) => {
+              if (raceDone) return;
+              raceDone = true;
+              retryWait?.cancel();
+              resolve(outcome);
+            };
+            primary.then(
+              (val) => {
+                primaryDone = true;
+                if (val) finish({ source: "primary", asset: val });
+                else if (retryDone) finish({ source: "failed", asset: null });
+              },
+              () => {
+                primaryDone = true;
+                if (retryDone) finish({ source: "failed", asset: null });
+              }
+            );
+            retryProm.then(
+              (val) => {
+                retryDone = true;
+                if (val) finish({ source: "retry", asset: val });
+                else if (primaryDone) finish({ source: "failed", asset: null });
+              },
+              () => {
+                retryDone = true;
+                if (primaryDone) finish({ source: "failed", asset: null });
+              }
+            );
+            retryWait.promise.then(() => finish({ source: "timeout", asset: null }));
+          });
+          if (winner.source === "primary" && winner.asset) {
+            _lastTextureProgressAt = performance.now();
+            const capturedBustPromise = bustSrc !== src ? evictStalledPixiPromiseCache(bustSrc) : null;
+            if (bustSrc !== src) {
+              retryProm.then((lateAsset) => {
+                disposeSupersededRetryAsset(bustSrc, lateAsset, winner.asset, capturedBustPromise);
+              }, () => {
+                evictStalledPixiPromiseCache(bustSrc);
+              });
+            }
+            return winner.asset;
+          }
+          const retryRes = winner.source === "retry" ? winner.asset : null;
           if (retryRes) {
+            _lastTextureProgressAt = performance.now();
+            const getPixiCacheKeys = (url) => {
+              const keys = [url];
+              try {
+                const baseHref = globalThis.location?.href;
+                if (baseHref) {
+                  const abs = new URL(url, baseHref).href;
+                  if (abs && abs !== url) keys.push(abs);
+                }
+              } catch {}
+              return keys;
+            };
+            let pixiAsset = retryRes;
             if (bustSrc !== src && typeof globalThis.PIXI?.Assets?.cache?.set === "function") {
-              try { globalThis.PIXI.Assets.cache.set(src, retryRes); } catch {}
+              try {
+                // PIXI.Assets.cache must store PIXI.Texture (or Spritesheet), never a bare BaseTexture,
+                // otherwise TextureLoader#getCache (`!asset?.baseTexture?.valid`) treats it as a cache miss.
+                const cache = globalThis.PIXI.Assets.cache;
+                let bustCached = null;
+                for (const k of getPixiCacheKeys(bustSrc)) {
+                  bustCached = cache.get?.(k) ?? null;
+                  if (bustCached) break;
+                }
+                const BaseTexCls = globalThis.PIXI?.BaseTexture;
+                const TexCls = globalThis.PIXI?.Texture;
+                pixiAsset = bustCached
+                  ?? (BaseTexCls && TexCls && (retryRes instanceof BaseTexCls) ? new TexCls(retryRes) : retryRes);
+                for (const k of getPixiCacheKeys(src)) {
+                  cache.set(k, pixiAsset);
+                }
+              } catch {}
             }
             if (typeof this?.setCache === "function") {
               try { this.setCache(src, retryRes); } catch {}
             }
+            const retryAlive = () => Boolean(
+              retryRes &&
+              retryRes.destroyed !== true &&
+              retryRes.baseTexture?.destroyed !== true
+            );
+            const pixiAlive = () => Boolean(
+              pixiAsset &&
+              pixiAsset.destroyed !== true &&
+              pixiAsset.baseTexture?.destroyed !== true
+            );
+            primary.then((latePrimary) => {
+              if (!isDistinctTextureAsset(latePrimary, retryRes)) return;
+              const lateBase = latePrimary.baseTexture ?? latePrimary;
+              const matchesLate = (candidate) => {
+                if (!candidate) return false;
+                if (candidate === latePrimary) return true;
+                const candBase = candidate.baseTexture ?? candidate;
+                return Boolean(lateBase && candBase === lateBase);
+              };
+              const pixiCache = globalThis.PIXI?.Assets?.cache;
+              const staleWrappers = new Set();
+              if (pixiCache && typeof pixiCache.get === "function") {
+                try {
+                  for (const k of getPixiCacheKeys(src)) {
+                    const cur = pixiCache.get(k);
+                    if (!matchesLate(cur)) continue;
+                    if (cur !== latePrimary) staleWrappers.add(cur);
+                    if (pixiAlive() && typeof pixiCache.set === "function") {
+                      pixiCache.set(k, pixiAsset);
+                    } else if (typeof pixiCache.remove === "function") {
+                      pixiCache.remove(k);
+                    }
+                  }
+                } catch {}
+              }
+              if (typeof this?.setCache === "function") {
+                try {
+                  const hasGetter = typeof this.getCache === "function";
+                  const curTl = hasGetter ? this.getCache(src) : null;
+                  if ((!hasGetter || matchesLate(curTl)) && retryAlive()) {
+                    this.setCache(src, retryRes);
+                  }
+                } catch {}
+              }
+              let destroyedBaseViaWrapper = false;
+              for (const wrapper of staleWrappers) {
+                try {
+                  if (typeof wrapper.destroy === "function") {
+                    wrapper.destroy(!destroyedBaseViaWrapper);
+                    destroyedBaseViaWrapper = true;
+                  }
+                } catch {}
+              }
+              if (latePrimary.destroyed !== true && (latePrimary === lateBase || lateBase?.destroyed !== true)) {
+                try { latePrimary.destroy?.(true); } catch {}
+              }
+            }, () => {});
+          } else if (winner.source === "timeout" && bustSrc !== src) {
+            const capturedBustPromise = evictStalledPixiPromiseCache(bustSrc);
+            retryProm.then((lateAsset) => {
+              disposeSupersededRetryAsset(bustSrc, lateAsset, null, capturedBustPromise);
+            }, () => {
+              evictStalledPixiPromiseCache(bustSrc);
+            });
+          } else {
+            evictStalledPixiPromiseCache(bustSrc);
           }
           return retryRes ?? null;
         } catch {
+          if (bustSrc) evictStalledPixiPromiseCache(bustSrc);
           return null;
         } finally {
-          if (retryTimer !== null) clearTimeout(retryTimer);
+          retryWait?.cancel();
+          releaseStallRetrySlot(maxConcurrentRetries);
         }
       });
     }, { key: "auto:textureLoadStallGuard", type: "WRAPPER", perfMode: "FAST" });
@@ -1850,6 +2448,14 @@ function patchTextureLoaderConcurrency() {
 
   if (okLoad) _textureLoadPatched = true;
   return Boolean(okLoad);
+}
+
+export function _resetTextureLoaderPatchForTests() {
+  _textureLoadPatched = false;
+  _origPixiPreferWorkers = null;
+  _lastTextureProgressAt = 0;
+  _activeStallRetries = 0;
+  _stallRetryWaiters.length = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1914,6 +2520,7 @@ export function installAutoPerfEngine(controller) {
   ]) {
     Hooks.on(h, (obj) => {
       if (h === "createToken" && obj?.object?.mesh) restoreStdCull(obj.object.mesh);
+      if (h === "updateScene" || h === "updateLevel") syncStandardDepthMaskOnDemand();
       markStandardDepthMaskDirty();
     });
   }

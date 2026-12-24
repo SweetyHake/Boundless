@@ -2,7 +2,7 @@ import { installLazyTokenLayerPatch } from "./token-streamer.mjs";
 import { installGlobalSelectionPatches } from "./boundless-selection.mjs";
 import { PERF_CONFIG } from "./perf-patcher.mjs";
 import { installGpuPerfEngine, refreshGpuPerfSettings } from "./perf-gpu.mjs";
-import { installCpuPerfEngine, installThirdPartyHookFilters, resetCpuCaches, installDeferredStartupItemDerived, flushDeferredWorldItemsSync } from "./perf-cpu.mjs";
+import { installCpuPerfEngine, installThirdPartyHookFilters, resetCpuCaches, installDeferredStartupItemDerived, flushDeferredWorldItemsSync, installStartupBootMicroCaches, teardownStartupBootMicroCaches } from "./perf-cpu.mjs";
 import { installAutoPerfEngine, updateStandardSceneCulling, restoreAllStandardCulling, cancelAutoPerfTimers, syncTextureLoaderCacheTtl } from "./perf-auto.mjs";
 import { installSheetPerfEngine, refreshSheetPerfSettings } from "./perf-sheets.mjs";
 import { installLazyChatEngine, refreshLazyChatSettings } from "./perf-chat.mjs";
@@ -367,11 +367,13 @@ export function registerBoundlessHooks(controller) {
     }
     syncPerfConfigFromSettings();
     controller.applyVramProfile();
+    installStartupBootMicroCaches();
     installDeferredStartupItemDerived();
     installThirdPartyHookFilters();
   });
 
   Hooks.once("setup", () => {
+    teardownStartupBootMicroCaches();
     syncPerfConfigFromSettings();
     if (!game.settings?.get?.("core", "noCanvas")) {
       installLosHorizonPatch();
@@ -476,6 +478,7 @@ export function registerBoundlessHooks(controller) {
       _sightRefreshQueued = false;
       if (!isRuntimeReady()) return;
       controller.fogManager.revealFromActiveVision();
+      controller.lightBatch.syncVisionModeVisibility?.();
       controller.wallEditor.refreshDoorVisibility();
       const hasVision = (canvas.effects?.visionSources?.size ?? 0) > 0;
       if (hasVision !== controller._hadVisionSources) {

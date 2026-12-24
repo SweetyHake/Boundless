@@ -212,7 +212,7 @@ function createMockWorldEnv() {
       locked: true,
       folders: packFolders.get(colId),
       async configure(cfg) { if ("locked" in cfg) this.locked = cfg.locked; },
-      async getIndex() { return Array.from(pStore.values()).map((d) => ({ _id: d._id, name: d.name })); },
+      async getIndex() { return Array.from(pStore.values()).map((d) => ({ _id: d._id, name: d.name, ownership: d.ownership })); },
       async getDocument(id) {
         const raw = pStore.get(id);
         if (!raw) return null;
@@ -221,6 +221,7 @@ function createMockWorldEnv() {
           _id: raw._id,
           pack: colId,
           name: raw.name,
+          ownership: raw.ownership,
           _source: raw,
           sheet: { render: (opts) => { openedSheets.push({ docType, id: raw._id, pack: colId, opts }); } },
           toObject: () => structuredClone(raw)
@@ -286,11 +287,13 @@ function createMockWorldEnv() {
   };
 
   const foundryObj = {
+    createdCompendiums: [],
     documents: {
       collections: {
         CompendiumCollection: {
-          async createCompendium({ type }) {
-            return makePack(type);
+          async createCompendium(cfg) {
+            foundryObj.createdCompendiums.push(cfg);
+            return makePack(cfg.type);
           }
         }
       }
@@ -443,8 +446,8 @@ test("openOrUnpackArchivedUuid seamlessly unpacks for GM and opens read-only fro
   const prevFoundry = globalThis.foundry;
 
   const env = createMockWorldEnv();
-  env.stores.Item.set("itArch0000000001", env.makeDoc("Item", { _id: "itArch0000000001", name: "Ancient Scroll" }));
-  env.stores.Scene.set("scArch0000000002", env.makeDoc("Scene", { _id: "scArch0000000002", name: "Secret Vault" }));
+  env.stores.Item.set("itArch0000000001", env.makeDoc("Item", { _id: "itArch0000000001", name: "Ancient Scroll", ownership: { default: 1 } }));
+  env.stores.Scene.set("scArch0000000002", env.makeDoc("Scene", { _id: "scArch0000000002", name: "Secret Vault", ownership: { default: 0 } }));
   env.settingsMap.set(SETTING_AUTO_CONFIG, { autoUnpackEnabled: true });
 
   globalThis.CONFIG = env.configObj;
@@ -458,13 +461,23 @@ test("openOrUnpackArchivedUuid seamlessly unpacks for GM and opens read-only fro
 
     await archiveDocumentsToCompendium("Item", ["itArch0000000001"]);
     await archiveDocumentsToCompendium("Scene", ["scArch0000000002"]);
+    assert.deepEqual(
+      env.foundryObj.createdCompendiums[0]?.ownership,
+      { PLAYER: "NONE", ASSISTANT: "OWNER" },
+      "archive compendiums must default to PLAYER: NONE so GM secrets never leak in sidebar"
+    );
 
-    // Player clicks archived item -> opens from pack without mutating world
+    // Player clicks archived item with LIMITED permission -> opens from pack without mutating world
     env.gameObj.user.isGM = false;
     await openOrUnpackArchivedUuid("Item.itArch0000000001");
     assert.equal(env.stores.Item.has("itArch0000000001"), false);
     assert.equal(env.openedSheets.length, 1);
     assert.equal(env.openedSheets[0].pack, getArchivePackCollectionId("Item"));
+
+    // Player clicks archived scene with NONE permission -> blocked (no leak)
+    const blocked = await openOrUnpackArchivedUuid("Scene.scArch0000000002");
+    assert.equal(blocked, null);
+    assert.equal(env.openedSheets.length, 1);
 
     // GM clicks archived item -> auto-unpacks into world and opens sheet
     env.gameObj.user.isGM = true;

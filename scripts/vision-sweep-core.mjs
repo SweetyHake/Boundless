@@ -66,8 +66,11 @@ function closestPointToSegment(c, a, b) {
   return { x: a.x + u * dx, y: a.y + u * dy };
 }
 
+const VERTEX_KEY_BIAS = 0x1000000; // 16,777,216 px bias avoids collisions for y < 0 and maps > 65,536 px
+const VERTEX_KEY_STRIDE = 0x2000000; // 33,554,432 (max product ~1.12e15 < Number.MAX_SAFE_INTEGER 9e15)
+
 function vertexKey(x, y) {
-  return (MAX_TEXTURE_SIZE * x) + y;
+  return ((Math.round(x) + VERTEX_KEY_BIAS) * VERTEX_KEY_STRIDE) + (Math.round(y) + VERTEX_KEY_BIAS);
 }
 
 function WorkerVertex(x, y, round = true) {

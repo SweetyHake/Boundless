@@ -561,7 +561,7 @@ function makeTickerThrottle(methodName, getMs, statKeys, opts = {}) {
         const args2 = st.lastArgs;
         st.lastSelf = null;
         st.lastArgs = null;
-        if (!self || !globalThis.canvas?.ready || typeof self[methodName] !== "function") return;
+        if (!self || self.destroyed || !globalThis.canvas?.ready || typeof self[methodName] !== "function") return;
         st.dirty = false;
         perfStats[statKeys.trail]++;
         st.inTrailing = true;
@@ -584,7 +584,7 @@ function makeTickerThrottle(methodName, getMs, statKeys, opts = {}) {
       st.lastSelf = null;
       st.lastArgs = null;
       st.dirty = false;
-      if (self && typeof self[methodName] === "function") {
+      if (self && !self.destroyed && typeof self[methodName] === "function") {
         st.inTrailing = true;
         try {
           self[methodName](...(args2 ?? []));
@@ -603,7 +603,7 @@ function makeTickerThrottle(methodName, getMs, statKeys, opts = {}) {
       st.lastSelf = null;
       st.lastArgs = null;
       st.dirty = false;
-      if (!self || typeof self[methodName] !== "function") return false;
+      if (!self || self.destroyed || typeof self[methodName] !== "function") return false;
       if (guardFn && !guardFn(self)) return false;
       perfStats[statKeys.trail]++;
       st.inTrailing = true;
@@ -722,6 +722,17 @@ const _occObjThrottle = makeTickerThrottle(
     return hasActiveTokenMoveAnimation() ? 65 : 33;
   },
   { run: "occObjRun", skip: "occObjSkipped", trail: "occObjTrailing" }
+);
+
+const _soundsThrottle = makeTickerThrottle(
+  "refresh",
+  () => {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfFogOcclusionThrottle) return 0;
+    const sounds = globalThis.canvas?.sounds?.placeables;
+    if (!sounds || sounds.length < 2) return 0;
+    return hasActiveTokenMoveAnimation() ? 40 : 0;
+  },
+  { run: "occObjRun", skip: "animPerceptionSkipped", trail: "occObjTrailing" }
 );
 
 let _lastAnimPercUpdateMs = 0;
@@ -843,6 +854,16 @@ function patchFogAndOcclusion() {
   });
   const regOcc2 = wrapFoundryMethod("CanvasOcclusionMask", "_updateOccludedObjects", _occObjThrottle.wrapper, {
     key: "cpu:occObjThrottle",
+    type: "MIXED"
+  });
+
+  wrapFoundryMethod("SoundsLayer", "refresh", function (wrapped, ...args) {
+    if (args.length > 0 && args[0] && (args[0].force || args[0].fade === false)) {
+      return wrapped(...args);
+    }
+    return _soundsThrottle.wrapper.call(this, wrapped, ...args);
+  }, {
+    key: "cpu:soundsAnimRefreshThrottle",
     type: "MIXED"
   });
 
@@ -1239,10 +1260,11 @@ export function patchGeometryAndEnrichCaches() {
     }
     const o = options ?? {};
     if (o.relativeTo && !o.relativeTo.uuid) return wrapObserved(wrapped(content, options));
-    // Never cache ANY inline roll syntax (`[[...]]`, including `[[/r ...]]`, `[[/roll ...]]`, `[[/gmroll ...]]`, `[[/check ...]]`)
+    // Never cache ANY inline roll syntax (`[[...]]`, including `[[/r ...]]`, `[[/roll ...]]`, `[[/gmroll ...]]`, `[[/check ...]]`, `[[lookup ...]]`)
     if (o.rolls !== false && content.includes("[[")) return wrapObserved(wrapped(content, options));
-    // Never cache custom enrichers (`&Reference`, `@Check`, `@Damage`, `@Save`, `@Heal`, `@Lookup`, etc.) even without `relativeTo`
-    if (o.custom !== false && (content.includes("[[") || content.includes("&Reference") || /@(?:Check|Damage|Save|Heal|Lookup|Award|Roll)\b/i.test(content))) {
+    // Never cache custom enrichers (`&Reference`, `@Check`, `@Damage`, `@Save`, `@Heal`, `@Lookup`, `@MidiTokenName`, etc.)
+    // Only `@UUID[...]` and `@Compendium[...]` links are safe to cache across actor/token updates.
+    if (o.custom !== false && (content.includes("[[") || content.includes("&Reference") || /(?:^|[^\w])@(?!UUID\b|Compendium\b)[A-Za-z]/.test(content))) {
       return wrapObserved(wrapped(content, options));
     }
     if (o.embeds !== false && content.includes("@Embed[")) return wrapObserved(wrapped(content, options));
@@ -1354,7 +1376,7 @@ function rectInRange(b, s) {
   return (dx * dx + dy * dy) <= s.r * s.r;
 }
 
-function collectBroadPhaseRanges() {
+export function collectBroadPhaseRanges() {
   if (globalThis.canvas?.environment?.globalLightSource?.active) return null;
   const sources = [];
   const lights = [];
@@ -1370,7 +1392,8 @@ function collectBroadPhaseRanges() {
       for (const [key, m] of entries) {
         if (!m || m.enabled === false) continue;
         const modeId = m.id || key;
-        const range = m.range ?? 0;
+        // Vanilla Foundry v14 represents unlimited detection range with `range: null` (treated as Infinity)
+        const range = m.range === null ? Infinity : (m.range ?? 0);
         if (range === Infinity) {
           if (modeId === "lightPerception" || (modeId === "basicSight" && maxR > 0)) {
             sawUnboundedLightPerception = true;
@@ -1511,6 +1534,70 @@ export function flushDeferredOffscreenTokenVisibility(onlyVisibleInViewport = fa
     _deferredOffscreenVisTimer = null;
   } else if (_deferredOffscreenVisTokens.size) {
     scheduleDeferredOffscreenVisFlush(onlyVisibleInViewport && flushed >= OFFSCREEN_VIS_PAN_BATCH ? 16 : (onlyVisibleInViewport ? 180 : 16));
+  }
+  return flushed;
+}
+
+export function flushAllDeferredTokenVisibilitySync() {
+  if (!_deferredOffscreenVisTokens.size && !_deferredOnScreenVisTokens.size) return 0;
+  if (_deferredOffscreenVisTimer !== null) {
+    clearTimeout(_deferredOffscreenVisTimer);
+    _deferredOffscreenVisTimer = null;
+  }
+  if (_deferredOnScreenVisRaf !== null && typeof globalThis.cancelAnimationFrame === "function") {
+    globalThis.cancelAnimationFrame(_deferredOnScreenVisRaf);
+    _deferredOnScreenVisRaf = null;
+  }
+  if (!globalThis.canvas?.ready) {
+    _deferredOffscreenVisTokens.clear();
+    _deferredOnScreenVisTokens.clear();
+    return 0;
+  }
+  const entries = Array.from(_deferredOffscreenVisTokens.entries());
+  _deferredOffscreenVisTokens.clear();
+  const onScreen = Array.from(_deferredOnScreenVisTokens);
+  _deferredOnScreenVisTokens.clear();
+
+  const seen = new Set();
+  let flushed = 0;
+
+  const syncToken = (t, savedFlags) => {
+    if (!t || t.destroyed || seen.has(t)) return;
+    seen.add(t);
+    let needVis = Boolean(savedFlags?.refreshVisibility);
+    let rest = null;
+    if (savedFlags) {
+      for (const k in savedFlags) {
+        if (k === "refreshVisibility" || !savedFlags[k]) continue;
+        if (!rest) rest = {};
+        rest[k] = true;
+      }
+    }
+    if (needVis) {
+      try {
+        if (typeof t._refreshVisibility === "function") {
+          t._refreshVisibility();
+          t.renderFlags?.delete?.("refreshVisibility");
+        } else {
+          if (!rest) rest = {};
+          rest.refreshVisibility = true;
+        }
+      } catch {
+        if (!rest) rest = {};
+        rest.refreshVisibility = true;
+      }
+    }
+    if (rest && typeof t.renderFlags?.set === "function") {
+      try { t.renderFlags.set(rest); } catch {}
+    }
+    flushed++;
+  };
+
+  for (let i = 0; i < entries.length; i++) {
+    syncToken(entries[i][0], entries[i][1] || { refreshVisibility: true });
+  }
+  for (let i = 0; i < onScreen.length; i++) {
+    syncToken(onScreen[i], { refreshVisibility: true });
   }
   return flushed;
 }
@@ -2957,6 +3044,10 @@ export function resetCpuCaches({ flushPending = false } = {}) {
     _fogThrottle.flushIfDirty(() => Boolean(globalThis.canvas?.visibility?.vision));
     _occMaskThrottle.flushIfDirty();
     _occObjThrottle.flushIfDirty();
+    _soundsThrottle.flushIfDirty();
+  }
+  if (flushPending && (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception)) {
+    flushAllDeferredSceneTokenResets();
   }
   _exploredVer++;
   _geometryVer++;
@@ -2999,7 +3090,9 @@ export function resetCpuCaches({ flushPending = false } = {}) {
   _fogThrottle.reset();
   _occMaskThrottle.reset();
   _occObjThrottle.reset();
+  _soundsThrottle.reset();
   _panDeferrer?.finish(false);
+  _itemFormulaCacheGen++;
 }
 
 let _healthEstimatePatched = false;
@@ -3315,7 +3408,6 @@ const INT_FORMULA_RE = /^\d+$/;
 const MAX_NUMBER_FORMAT_CACHE = 128;
 const MAX_LIST_FORMAT_CACHE = 32;
 const _finalPhaseRollData = new WeakMap();
-let _actorMicroCachesPatched = false;
 
 function isSimpleRollDataOptions(options) {
   if (options === undefined || options === null) return true;
@@ -3356,6 +3448,9 @@ function buildNumberFormatKey(locales, options) {
   return `${locKey}${optKey}`;
 }
 
+let _origIntlNumberFormat = null;
+let _blIntlNumberFormat = null;
+
 function installIntlNumberFormatCache() {
   const OrigNumberFormat = globalThis.Intl?.NumberFormat;
   if (typeof OrigNumberFormat !== "function" || OrigNumberFormat._empyreaCached || OrigNumberFormat._blCached) return;
@@ -3383,15 +3478,26 @@ function installIntlNumberFormatCache() {
     CachedNumberFormat.supportedLocalesOf = OrigNumberFormat.supportedLocalesOf.bind(OrigNumberFormat);
   }
   CachedNumberFormat._blCached = true;
+  _origIntlNumberFormat = OrigNumberFormat;
+  _blIntlNumberFormat = CachedNumberFormat;
   globalThis.Intl.NumberFormat = CachedNumberFormat;
 }
 
-export function patchActorAndRollMicroCaches() {
-  if (_actorMicroCachesPatched) return true;
-  if (isEmpyreaApiActive()) return false;
+function restoreIntlNumberFormatCache() {
+  if (_blIntlNumberFormat && _origIntlNumberFormat && globalThis.Intl?.NumberFormat === _blIntlNumberFormat) {
+    globalThis.Intl.NumberFormat = _origIntlNumberFormat;
+  }
+  _blIntlNumberFormat = null;
+  _origIntlNumberFormat = null;
+}
 
+let _actorMicroCachesPatched = false;
+const _startupBootMicroCacheHandles = [];
+
+function registerActorAndRollMicroCacheWrappers(keyPrefix) {
   installIntlNumberFormatCache();
   let any = false;
+  const handles = [];
 
   if (typeof globalThis.foundry?.helpers?.Localization?.prototype?.getListFormatter === "function") {
     const listCache = new Map();
@@ -3413,9 +3519,12 @@ export function patchActorAndRollMicroCaches() {
         }
         return fmt;
       },
-      { key: "cpu:listFormatterCache", type: "MIXED", perfMode: "FAST" }
+      { key: `${keyPrefix}listFormatterCache`, type: "MIXED", perfMode: "FAST" }
     );
-    if (h) any = true;
+    if (h) {
+      handles.push(h);
+      any = true;
+    }
   }
 
   if (
@@ -3438,10 +3547,87 @@ export function patchActorAndRollMicroCaches() {
         }
         return wrapped(formula, data);
       },
-      { key: "cpu:rollParseFastPath", type: "MIXED", perfMode: "FAST" }
+      { key: `${keyPrefix}rollParseFastPath`, type: "MIXED", perfMode: "FAST" }
     );
-    if (h) any = true;
+    if (h) {
+      handles.push(h);
+      any = true;
+    }
   }
+
+  const cloneRollDataSafe = (val, seen = new WeakMap()) => {
+    if (!val || typeof val !== "object") return val;
+    if (seen.has(val)) return seen.get(val);
+    const proto = Object.getPrototypeOf(val);
+    if (proto === Object.prototype || proto === null) {
+      const out = proto === null ? Object.create(null) : {};
+      seen.set(val, out);
+      const keys = Object.keys(val);
+      const allNames = Object.getOwnPropertyNames(val);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        out[k] = cloneRollDataSafe(val[k], seen);
+      }
+      if (allNames.length > keys.length) {
+        for (let i = 0; i < allNames.length; i++) {
+          const k = allNames[i];
+          const desc = Object.getOwnPropertyDescriptor(val, k);
+          if (!desc || desc.enumerable) continue;
+          if ("get" in desc || "set" in desc) {
+            if (typeof desc.set === "function") {
+              // Isolate per-clone writes so closure-bound setters (e.g. DAE's `data._tokenUuid = uuid`)
+              // cannot mutate the shared cached object and poison subsequent clones.
+              let hasLocal = false;
+              let localVal;
+              const origGet = desc.get;
+              Object.defineProperty(out, k, {
+                configurable: desc.configurable,
+                enumerable: desc.enumerable,
+                get: origGet ? function () { return hasLocal ? localVal : origGet.call(this); } : undefined,
+                set(v) {
+                  hasLocal = true;
+                  localVal = v;
+                }
+              });
+            } else {
+              Object.defineProperty(out, k, desc);
+            }
+          } else {
+            Object.defineProperty(out, k, { ...desc, value: cloneRollDataSafe(desc.value, seen) });
+          }
+        }
+      }
+      return out;
+    }
+    if (proto === Array.prototype) {
+      const arr = new Array(val.length);
+      seen.set(val, arr);
+      for (let i = 0; i < val.length; i++) arr[i] = cloneRollDataSafe(val[i], seen);
+      return arr;
+    }
+    // Strictly match plain Set/Map prototypes only: Foundry's `Collection` extends `Map` with a
+    // value-only `[Symbol.iterator]`, so `val instanceof Map` + `for (const [k, v] of val)` throws TypeError!
+    if (proto === Set.prototype) {
+      const s = new Set();
+      seen.set(val, s);
+      for (const item of Set.prototype.values.call(val)) s.add(cloneRollDataSafe(item, seen));
+      return s;
+    }
+    if (proto === Map.prototype) {
+      const m = new Map();
+      seen.set(val, m);
+      for (const [k, v] of Map.prototype.entries.call(val)) m.set(k, cloneRollDataSafe(v, seen));
+      return m;
+    }
+    return val;
+  };
+  const invalidateFinalRollDataForActor = (actor) => {
+    const entry = actor ? _finalPhaseRollData.get(actor) : null;
+    if (entry) {
+      entry.det = null;
+      entry.raw = null;
+    }
+  };
 
   const actorProto = globalThis.CONFIG?.Actor?.documentClass?.prototype;
   if (typeof actorProto?.applyActiveEffects === "function" && typeof actorProto?.getRollData === "function") {
@@ -3464,7 +3650,7 @@ export function patchActorAndRollMicroCaches() {
           if (entry.depth <= 0) _finalPhaseRollData.delete(this);
         }
       },
-      { key: "cpu:actorApplyFinalScope", type: "WRAPPER", perfMode: "FAST" }
+      { key: `${keyPrefix}actorApplyFinalScope`, type: "WRAPPER", perfMode: "FAST" }
     );
     const hRollData = wrapPathMethod(
       "CONFIG.Actor.documentClass.prototype.getRollData",
@@ -3483,36 +3669,179 @@ export function patchActorAndRollMicroCaches() {
         } else {
           perfStats.actorRollDataHits++;
         }
-        try {
-          return globalThis.foundry?.utils?.deepClone ? foundry.utils.deepClone(cached) : structuredClone(cached);
-        } catch {
-          return { ...cached };
-        }
+        return cloneRollDataSafe(cached);
       },
-      { key: "cpu:actorFinalRollDataCache", type: "MIXED", perfMode: "FAST" }
+      { key: `${keyPrefix}actorFinalRollDataCache`, type: "MIXED", perfMode: "FAST", ignoreConflictsWith: ["dae"] }
     );
-    const aeProto = globalThis.CONFIG?.ActiveEffect?.documentClass?.prototype;
-    if (typeof aeProto?.apply === "function") {
-      wrapPathMethod(
-        "CONFIG.ActiveEffect.documentClass.prototype.apply",
-        function (actor) {
-          const entry = actor ? _finalPhaseRollData.get(actor) : null;
-          if (entry) {
-            entry.det = null;
-            entry.raw = null;
+    if (typeof actorProto._prepareSpellcasting === "function") {
+      const hSpell = wrapPathMethod(
+        "CONFIG.Actor.documentClass.prototype._prepareSpellcasting",
+        function (wrapped, ...args) {
+          try {
+            return wrapped(...args);
+          } finally {
+            invalidateFinalRollDataForActor(this);
           }
         },
-        { key: "cpu:actorFinalRollDataInvalidate", type: "LISTENER", perfMode: "FAST" }
+        { key: `${keyPrefix}actorFinalRollDataInvalidateSpellcasting`, type: "WRAPPER", perfMode: "FAST" }
       );
+      if (hSpell) handles.push(hSpell);
     }
+    const baseActorProto = globalThis.foundry?.documents?.Actor?.prototype;
+    if (
+      typeof baseActorProto?.applyActiveEffects === "function" &&
+      baseActorProto !== actorProto &&
+      baseActorProto.applyActiveEffects !== actorProto.applyActiveEffects
+    ) {
+      const hSuperApply = wrapPathMethod(
+        "foundry.documents.Actor.prototype.applyActiveEffects",
+        function (wrapped, phase, ...args) {
+          try {
+            return wrapped(phase, ...args);
+          } finally {
+            if (phase === "final") invalidateFinalRollDataForActor(this);
+          }
+        },
+        { key: `${keyPrefix}actorFinalRollDataInvalidateSuperApply`, type: "WRAPPER", perfMode: "FAST" }
+      );
+      if (hSuperApply) handles.push(hSuperApply);
+    }
+    const aeCls = globalThis.CONFIG?.ActiveEffect?.documentClass;
+    if (typeof aeCls?.applyChange === "function") {
+      const hInvalidateV14 = wrapPathMethod(
+        "CONFIG.ActiveEffect.documentClass.applyChange",
+        function (wrapped, doc, ...rest) {
+          try {
+            return wrapped(doc, ...rest);
+          } finally {
+            invalidateFinalRollDataForActor(doc);
+            if (doc?.parent) invalidateFinalRollDataForActor(doc.parent);
+          }
+        },
+        { key: `${keyPrefix}actorFinalRollDataInvalidateApplyChange`, type: "WRAPPER", perfMode: "FAST" }
+      );
+      if (hInvalidateV14) handles.push(hInvalidateV14);
+    }
+    const baseAeCls = globalThis.foundry?.documents?.ActiveEffect;
+    if (
+      typeof baseAeCls?.applyChange === "function" &&
+      baseAeCls !== aeCls &&
+      baseAeCls.applyChange !== aeCls?.applyChange
+    ) {
+      const hInvalidateBaseV14 = wrapPathMethod(
+        "foundry.documents.ActiveEffect.applyChange",
+        function (wrapped, doc, ...rest) {
+          try {
+            return wrapped(doc, ...rest);
+          } finally {
+            invalidateFinalRollDataForActor(doc);
+            if (doc?.parent) invalidateFinalRollDataForActor(doc.parent);
+          }
+        },
+        { key: `${keyPrefix}actorFinalRollDataInvalidateBaseApplyChange`, type: "WRAPPER", perfMode: "FAST" }
+      );
+      if (hInvalidateBaseV14) handles.push(hInvalidateBaseV14);
+    }
+    const aeProto = aeCls?.prototype;
+    if (typeof aeProto?.apply === "function") {
+      const hInvalidate = wrapPathMethod(
+        "CONFIG.ActiveEffect.documentClass.prototype.apply",
+        function (wrapped, actor, ...rest) {
+          try {
+            return wrapped(actor, ...rest);
+          } finally {
+            invalidateFinalRollDataForActor(actor);
+          }
+        },
+        { key: `${keyPrefix}actorFinalRollDataInvalidate`, type: "WRAPPER", perfMode: "FAST" }
+      );
+      if (hInvalidate) handles.push(hInvalidate);
+    }
+    if (hApply) handles.push(hApply);
+    if (hRollData) handles.push(hRollData);
     if (hApply && hRollData) any = true;
   }
 
+  return { any, handles };
+}
+
+export function patchActorAndRollMicroCaches() {
+  if (_actorMicroCachesPatched) return true;
+  if (isAgPerfCoreActive() || isEmpyreaApiActive()) return false;
+
+  const { any } = registerActorAndRollMicroCacheWrappers("cpu:");
   _actorMicroCachesPatched = any;
   return any;
 }
 
+/**
+ * Install safe micro-caches and compatibility warning dedup during `init`, BEFORE
+ * `Game#initializeDocuments()` prepares all world Actors/Items.
+ * When `empyrea-api` is active (which installs its own `actorPerfCache` only during `setup`),
+ * register temporary `cpu:boot:*` slots for the `init -> initializeDocuments` window and tear
+ * them down automatically in `finally` right after `Game#initializeDocuments()` returns (BEFORE
+ * `Hooks.callAll("setup")`), guaranteeing zero libWrapper conflicts regardless of module order.
+ */
+export function installStartupBootMicroCaches() {
+  patchCompatibilityWarningDedup();
+  if (isAgPerfCoreActive()) return false;
+  installIntlNumberFormatCache();
+  if (!isEmpyreaApiActive()) {
+    return patchActorAndRollMicroCaches();
+  }
+  if (_startupBootMicroCacheHandles.length > 0) return true;
+  const { any, handles } = registerActorAndRollMicroCacheWrappers("cpu:boot:");
+  for (let i = 0; i < handles.length; i++) _startupBootMicroCacheHandles.push(handles[i]);
+  const initDocsPath = typeof globalThis.foundry?.Game?.prototype?.initializeDocuments === "function"
+    ? "foundry.Game.prototype.initializeDocuments"
+    : (typeof globalThis.Game?.prototype?.initializeDocuments === "function" ? "Game.prototype.initializeDocuments" : null);
+  if (initDocsPath) {
+    const hScope = wrapPathMethod(
+      initDocsPath,
+      function (wrapped, ...args) {
+        let isAsync = false;
+        try {
+          const result = wrapped(...args);
+          if (result && typeof result.then === "function") {
+            isAsync = true;
+            if (typeof result.finally === "function") {
+              return result.finally(() => {
+                teardownStartupBootMicroCaches();
+              });
+            }
+            return Promise.resolve(result).finally(() => {
+              teardownStartupBootMicroCaches();
+            });
+          }
+          return result;
+        } finally {
+          if (!isAsync) teardownStartupBootMicroCaches();
+        }
+      },
+      { key: "cpu:boot:initDocsScope", type: "WRAPPER", perfMode: "FAST" }
+    );
+    if (hScope) _startupBootMicroCacheHandles.push(hScope);
+  }
+  return any;
+}
+
+export function teardownStartupBootMicroCaches() {
+  let removed = 0;
+  while (_startupBootMicroCacheHandles.length > 0) {
+    const h = _startupBootMicroCacheHandles.pop();
+    try {
+      if (h?.unregister?.()) removed++;
+    } catch {}
+  }
+  if (isEmpyreaApiActive()) {
+    restoreIntlNumberFormatCache();
+  }
+  return removed;
+}
+
 export function _resetActorMicroCachesForTests() {
+  teardownStartupBootMicroCaches();
+  restoreIntlNumberFormatCache();
   _actorMicroCachesPatched = false;
 }
 
@@ -3733,6 +4062,17 @@ export function _resetDeferredStartupItemsForTests() {
 /** @type {WeakMap<object, Function>} prototype -> monomorphic in-object SweepEdge constructor */
 const _sweepEdgeCtors = new WeakMap();
 
+function cloneEdgeIntersections(intersections) {
+  if (!intersections || typeof intersections !== "object") return {};
+  const out = {};
+  for (const k in intersections) {
+    if (!Object.prototype.hasOwnProperty.call(intersections, k)) continue;
+    const arr = intersections[k];
+    out[k] = Array.isArray(arr) ? arr.slice() : arr;
+  }
+  return out;
+}
+
 function getSweepEdgeCtor(proto) {
   let Ctor = _sweepEdgeCtors.get(proto);
   if (!Ctor) {
@@ -3753,7 +4093,7 @@ function getSweepEdgeCtor(proto) {
       this.nw = e.nw;
       this.se = e.se;
       this.bounds = e.bounds;
-      this.intersections = e.intersections;
+      this.intersections = cloneEdgeIntersections(e.intersections);
       this.vertexA = undefined;
       this.vertexB = undefined;
     };
@@ -3930,20 +4270,24 @@ export function runScopedSceneReset(scene, wrapped) {
     !PERF_CONFIG.perfEnabled ||
     !PERF_CONFIG.perfCpuPerception ||
     !scene.dimensions ||
-    (performance.now() - entry.ts) > 50
+    (performance.now() - entry.ts) > 1000
   ) {
     return wrapped();
   }
   const coll = scene[entry.collection];
   if (!coll || typeof coll.get !== "function") return wrapped();
+  if (entry.collection === "tokens" && "_availableLevels" in scene) {
+    scene._availableLevels = null;
+  }
   if (entry.ids) {
     for (let i = 0; i < entry.ids.length; i++) {
       const doc = coll.get(entry.ids[i]);
       if (!doc) continue;
-      // Call full `doc.reset()` so derived fields that mutate source-copied properties
-      // (e.g. `TokenDocument#alpha` when `hidden` toggles false, `ring.subject.texture`,
-      // `movementAction`, ActiveEffect `overrides`) reset cleanly back to `_source` before preparing.
-      if (typeof doc.reset === "function") {
+      // Match vanilla Scene#reset() -> this._initialize({ sceneReset: true }) so derived fields reset
+      // cleanly back to `_source` while unlinked TokenDocument's ActorDelta skips redundant re-init.
+      if (typeof doc._initialize === "function") {
+        doc._initialize({ sceneReset: true });
+      } else if (typeof doc.reset === "function") {
         doc.reset();
       } else if (typeof doc._safePrepareData === "function") {
         doc._safePrepareData();
@@ -3964,7 +4308,9 @@ export function patchSceneScopedReset() {
     `${basePath}._dispatchDescendantDocumentEvents`,
     function (wrapped, event, collection, args, parent) {
       if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception) {
-        if (event === "preUpdate" && SCOPED_SCENE_RESET_COLLECTIONS.has(collection)) {
+        if (parent && parent !== this) {
+          _pendingScopedSceneResets.delete(this);
+        } else if (event === "preUpdate" && SCOPED_SCENE_RESET_COLLECTIONS.has(collection)) {
           const updates = Array.isArray(args?.[0]) ? args[0] : null;
           if (updates?.length && updates.length <= 24) {
             const ids = [];
@@ -3973,23 +4319,44 @@ export function patchSceneScopedReset() {
               if (typeof id === "string" && id) ids.push(id);
             }
             if (ids.length === updates.length) {
-              _pendingScopedSceneResets.set(this, { collection, ids, ts: performance.now() });
+              const entry = { collection, ids, ts: performance.now() };
+              _pendingScopedSceneResets.set(this, entry);
+              queueMicrotask(() => {
+                if (_pendingScopedSceneResets.get(this) === entry) _pendingScopedSceneResets.delete(this);
+              });
             }
           }
         } else if ((event === "preCreate" || event === "preDelete") && SCOPED_SCENE_CREATE_DELETE_COLLECTIONS.has(collection)) {
           const batch = Array.isArray(args?.[0]) ? args[0] : null;
-          // If creating/deleting tokens on a scene with token-attached regions, let vanilla Scene#reset() re-bind RegionDocument.attachment.token
+          // If creating/deleting tokens referenced by a token-attached Region, let vanilla Scene#reset() re-bind RegionDocument.attachment.token
           let hasAttachedRegion = false;
-          if (collection === "tokens" && this.regions?.size) {
-            for (const reg of this.regions) {
-              if (reg?._source?.attachment?.token || reg?.attachment?.token) {
-                hasAttachedRegion = true;
-                break;
+          if (collection === "tokens" && this.regions?.size && batch?.length) {
+            const batchIds = new Set();
+            for (let i = 0; i < batch.length; i++) {
+              const item = batch[i];
+              const id = typeof item === "string" ? item : item?._id;
+              if (typeof id === "string" && id) batchIds.add(id);
+            }
+            if (batchIds.size === 0) {
+              hasAttachedRegion = true;
+            } else {
+              for (const reg of this.regions) {
+                const srcTok = reg?._source?.attachment?.token;
+                const liveTok = reg?.attachment?.token;
+                const liveTokId = typeof liveTok === "string" ? liveTok : liveTok?.id;
+                if ((srcTok && batchIds.has(srcTok)) || (liveTokId && batchIds.has(liveTokId))) {
+                  hasAttachedRegion = true;
+                  break;
+                }
               }
             }
           }
           if (!hasAttachedRegion && batch?.length && batch.length <= 24) {
-            _pendingScopedSceneResets.set(this, { collection, ids: null, ts: performance.now() });
+            const entry = { collection, ids: null, ts: performance.now() };
+            _pendingScopedSceneResets.set(this, entry);
+            queueMicrotask(() => {
+              if (_pendingScopedSceneResets.get(this) === entry) _pendingScopedSceneResets.delete(this);
+            });
           }
         } else if (event === "onUpdate" || event === "onCreate" || event === "onDelete") {
           _pendingScopedSceneResets.delete(this);
@@ -3999,6 +4366,17 @@ export function patchSceneScopedReset() {
     },
     { key: "cpu:sceneScopedResetDispatch", type: "WRAPPER", perfMode: "FAST" }
   );
+
+  if (typeof SceneCls.prototype.updateSource === "function") {
+    wrapPathMethod(
+      `${basePath}.updateSource`,
+      function (wrapped, changes, options) {
+        _pendingScopedSceneResets.delete(this);
+        return wrapped(changes, options);
+      },
+      { key: "cpu:sceneScopedResetUpdateSourceClear", type: "WRAPPER", perfMode: "FAST" }
+    );
+  }
 
   const okReset = wrapPathMethod(
     `${basePath}.reset`,
@@ -4024,15 +4402,77 @@ export function isUnchangedActiveVisionSource(token) {
   const doc = token.document;
   const docLevel = doc?.level;
   if (docLevel && v.level?.id && v.level.id !== docLevel) return false;
-  const center = typeof token.getCenterPoint === "function" ? token.getCenterPoint() : token.center;
-  if (center && (Math.abs(v.x - center.x) > 0.5 || Math.abs(v.y - center.y) > 0.5)) return false;
-  const elev = Number(doc?.elevation ?? 0);
+  if (docLevel && v.data?.level && v.data.level !== docLevel) return false;
+  const origin = typeof doc?.getVisionOrigin === "function"
+    ? doc.getVisionOrigin()
+    : (typeof token.getCenterPoint === "function" ? token.getCenterPoint() : token.center);
+  if (origin && (Math.abs(v.x - origin.x) > 0.5 || Math.abs(v.y - origin.y) > 0.5)) return false;
+  const elev = Number(origin?.elevation ?? doc?.elevation ?? 0);
   if (Number.isFinite(v.elevation) && Math.abs(v.elevation - elev) > 1e-3) return false;
   if (Number.isFinite(v.data?.rotation) && Number.isFinite(doc?.rotation) && Math.abs(v.data.rotation - doc.rotation) > 1e-3) return false;
+  if (v.data?.disabled) return false;
+  if (v.data && "preview" in v.data && Boolean(v.data.preview) !== Boolean(token.isPreview)) return false;
+  if (typeof token.sightRange === "number" && typeof v.data?.radius === "number") {
+    if (token.sightRange !== v.data.radius && Math.abs(token.sightRange - v.data.radius) > 1e-3) return false;
+  }
+  if (typeof token.lightPerceptionRange === "number" && typeof v.data?.lightRadius === "number") {
+    if (token.lightPerceptionRange !== v.data.lightRadius && Math.abs(token.lightPerceptionRange - v.data.lightRadius) > 1e-3) return false;
+  }
+  if (typeof token.externalRadius === "number" && typeof v.data?.externalRadius === "number") {
+    if (Math.abs(token.externalRadius - v.data.externalRadius) > 1e-3) return false;
+  }
+  if (typeof token._getVisionBlindedStates === "function") {
+    const curBlinded = token._getVisionBlindedStates();
+    if (curBlinded && typeof curBlinded === "object") {
+      const prevBlinded = v.blinded;
+      for (const k of Object.keys(curBlinded)) {
+        if (Boolean(curBlinded[k]) !== Boolean(prevBlinded?.[k])) return false;
+      }
+    }
+  }
   const sight = doc?.sight;
   if (sight) {
     if (sight.visionMode && v.visionMode?.id && v.visionMode.id !== sight.visionMode) return false;
+    if (sight.visionMode && v.data?.visionMode && v.data.visionMode !== sight.visionMode) return false;
     if (Number.isFinite(sight.angle) && Number.isFinite(v.data?.angle) && Math.abs(v.data.angle - sight.angle) > 1e-3) return false;
+    if (Number.isFinite(sight.contrast) && Number.isFinite(v.data?.contrast) && Math.abs(v.data.contrast - sight.contrast) > 1e-3) return false;
+    if (Number.isFinite(sight.saturation) && Number.isFinite(v.data?.saturation) && Math.abs(v.data.saturation - sight.saturation) > 1e-3) return false;
+    if (Number.isFinite(sight.brightness) && Number.isFinite(v.data?.brightness) && Math.abs(v.data.brightness - sight.brightness) > 1e-3) return false;
+    if (Number.isFinite(sight.attenuation) && Number.isFinite(v.data?.attenuation) && Math.abs(v.data.attenuation - sight.attenuation) > 1e-3) return false;
+    if ("color" in sight && v.data && "color" in v.data) {
+      const normColor = (c) => {
+        if (c == null) return null;
+        if (typeof c === "number") return c;
+        if (typeof c === "object" && typeof c.valueOf === "function") {
+          const v0 = c.valueOf();
+          if (typeof v0 === "number" && Number.isFinite(v0)) return v0;
+        }
+        return String(c);
+      };
+      if (normColor(sight.color) !== normColor(v.data.color)) return false;
+    }
+    if (
+      typeof token.sightRange !== "number" &&
+      sight.range !== undefined &&
+      typeof v.data?.radius === "number"
+    ) {
+      const expectedPx = typeof token.getLightRadius === "function"
+        ? token.getLightRadius(sight.range)
+        : Number(sight.range);
+      if (Number.isFinite(expectedPx) && Math.abs(expectedPx - v.data.radius) > 1e-3) return false;
+    }
+  }
+  if (v.data?.detectionModes !== undefined && doc?.detectionModes !== undefined) {
+    const a = v.data.detectionModes;
+    const b = doc.detectionModes;
+    if (a !== b) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i]?.id !== b[i]?.id || a[i]?.range !== b[i]?.range || Boolean(a[i]?.enabled) !== Boolean(b[i]?.enabled)) {
+          return false;
+        }
+      }
+    }
   }
   return true;
 }
@@ -4096,7 +4536,7 @@ export function patchControlVisionCoalesce() {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return wrapped(...args);
     const prevTarget = _controlVisionTarget;
     _controlVisionDepth++;
-    _controlVisionTarget = null;
+    _controlVisionTarget = this;
     try {
       return wrapped(...args);
     } finally {
@@ -4107,6 +4547,16 @@ export function patchControlVisionCoalesce() {
 
   const okInit = wrapPathMethod(`${basePath}.initializeVisionSource`, function (wrapped, opts) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception || _controlVisionDepth <= 0 || opts?.deleted) {
+      return wrapped(opts);
+    }
+    if (typeof this._isVisionSource === "function" && !this._isVisionSource()) {
+      // No existing vision source and shouldn't be one -> true O(1) no-op without scheduling a microtask sweep
+      if (!this.vision) {
+        perfStats.controlVisionCoalesced++;
+        return;
+      }
+      // Deactivating a stale vision source is O(1) (no polygon sweep); run synchronously so
+      // `controlToken` hooks and immediate callers never observe stale active visionSources.
       return wrapped(opts);
     }
     if (this === _controlVisionTarget) {
@@ -4129,19 +4579,83 @@ export function patchControlVisionCoalesce() {
 
 let _actorPrepareDepth = 0;
 
+function hasOpenDocApps(doc) {
+  const apps = doc?.apps;
+  if (!apps || typeof apps !== "object") return false;
+  for (const k in apps) {
+    if (Object.prototype.hasOwnProperty.call(apps, k)) return true;
+  }
+  return false;
+}
+
+function isInactiveDeferrableTokenDoc(td, { checkApps = false } = {}) {
+  const scene = td?.parent;
+  const activeScene = globalThis.canvas?.ready ? globalThis.canvas?.scene : null;
+  const inInactiveScene = Boolean(
+    scene &&
+    scene.documentName === "Scene" &&
+    activeScene &&
+    scene !== activeScene &&
+    td.id &&
+    scene.tokens?.get?.(td.id) === td
+  );
+  if (!inInactiveScene) return false;
+  // Never defer tokens actively participating in any combat so CombatTracker stays fresh
+  const combats = globalThis.game?.combats;
+  if (combats) {
+    for (const cb of combats) {
+      for (const cbt of cb?.combatants ?? []) {
+        if (cbt?.tokenId === td.id && (!cbt.sceneId || cbt.sceneId === scene.id)) {
+          return false;
+        }
+      }
+    }
+  }
+  if (checkApps) {
+    if (hasOpenDocApps(td)) return false;
+    if (!td.isLazyDelta && hasOpenDocApps(td.delta?.syntheticActor)) return false;
+  }
+  return true;
+}
+
+function flushSingleDeferredBaseActorSync(td) {
+  if (!td || !td._blDeferredBaseActorUpdate) return;
+  td._blDeferredBaseActorUpdate = false;
+  if (!td.isLinked && !td.isLazyDelta && td.delta) {
+    try { td.delta.updateSyntheticActor?.(); } catch {}
+    const cols = td.delta.collections;
+    if (cols && typeof cols === "object") {
+      for (const col of Object.values(cols)) {
+        try { col?.initialize?.({ full: true }); } catch {}
+      }
+    }
+  }
+}
+
 export function flushDeferredSceneTokenResets(scene) {
   const tokens = scene?.tokens;
   if (!tokens) return 0;
   let flushed = 0;
   for (const td of tokens) {
-    if (!td || !td._blDeferredActorReset) continue;
+    if (!td || (!td._blDeferredActorReset && !td._blDeferredBaseActorUpdate)) continue;
     td._blDeferredActorReset = false;
     try {
+      flushSingleDeferredBaseActorSync(td);
       td.reset();
       flushed++;
     } catch {}
   }
   return flushed;
+}
+
+export function flushAllDeferredSceneTokenResets() {
+  const scenes = globalThis.game?.scenes;
+  if (!scenes) return 0;
+  let total = 0;
+  for (const sc of scenes) {
+    total += flushDeferredSceneTokenResets(sc);
+  }
+  return total;
 }
 
 export function patchInactiveTokenResetGuard() {
@@ -4155,6 +4669,7 @@ export function patchInactiveTokenResetGuard() {
   const tokenDocPath = globalThis.CONFIG?.Token?.documentClass
     ? "CONFIG.Token.documentClass.prototype"
     : "foundry.documents.TokenDocument.prototype";
+  const baseTokenDocCls = globalThis.foundry?.documents?.TokenDocument ?? TokenDocCls;
 
   const okActor = wrapPathMethod(`${actorPath}.prepareData`, function (wrapped, ...args) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return wrapped(...args);
@@ -4168,50 +4683,308 @@ export function patchInactiveTokenResetGuard() {
 
   const okTokenReset = wrapPathMethod(`${tokenDocPath}.reset`, function (wrapped, ...args) {
     if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && _actorPrepareDepth > 0) {
-      const scene = this?.parent;
-      const activeScene = globalThis.canvas?.ready ? globalThis.canvas?.scene : null;
-      const inInactiveScene = Boolean(
-        scene &&
-        scene.documentName === "Scene" &&
-        activeScene &&
-        scene !== activeScene &&
-        this.id &&
-        scene.tokens?.get?.(this.id) === this
-      );
-      if (inInactiveScene) {
-        // Never defer reset for tokens actively participating in any combat so CombatTracker stays fresh
-        let inCombat = false;
-        const combats = globalThis.game?.combats;
-        if (combats) {
-          for (const cb of combats) {
-            for (const cbt of cb?.combatants ?? []) {
-              if (cbt?.tokenId === this.id && (!cbt.sceneId || cbt.sceneId === scene.id)) {
-                inCombat = true;
-                break;
-              }
-            }
-            if (inCombat) break;
-          }
-        }
-        if (!inCombat) {
+      if (isInactiveDeferrableTokenDoc(this, { checkApps: true })) {
+        this._blDeferredActorReset = true;
+        perfStats.inactiveTokenResetsSkipped++;
+        return;
+      }
+    }
+    if (this?._blDeferredActorReset) this._blDeferredActorReset = false;
+    if (this?._blDeferredBaseActorUpdate) flushSingleDeferredBaseActorSync(this);
+    return wrapped(...args);
+  }, { key: "cpu:inactiveTokenResetGuard", type: "MIXED", perfMode: "FAST" });
+
+  if (typeof TokenDocCls.prototype._onUpdateBaseActor === "function") {
+    wrapPathMethod(`${tokenDocPath}._onUpdateBaseActor`, function (wrapped, update, options) {
+      if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) {
+        return wrapped(update, options);
+      }
+      // Do not materialize an uninitialized lazy ActorDelta just to sync a base-actor change;
+      // when materialized later, apply() will read the updated baseActor source directly.
+      if (!this.isLinked && this.isLazyDelta) {
+        if (isInactiveDeferrableTokenDoc(this, { checkApps: true })) {
           this._blDeferredActorReset = true;
           perfStats.inactiveTokenResetsSkipped++;
           return;
         }
+        return this._onRelatedUpdate?.(update, options);
       }
+      if (isInactiveDeferrableTokenDoc(this, { checkApps: true })) {
+        this._blDeferredBaseActorUpdate = true;
+        this._blDeferredActorReset = true;
+        perfStats.inactiveTokenResetsSkipped++;
+        return;
+      }
+      return wrapped(update, options);
+    }, { key: "cpu:inactiveTokenBaseActorUpdateGuard", type: "MIXED", perfMode: "FAST" });
+
+    // Ensure direct reads of `inactiveScene.tokens.get(id).actor` (e.g. macros, fromUuid, sheet open)
+    // immediately flush any deferred base-actor sync so callers never observe stale synthetic actor data.
+    // Also short-circuit ephemeral pre-create unlinked tokens with an empty delta to `this.baseActor`
+    // so preCreateToken hooks do not pay 45ms per token to materialize a throwaway ActorDelta.
+    const actorGetterPath = Object.getOwnPropertyDescriptor(TokenDocCls.prototype, "actor")?.get
+      ? `${tokenDocPath}.actor`
+      : (Object.getOwnPropertyDescriptor(globalThis.foundry?.documents?.TokenDocument?.prototype ?? {}, "actor")?.get
+        ? "foundry.documents.TokenDocument.prototype.actor"
+        : null);
+    if (actorGetterPath) {
+      wrapPathMethod(actorGetterPath, function (wrapped) {
+        const preventDelta = Boolean(TokenDocCls._preventActorDeltaAccess || baseTokenDocCls._preventActorDeltaAccess);
+        if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && !this.isLinked) {
+          if (_skipLazyDeltaPrepDoc === this) {
+            _skipLazyDeltaPrepDoc = null;
+            return null;
+          }
+          if (preventDelta) {
+            const ownDelta = Object.getOwnPropertyDescriptor(this, "delta");
+            if (ownDelta && ("value" in ownDelta) && isLazySyntheticActorDelta(ownDelta.value)) {
+              return null;
+            }
+          } else if (_inEphemeralPrepDoc === this && isEphemeralPreCreateTokenDoc(this, { allowNameImg: true })) {
+            const base = this.baseActor;
+            if (base) {
+              perfStats.actorDeltaPreparesSkipped++;
+              return base;
+            }
+          }
+        }
+        if (!preventDelta && (this?._blDeferredBaseActorUpdate || this?._blDeferredActorReset)) {
+          const hadReset = Boolean(this._blDeferredActorReset);
+          const hadBase = Boolean(this._blDeferredBaseActorUpdate);
+          this._blDeferredActorReset = false;
+          if (hadBase) flushSingleDeferredBaseActorSync(this);
+          if (hadReset || hadBase) {
+            try { this.reset?.(); } catch {}
+          }
+        }
+        return wrapped();
+      }, { key: "cpu:inactiveTokenActorGetterFlush", type: "MIXED", perfMode: "FAST" });
     }
-    if (this?._blDeferredActorReset) this._blDeferredActorReset = false;
-    return wrapped(...args);
-  }, { key: "cpu:inactiveTokenResetGuard", type: "MIXED", perfMode: "FAST" });
+  }
+
+  if (typeof TokenDocCls.prototype.prepareEmbeddedDocuments === "function") {
+    wrapPathMethod(`${tokenDocPath}.prepareEmbeddedDocuments`, function (wrapped, ...args) {
+      const res = wrapped(...args);
+      // Preserve vanilla `TokenDocument#prepareEmbeddedDocuments` order: run `applyActiveEffects("initial")`
+      // (e.g. dnd5e `tokenSizeSync`) BEFORE `prepareDerivedData()` and `applyActiveEffects("final")`
+      // on ephemeral pre-create tokens using `baseActor`, without materializing `ActorDelta`.
+      if (
+        _inEphemeralPrepDoc === this &&
+        this.isLazyDelta &&
+        PERF_CONFIG.perfEnabled &&
+        PERF_CONFIG.perfCpuPerception &&
+        typeof this.applyActiveEffects === "function" &&
+        this.baseActor?.tokenActiveEffectChanges?.initial?.length
+      ) {
+        _skipLazyDeltaPrepDoc = null;
+        this.applyActiveEffects("initial");
+      }
+      return res;
+    }, { key: "cpu:ephemeralTokenPrepInitialEffects", type: "WRAPPER", perfMode: "FAST" });
+  }
+
+  if (typeof TokenDocCls.prototype.prepareData === "function") {
+    wrapPathMethod(`${tokenDocPath}.prepareData`, function (wrapped, ...args) {
+      if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && isEphemeralPreCreateTokenDoc(this, { allowNameImg: true })) {
+        const prevSkip = _skipLazyDeltaPrepDoc;
+        const prevPrep = _inEphemeralPrepDoc;
+        const wasLazyDelta = Boolean(this.isLazyDelta);
+        if (wasLazyDelta) _skipLazyDeltaPrepDoc = this;
+        _inEphemeralPrepDoc = this;
+        try {
+          const res = wrapped(...args);
+          if (!this._source?.name && this._source?.delta?.name) {
+            this.name = this._source.delta.name;
+          }
+          // Fallback only if TokenDocCls lacked prepareEmbeddedDocuments (e.g. lightweight test stub)
+          if (
+            wasLazyDelta &&
+            typeof TokenDocCls.prototype.prepareEmbeddedDocuments !== "function" &&
+            typeof this.applyActiveEffects === "function" &&
+            this.baseActor?.tokenActiveEffectChanges?.initial?.length
+          ) {
+            _skipLazyDeltaPrepDoc = null;
+            this.applyActiveEffects("initial");
+          }
+          return res;
+        } finally {
+          _skipLazyDeltaPrepDoc = prevSkip;
+          _inEphemeralPrepDoc = prevPrep;
+        }
+      }
+      return wrapped(...args);
+    }, { key: "cpu:ephemeralTokenPrepLazyGuard", type: "WRAPPER", perfMode: "FAST" });
+  }
 
   return Boolean(okActor && okTokenReset);
+}
+
+export function isEmptyDeltaSource(delta, { allowNameImg = false } = {}) {
+  if (delta == null) return true;
+  if (typeof delta !== "object" || Array.isArray(delta)) return false;
+  for (const k of Object.keys(delta)) {
+    if (k === "_id" || k === "_stats") continue;
+    if (allowNameImg && (k === "name" || k === "img")) continue;
+    const v = delta[k];
+    if (v == null || v === "") continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    if (typeof v === "object" && !Array.isArray(v) && isEmptyDeltaSource(v)) continue;
+    return false;
+  }
+  return true;
+}
+
+function isLazySyntheticActorDelta(delta) {
+  return Boolean(delta && typeof Object.getOwnPropertyDescriptor(delta, "syntheticActor")?.get === "function");
+}
+
+export function isEphemeralPreCreateTokenDoc(doc, { allowNameImg = false } = {}) {
+  if (!doc || doc.id || doc.isLinked) return false;
+  if (doc.parent?.documentName !== "Scene") return false;
+  if (doc._object?.isPreview) return false;
+  if (!doc.isLazyDelta) {
+    // Allow tokens whose ActorDelta was touched (e.g. `token.delta?.img`) without materializing syntheticActor
+    const ownDelta = Object.getOwnPropertyDescriptor(doc, "delta");
+    if (!ownDelta || !("value" in ownDelta) || !isLazySyntheticActorDelta(ownDelta.value)) return false;
+  }
+  return isEmptyDeltaSource(doc._source?.delta, { allowNameImg });
 }
 
 let _inUpdateSyntheticActorDepth = 0;
 let _suppressTempActorPrepareDepth = 0;
 let _activeSyntheticTarget = null;
+let _inLazyDeltaInit = null;
+let _skipLazyDeltaPrepDoc = null;
+let _inEphemeralPrepDoc = null;
+let _inTokenDragCloneDepth = 0;
+let _activeDragCloneSource = null;
 /** @type {WeakMap<object, { skipped: boolean }>} */
 const _deferredDeltaPrepareState = new WeakMap();
+/** @type {WeakMap<object, object>} */
+const _skipDeltaCommitSync = new WeakMap();
+
+/**
+ * Eliminates the 150-550ms synchronous freeze when starting a mouse drag (`Token#_initializeDragLeft`)
+ * on unlinked tokens with large ActorDeltas (e.g. 60-130 items):
+ * Foundry's `BaseToken#clone()` eagerly evaluates `clone.delta` -> `ActorDelta#apply()`, cloning and
+ * preparing the entire synthetic Actor just to display a transient read-only drag preview sprite.
+ * We reuse the already-prepared `syntheticActor` on the drag-preview clone with Copy-on-Write protection
+ * (any mutation to `clone.delta` materializes an isolated synthetic Actor before modifying).
+ */
+export function patchDragCloneSyntheticActorReuse() {
+  const TokenDocCls = globalThis.CONFIG?.Token?.documentClass ?? globalThis.foundry?.documents?.TokenDocument;
+  const ActorDeltaCls = globalThis.CONFIG?.ActorDelta?.documentClass ?? globalThis.foundry?.documents?.ActorDelta;
+  if (
+    !TokenDocCls?.prototype?.clone ||
+    !ActorDeltaCls?.prototype?._createSyntheticActor
+  ) {
+    return false;
+  }
+
+  const tokenDocPath = globalThis.CONFIG?.Token?.documentClass
+    ? "CONFIG.Token.documentClass.prototype"
+    : "foundry.documents.TokenDocument.prototype";
+  const deltaPath = globalThis.CONFIG?.ActorDelta?.documentClass
+    ? "CONFIG.ActorDelta.documentClass.prototype"
+    : "foundry.documents.ActorDelta.prototype";
+
+  const okInitDrag = wrapFoundryMethod("Token", "_initializeDragLeft", function (wrapped, event) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return wrapped(event);
+    _inTokenDragCloneDepth++;
+    try {
+      return wrapped(event);
+    } finally {
+      _inTokenDragCloneDepth--;
+    }
+  }, { key: "cpu:dragCloneTrackInit", type: "WRAPPER", perfMode: "FAST" });
+
+  const okClone = wrapPathMethod(`${tokenDocPath}.clone`, function (wrapped, data, context) {
+    if (
+      PERF_CONFIG.perfEnabled &&
+      PERF_CONFIG.perfCpuPerception &&
+      _inTokenDragCloneDepth > 0 &&
+      !this?.actorLink &&
+      !context?.save &&
+      (!data || (typeof data === "object" && Object.keys(data).length === 0))
+    ) {
+      let srcActor = null;
+      if (!this.isLazyDelta) {
+        const ownDelta = Object.getOwnPropertyDescriptor(this, "delta");
+        srcActor = ownDelta && ("value" in ownDelta) ? (ownDelta.value?.syntheticActor ?? null) : null;
+      } else if (this.baseActor && isEmptyDeltaSource(this._source?.delta, { allowNameImg: false })) {
+        srcActor = this.baseActor;
+      }
+      if (srcActor) {
+        const prev = _activeDragCloneSource;
+        _activeDragCloneSource = { srcDoc: this, srcActor };
+        try {
+          return wrapped(data, context);
+        } finally {
+          _activeDragCloneSource = prev;
+        }
+      }
+    }
+    return wrapped(data, context);
+  }, { key: "cpu:dragCloneDocTrack", type: "WRAPPER", perfMode: "FAST" });
+
+  const createDragPreviewActorProxy = (srcActor, deltaDoc, previewTokenDoc) => new Proxy(srcActor, {
+    get(target, prop) {
+      if (prop === "token") return previewTokenDoc;
+      if (prop === "parent") return deltaDoc;
+      if (prop === "isToken") return true;
+      const val = Reflect.get(target, prop, target);
+      return typeof val === "function" ? val.bind(target) : val;
+    }
+  });
+
+  const okCreateSyn = wrapPathMethod(`${deltaPath}._createSyntheticActor`, function (wrapped, ...args) {
+    const src = _activeDragCloneSource;
+    if (
+      src &&
+      PERF_CONFIG.perfEnabled &&
+      PERF_CONFIG.perfCpuPerception &&
+      !this?._blSharedDragActorMaterializing &&
+      this?.parent &&
+      this.parent !== src.srcDoc &&
+      this.parent.id === src.srcDoc.id &&
+      !this.parent.actorLink &&
+      src.srcActor
+    ) {
+      const proxyActor = createDragPreviewActorProxy(src.srcActor, this, this.parent);
+      Object.defineProperty(this, "syntheticActor", { value: proxyActor, configurable: true });
+      this._blSharedDragActor = true;
+      perfStats.dragCloneDeltaReused++;
+      return;
+    }
+    return wrapped(...args);
+  }, { key: "cpu:dragCloneReuseSynActor", type: "MIXED", perfMode: "FAST" });
+
+  const ensureOwnSynActor = (delta) => {
+    if (!delta?._blSharedDragActor) return;
+    delta._blSharedDragActor = false;
+    delta._blSharedDragActorMaterializing = true;
+    try {
+      delta._createSyntheticActor({ reinitializeCollections: true });
+    } finally {
+      delta._blSharedDragActorMaterializing = false;
+    }
+  };
+
+  if (typeof ActorDeltaCls.prototype.updateSource === "function") {
+    wrapPathMethod(`${deltaPath}.updateSource`, function (wrapped, ...args) {
+      if (this?._blSharedDragActor) ensureOwnSynActor(this);
+      return wrapped(...args);
+    }, { key: "cpu:dragCloneCowUpdateSource", type: "WRAPPER", priority: 50, perfMode: "FAST" });
+  }
+  if (typeof ActorDeltaCls.prototype.updateSyntheticActor === "function") {
+    wrapPathMethod(`${deltaPath}.updateSyntheticActor`, function (wrapped, ...args) {
+      if (this?._blSharedDragActor) ensureOwnSynActor(this);
+      return wrapped(...args);
+    }, { key: "cpu:dragCloneCowUpdateSyn", type: "WRAPPER", priority: 50, perfMode: "FAST" });
+  }
+
+  return Boolean(okInitDrag && okClone && okCreateSyn);
+}
 
 export function patchActorDeltaSinglePrepare() {
   const ActorDeltaCls = globalThis.CONFIG?.ActorDelta?.documentClass ?? globalThis.foundry?.documents?.ActorDelta;
@@ -4233,7 +5006,7 @@ export function patchActorDeltaSinglePrepare() {
     : "foundry.documents.Actor.prototype";
 
   const okUpdateSource = wrapPathMethod(`${deltaPath}.updateSource`, function (wrapped, changes, options) {
-    const syn = this?.syntheticActor;
+    const syn = isLazySyntheticActorDelta(this) ? null : this?.syntheticActor;
     if (
       !PERF_CONFIG.perfEnabled ||
       !PERF_CONFIG.perfCpuPerception ||
@@ -4244,11 +5017,20 @@ export function patchActorDeltaSinglePrepare() {
     ) {
       return wrapped(changes, options);
     }
+    const canSkipCommitSync = Boolean(
+      !this.parent?.isLinked &&
+      options?.recursive !== false &&
+      options?.diff !== false &&
+      isSafeResourceOnlyActorChanges(syn, changes) &&
+      !hasResourceSensitiveEffects(syn)
+    );
     const state = { skipped: false };
     _deferredDeltaPrepareState.set(syn, state);
+    if (canSkipCommitSync) _skipDeltaCommitSync.set(this, syn);
     try {
       return wrapped(changes, options);
     } finally {
+      if (canSkipCommitSync) _skipDeltaCommitSync.delete(this);
       _deferredDeltaPrepareState.delete(syn);
       if (state.skipped && this.syntheticActor === syn && !syn.destroyed) {
         if (typeof syn._safePrepareData === "function") syn._safePrepareData();
@@ -4259,13 +5041,100 @@ export function patchActorDeltaSinglePrepare() {
 
   const okUpdateSynthetic = wrapPathMethod(`${deltaPath}.updateSyntheticActor`, function (wrapped, ...args) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return wrapped(...args);
+    // ActorDelta#updateSource already applied safe resource changes directly to `this.syntheticActor`;
+    // skip the redundant full `apply() + updateSource(fullObj)` triggered by ActorDeltaField._updateCommit.
+    if (!this?.parent?.isLinked && !isLazySyntheticActorDelta(this) && _skipDeltaCommitSync.get(this) === this?.syntheticActor) {
+      _skipDeltaCommitSync.delete(this);
+      perfStats.actorDeltaPreparesSkipped++;
+      return;
+    }
     _inUpdateSyntheticActorDepth++;
     try {
       return wrapped(...args);
     } finally {
       _inUpdateSyntheticActorDepth--;
     }
-  }, { key: "cpu:actorDeltaUpdateSynthetic", type: "WRAPPER", perfMode: "FAST" });
+  }, { key: "cpu:actorDeltaUpdateSynthetic", type: "MIXED", perfMode: "FAST" });
+
+  if (typeof ActorDeltaCls.prototype._createSyntheticActor === "function") {
+    wrapPathMethod(`${deltaPath}._createSyntheticActor`, function (wrapped, options) {
+      const td = this?.parent;
+      if (
+        PERF_CONFIG.perfEnabled &&
+        PERF_CONFIG.perfCpuPerception &&
+        td &&
+        !td.id &&
+        !td.isLinked &&
+        td.parent?.documentName === "Scene" &&
+        !td._object?.isPreview &&
+        isEmptyDeltaSource(this._source)
+      ) {
+        let materialized = false;
+        Object.defineProperty(this, "syntheticActor", {
+          configurable: true,
+          get: () => {
+            if (_inLazyDeltaInit === this) {
+              return {
+                id: td.actorId,
+                type: td.baseActor?.type ?? this._source?.type,
+                getEmbeddedCollection() { return null; }
+              };
+            }
+            if (materialized) return undefined;
+            materialized = true;
+            try {
+              wrapped({ ...(options ?? {}), reinitializeCollections: true });
+            } catch (err) {
+              materialized = false;
+              throw err;
+            }
+            return this.syntheticActor;
+          }
+        });
+        perfStats.actorDeltaPreparesSkipped++;
+        return;
+      }
+      return wrapped(options);
+    }, { key: "cpu:actorDeltaLazyPreCreateSynthetic", type: "MIXED", perfMode: "FAST" });
+  }
+
+  if (typeof ActorDeltaCls.prototype._initialize === "function") {
+    wrapPathMethod(`${deltaPath}._initialize`, function (wrapped, ...args) {
+      if (
+        PERF_CONFIG.perfEnabled &&
+        PERF_CONFIG.perfCpuPerception &&
+        isLazySyntheticActorDelta(this) &&
+        isEmptyDeltaSource(this._source)
+      ) {
+        const prev = _inLazyDeltaInit;
+        _inLazyDeltaInit = this;
+        try {
+          return wrapped(...args);
+        } finally {
+          _inLazyDeltaInit = prev;
+        }
+      }
+      return wrapped(...args);
+    }, { key: "cpu:actorDeltaLazyInitGuard", type: "WRAPPER", perfMode: "FAST" });
+  }
+
+  const EmbDeltaCls = globalThis.foundry?.abstract?.EmbeddedCollectionDelta;
+  if (typeof EmbDeltaCls?.prototype?.initialize === "function") {
+    wrapPathMethod("foundry.abstract.EmbeddedCollectionDelta.prototype.initialize", function (wrapped, options) {
+      if (
+        PERF_CONFIG.perfEnabled &&
+        PERF_CONFIG.perfCpuPerception &&
+        this?._source?.length === 0 &&
+        this.size === 0 &&
+        isLazySyntheticActorDelta(this.model) &&
+        isEmptyDeltaSource(this.model._source)
+      ) {
+        this._initialized = true;
+        return;
+      }
+      return wrapped(options);
+    }, { key: "cpu:actorDeltaLazyCollectionInit", type: "MIXED", perfMode: "FAST" });
+  }
 
   const okApply = wrapPathMethod(`${deltaPath}.apply`, function (wrapped, ...args) {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception || _inUpdateSyntheticActorDepth <= 0) {
@@ -4301,12 +5170,638 @@ export function patchActorDeltaSinglePrepare() {
   return Boolean(okUpdateSource && okUpdateSynthetic && okApply && okActorPrep);
 }
 
+const FAST_RESOURCE_CURRENCY_KEYS = new Set(["pp", "gp", "ep", "sp", "cp"]);
+const FAST_RESOURCE_SKIP_SAFE_TYPES = new Set([
+  "weapon", "equipment", "consumable", "tool", "loot", "container", "backpack", "spell", "feat", "race", "background"
+]);
+const FAST_RESOURCE_SAFE_STATUSES = new Set([
+  "blinded", "charmed", "deafened", "dead", "dodging",
+  "frightened", "grappled", "hiding", "incapacitated", "invisible",
+  "marked", "paralyzed", "petrified", "poisoned", "prone", "restrained",
+  "silenced", "sleeping", "stable", "stunned", "surprised", "unconscious",
+  "bleeding", "burning", "cursed", "burrowing", "ethereal", "flying", "hovering"
+]);
+/** @type {WeakMap<object, { ts: number, itemsCount: number }>} */
+const _pendingFastResourceActorReset = new WeakMap();
+/** @type {Map<object, { identifiedItems: any, sourcedItems: any }>} */
+const _activeFastResourceActors = new Map();
+
+function isPlainObj(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const DataFieldOp = globalThis.foundry?.data?.operators?.DataFieldOperator;
+  if (DataFieldOp && v instanceof DataFieldOp) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function getChangePathValue(obj, flatPath) {
+  if (Object.prototype.hasOwnProperty.call(obj, flatPath)) return obj[flatPath];
+  const parts = flatPath.split(".");
+  let cur = obj;
+  for (let i = 0; i < parts.length; i++) {
+    if (!cur || typeof cur !== "object" || !Object.prototype.hasOwnProperty.call(cur, parts[i])) {
+      return undefined;
+    }
+    cur = cur[parts[i]];
+  }
+  return cur;
+}
+
+function collectFlattenedChangeKeys(obj, prefix = "", out = []) {
+  for (const k of Object.keys(obj)) {
+    const full = prefix ? `${prefix}.${k}` : k;
+    const val = obj[k];
+    if (isPlainObj(val)) {
+      const subKeys = Object.keys(val);
+      if (subKeys.length === 0) out.push(full);
+      else collectFlattenedChangeKeys(val, full, out);
+    } else {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+export function isSafeResourceOnlyActorChanges(actor, changes) {
+  if (!actor || !isPlainObj(changes)) return false;
+  const flatKeys = collectFlattenedChangeKeys(changes);
+  if (flatKeys.length === 0 || flatKeys.length > 32) return false;
+
+  let touchesHpValue = false;
+  let nextHpVal;
+  let resourceKeyCount = 0;
+  for (let i = 0; i < flatKeys.length; i++) {
+    const k = flatKeys[i];
+    if (k === "_id" || k === "_stats" || k.startsWith("_stats.")) continue;
+    const val = getChangePathValue(changes, k);
+    // ActorDelta#updateSource injects unchanged `name` and `type` into actorChanges
+    if (k === "name") {
+      if (typeof val === "string" && val === actor.name) continue;
+      return false;
+    }
+    if (k === "type") {
+      if (typeof val === "string" && val === actor.type) continue;
+      return false;
+    }
+    if (k === "system.attributes.hp.value") {
+      if (typeof val !== "number" || !Number.isFinite(val)) return false;
+      touchesHpValue = true;
+      nextHpVal = val;
+      resourceKeyCount++;
+      continue;
+    }
+    if (k === "system.attributes.hp.temp" || k === "system.details.xp.value") {
+      if (typeof val !== "number" || !Number.isFinite(val)) return false;
+      resourceKeyCount++;
+      continue;
+    }
+    if (k === "system.attributes.inspiration") {
+      if (typeof val !== "boolean") return false;
+      resourceKeyCount++;
+      continue;
+    }
+    if (/^system\.spells\.(spell[0-9]|pact)\.value$/.test(k)) {
+      if (typeof val !== "number" || !Number.isFinite(val)) return false;
+      resourceKeyCount++;
+      continue;
+    }
+    if (k.startsWith("system.currency.") && FAST_RESOURCE_CURRENCY_KEYS.has(k.slice("system.currency.".length))) {
+      if (typeof val !== "number" || !Number.isFinite(val)) return false;
+      resourceKeyCount++;
+      continue;
+    }
+    if (k === "flags.showstopper.statTracker" || k.startsWith("flags.showstopper.statTracker.")) {
+      if (typeof val === "function") return false;
+      if (k.includes("-=") || k.includes("==")) return false;
+      if (val && typeof val === "object" && !Array.isArray(val) && val.constructor && val.constructor !== Object) return false;
+      resourceKeyCount++;
+      continue;
+    }
+    return false;
+  }
+
+  if (resourceKeyCount === 0) return false;
+
+  if (touchesHpValue) {
+    const hp = actor.system?.attributes?.hp;
+    const prevHp = Number(hp?.value);
+    const effMax = Number(hp?.effectiveMax ?? hp?.max) || 0;
+    if (!Number.isFinite(prevHp) || !Number.isFinite(nextHpVal)) return false;
+    // Never shortcut when crossing 0 HP (dead/unconscious) or 50% HP (bloodied) thresholds
+    if (prevHp <= 0 || nextHpVal <= 0) return false;
+    if (effMax > 0) {
+      const half = Math.floor(effMax / 2);
+      if ((prevHp <= half) !== (nextHpVal <= half)) return false;
+    }
+  }
+  return true;
+}
+
+function hasNonEmptyFlagObject(obj) {
+  if (!obj || typeof obj !== "object") return false;
+  for (const k of Object.keys(obj)) {
+    const v = obj[k];
+    if (v == null || v === false || v === "" || v === "none") continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    if (typeof v === "object" && !Array.isArray(v) && !hasNonEmptyFlagObject(v)) continue;
+    return true;
+  }
+  return false;
+}
+
+function hasNonEmptyConditionValue(cond) {
+  if (!cond) return false;
+  if (typeof cond === "string") {
+    const s = cond.trim();
+    return s.length > 0 && s !== "{}" && s !== "[]";
+  }
+  // dnd5e v6 Filter stores its condition tree in private `#definition` (Object.keys is always [])
+  if (typeof cond.some === "function" && !Array.isArray(cond)) {
+    try {
+      return Boolean(cond.some((f) => Boolean(f && typeof f === "object" && (f.k || f.o || Object.keys(f).length > 0))));
+    } catch {
+      return true;
+    }
+  }
+  if (Array.isArray(cond)) return cond.length > 0;
+  if (typeof cond.size === "number") return cond.size > 0;
+  if (typeof cond === "object") {
+    for (const k of Object.keys(cond)) {
+      if (hasNonEmptyConditionValue(cond[k])) return true;
+    }
+  }
+  return false;
+}
+
+function hasEffectConditions(eff) {
+  if (!eff || typeof eff !== "object") return false;
+  if (
+    hasNonEmptyConditionValue(eff.system?.conditions) ||
+    hasNonEmptyConditionValue(eff.system?.condition) ||
+    hasNonEmptyConditionValue(eff.conditions) ||
+    hasNonEmptyConditionValue(eff.condition)
+  ) {
+    return true;
+  }
+  const direct = eff.changes;
+  if (Array.isArray(direct)) {
+    for (let i = 0; i < direct.length; i++) {
+      if (hasNonEmptyConditionValue(direct[i]?.conditions) || hasNonEmptyConditionValue(direct[i]?.condition)) {
+        return true;
+      }
+    }
+  }
+  const sysCh = eff.system?.changes;
+  if (Array.isArray(sysCh) && sysCh !== direct) {
+    for (let i = 0; i < sysCh.length; i++) {
+      if (hasNonEmptyConditionValue(sysCh[i]?.conditions) || hasNonEmptyConditionValue(sysCh[i]?.condition)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function isSafeNoItemImpactEffectData(eff) {
+  if (!eff || typeof eff !== "object") return false;
+  if (eff.type && eff.type !== "base" && eff.type !== "condition") return false;
+  if (Array.isArray(eff.changes) && eff.changes.length > 0) return false;
+  if (Array.isArray(eff.system?.changes) && eff.system.changes.length > 0) return false;
+  if (hasEffectConditions(eff)) return false;
+  const flags = eff.flags;
+  if (flags && typeof flags === "object") {
+    if (
+      hasNonEmptyFlagObject(flags.dae) ||
+      hasNonEmptyFlagObject(flags["midi-qol"]) ||
+      hasNonEmptyFlagObject(flags.cat) ||
+      hasNonEmptyFlagObject(flags.auraeffects) ||
+      hasNonEmptyFlagObject(flags["chris-premades"]) ||
+      hasNonEmptyFlagObject(flags["custom-dnd5e"]) ||
+      hasNonEmptyFlagObject(flags["dnd5e-spellpoints"]) ||
+      hasNonEmptyFlagObject(flags["mana-system"])
+    ) {
+      return false;
+    }
+    const dndFlags = flags.dnd5e;
+    if (dndFlags) {
+      if (hasNonEmptyFlagObject(dndFlags.enchantment)) return false;
+      const riders = dndFlags.riders;
+      if (riders && ((riders.effect?.length > 0) || (riders.activity?.length > 0))) return false;
+    }
+  }
+  const rawStatuses = eff.statuses;
+  if (!rawStatuses) return false;
+  let statusCount = 0;
+  for (const st of rawStatuses) {
+    if (typeof st !== "string" || !FAST_RESOURCE_SAFE_STATUSES.has(st)) return false;
+    statusCount++;
+  }
+  return statusCount > 0;
+}
+
+function hasConditionalOrResourceSensitiveEffect(item) {
+  const effs = item?.effects;
+  if (!effs || !(effs.size > 0)) return false;
+  for (const e of effs) {
+    if (!e || e.disabled) continue;
+    if (hasEffectConditions(e)) return true;
+    const directChanges = e.changes;
+    const sysChanges = e.system?.changes;
+    if (hasResourceSensitiveChangesList(directChanges)) return true;
+    if (sysChanges && sysChanges !== directChanges && hasResourceSensitiveChangesList(sysChanges)) return true;
+  }
+  return false;
+}
+
+const RESOURCE_ITEM_FORMULA_RE = /@(?:attributes\.hp\b|spells\.|currency\.|details\.xp\b|attributes\.inspiration\b|statuses\b)|\bbloodied\b/;
+let _itemFormulaCacheGen = 0;
+/** @type {WeakMap<object, { gen: number, sensitive: boolean }>} */
+const _itemFormulaSensitivityCache = new WeakMap();
+
+function valueHasResourceFormula(val, depth = 0) {
+  if (val == null || depth > 10) return false;
+  if (typeof val === "string") {
+    return (val.includes("@") || val.includes("bloodied")) && RESOURCE_ITEM_FORMULA_RE.test(val);
+  }
+  if (typeof val !== "object") return false;
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i++) {
+      if (valueHasResourceFormula(val[i], depth + 1)) return true;
+    }
+    return false;
+  }
+  const proto = Object.getPrototypeOf(val);
+  if (proto !== Object.prototype && proto !== null) {
+    if (typeof val.values === "function" && !(val instanceof Set)) {
+      let count = 0;
+      for (const entry of val.values()) {
+        if (++count > 32) return true;
+        if (valueHasResourceFormula(entry?._source ?? entry, depth + 1)) return true;
+      }
+      return false;
+    }
+    if (val._source && typeof val._source === "object" && val._source !== val) {
+      return valueHasResourceFormula(val._source, depth + 1);
+    }
+    return false;
+  }
+  for (const k of Object.keys(val)) {
+    if (k === "description" || k === "chatFlavor" || k === "img" || k === "identifier") continue;
+    if (valueHasResourceFormula(val[k], depth + 1)) return true;
+  }
+  return false;
+}
+
+export function hasResourceSensitiveItemFormulas(item) {
+  const srcSys = item?._source?.system ?? item?.system;
+  if (!srcSys || typeof srcSys !== "object") return false;
+  const cached = _itemFormulaSensitivityCache.get(item);
+  if (cached && cached.gen === _itemFormulaCacheGen) return cached.sensitive;
+  const sensitive = valueHasResourceFormula(srcSys, 0);
+  _itemFormulaSensitivityCache.set(item, { gen: _itemFormulaCacheGen, sensitive });
+  return sensitive;
+}
+
+function hasMutatingArmorBonus(item) {
+  const armor = item?.system?.armor;
+  const srcArmor = item?._source?.system?.armor;
+  if (!armor && !srcArmor) return false;
+  // dnd5e EquipmentData#prepareFinalData mutates `armor.value += magicalBonus` in-place;
+  // skipping `_initialize()` leaves the mutated value so `prepareArmorClass` adds `magicalBonus` twice.
+  if (armor?.magicalBonus || srcArmor?.magicalBonus) return true;
+  if (
+    armor &&
+    srcArmor &&
+    srcArmor.value != null &&
+    armor.value != null &&
+    armor.value !== srcArmor.value
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isSkippableResourceItem(item) {
+  return Boolean(
+    item &&
+    FAST_RESOURCE_SKIP_SAFE_TYPES.has(item.type) &&
+    !hasMutatingArmorBonus(item) &&
+    !hasConditionalOrResourceSensitiveEffect(item) &&
+    !hasResourceSensitiveItemFormulas(item)
+  );
+}
+
+function hasResourceSensitiveChangeValue(val, depth = 0) {
+  if (val == null || depth > 6) return false;
+  if (typeof val === "string") {
+    return (
+      val.includes("attributes.hp") || val.includes("spells.") || val.includes("bloodied") ||
+      val.includes("currency.") || val.includes("details.xp") || val.includes("attributes.inspiration") ||
+      val.includes("statuses")
+    );
+  }
+  if (typeof val !== "object") return false;
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i++) {
+      if (hasResourceSensitiveChangeValue(val[i], depth + 1)) return true;
+    }
+    return false;
+  }
+  const keys = Object.keys(val);
+  for (let i = 0; i < keys.length; i++) {
+    if (hasResourceSensitiveChangeValue(val[keys[i]], depth + 1)) return true;
+  }
+  return false;
+}
+
+function hasResourceSensitiveChangesList(changes) {
+  if (!Array.isArray(changes)) return false;
+  for (let i = 0; i < changes.length; i++) {
+    const ch = changes[i];
+    if (hasNonEmptyConditionValue(ch?.conditions) || hasNonEmptyConditionValue(ch?.condition)) {
+      return true;
+    }
+    const key = String(ch?.key ?? "");
+    if (
+      key.includes(".hp.value") || key.includes(".hp.temp") || key.includes(".currency.") ||
+      (key.includes(".spells.") && key.endsWith(".value")) || key.includes(".xp.value") || key.includes(".inspiration") ||
+      hasResourceSensitiveChangeValue(ch?.value)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasResourceSensitiveEffects(actor) {
+  const iter = typeof actor?.allApplicableEffects === "function"
+    ? actor.allApplicableEffects()
+    : (actor?.effects ?? []);
+  for (const eff of iter) {
+    if (!eff || eff.disabled) continue;
+    if (hasEffectConditions(eff)) return true;
+    const directChanges = eff.changes;
+    const sysChanges = eff.system?.changes;
+    if (hasResourceSensitiveChangesList(directChanges)) return true;
+    if (sysChanges && sysChanges !== directChanges && hasResourceSensitiveChangesList(sysChanges)) return true;
+  }
+  return false;
+}
+
+export function patchActorFastResourceReset() {
+  const ActorCls = globalThis.CONFIG?.Actor?.documentClass ?? globalThis.foundry?.documents?.Actor;
+  const ItemCls = globalThis.CONFIG?.Item?.documentClass ?? globalThis.foundry?.documents?.Item;
+  const EmbCollCls = globalThis.foundry?.abstract?.EmbeddedCollection;
+  if (
+    !ActorCls?.prototype?.updateSource ||
+    !ActorCls?.prototype?.reset ||
+    !ActorCls?.prototype?.prepareEmbeddedDocuments ||
+    !ItemCls?.prototype?._safePrepareData ||
+    !EmbCollCls?.prototype?.initialize
+  ) {
+    return false;
+  }
+
+  const actorPath = globalThis.CONFIG?.Actor?.documentClass
+    ? "CONFIG.Actor.documentClass.prototype"
+    : "foundry.documents.Actor.prototype";
+  const itemPath = globalThis.CONFIG?.Item?.documentClass
+    ? "CONFIG.Item.documentClass.prototype"
+    : "foundry.documents.Item.prototype";
+
+  const okUpd = wrapPathMethod(`${actorPath}.updateSource`, function (wrapped, changes, options) {
+    if (
+      PERF_CONFIG.perfEnabled &&
+      PERF_CONFIG.perfCpuPerception &&
+      !options?.dryRun &&
+      options?.recursive !== false &&
+      this?.items?.size >= 8 &&
+      this.items._initialized === true &&
+      this.identifiedItems &&
+      isSafeResourceOnlyActorChanges(this, changes) &&
+      !hasResourceSensitiveEffects(this)
+    ) {
+      const saved = {
+        ts: performance.now(),
+        itemsCount: this.items.size,
+        identifiedItems: this.identifiedItems,
+        sourcedItems: this.sourcedItems,
+        itemsInitSkipped: false
+      };
+      _pendingFastResourceActorReset.set(this, saved);
+      _activeFastResourceActors.set(this, saved);
+      let res;
+      let threw = false;
+      try {
+        res = wrapped(changes, options);
+        return res;
+      } catch (err) {
+        threw = true;
+        throw err;
+      } finally {
+        _activeFastResourceActors.delete(this);
+        // Clear pending entry on validation throw or no-op updateSource (empty diff `{}` -> _updateCommit never ran)
+        if (!saved.itemsInitSkipped && (threw || (res && typeof res === "object" && Object.keys(res).length === 0))) {
+          if (_pendingFastResourceActorReset.get(this) === saved) {
+            _pendingFastResourceActorReset.delete(this);
+          }
+        }
+      }
+    }
+    if (this) _pendingFastResourceActorReset.delete(this);
+    return wrapped(changes, options);
+  }, { key: "cpu:actorFastResourceUpdateSource", type: "WRAPPER", perfMode: "FAST" });
+
+  const activateFastResourcePass = (actor, fn) => {
+    // Already inside an active fast-resource updateSource pass on the call stack (e.g. linked Actor's
+    // _updateCommit -> _initialize -> _safePrepareData): consume pending and run fn() without double-initializing!
+    if (actor && _activeFastResourceActors.has(actor)) {
+      _pendingFastResourceActorReset.delete(actor);
+      return fn();
+    }
+    const pending = actor ? _pendingFastResourceActorReset.get(actor) : null;
+    if (pending) _pendingFastResourceActorReset.delete(actor);
+    const eligible = Boolean(
+      pending &&
+      PERF_CONFIG.perfEnabled &&
+      PERF_CONFIG.perfCpuPerception &&
+      (pending.itemsInitSkipped || (performance.now() - pending.ts) <= 25) &&
+      actor.items?.size === pending.itemsCount &&
+      actor.items._initialized === true &&
+      actor.items._source?.length === actor.items.size
+    );
+    if (!eligible) {
+      // If item._initialize() was already skipped during an earlier updateSource pass, re-initialize
+      // items before falling back to full prepare so non-idempotent mutations (e.g. armor.value += bonus) never double-apply.
+      if (pending?.itemsInitSkipped && actor?.items && typeof actor.items.initialize === "function") {
+        try { actor.items.initialize(); } catch {}
+      }
+      return fn();
+    }
+    _activeFastResourceActors.set(actor, {
+      identifiedItems: pending.identifiedItems ?? actor.identifiedItems,
+      sourcedItems: pending.sourcedItems ?? actor.sourcedItems,
+      itemsInitSkipped: pending.itemsInitSkipped
+    });
+    try {
+      return fn();
+    } finally {
+      _activeFastResourceActors.delete(actor);
+    }
+  };
+
+  const okReset = wrapPathMethod(`${actorPath}.reset`, function (wrapped, ...args) {
+    return activateFastResourcePass(this, () => wrapped(...args));
+  }, { key: "cpu:actorFastResourceReset", type: "WRAPPER", perfMode: "FAST" });
+
+  const okPrepData = wrapPathMethod(`${actorPath}.prepareData`, function (wrapped, ...args) {
+    return activateFastResourcePass(this, () => wrapped(...args));
+  }, { key: "cpu:actorFastResourcePrepareData", type: "WRAPPER", perfMode: "FAST" });
+
+  const okEmbInit = wrapPathMethod("foundry.abstract.EmbeddedCollection.prototype.initialize", function (wrapped, options) {
+    if (
+      this?.name === "items" &&
+      this._initialized === true &&
+      this.model &&
+      _activeFastResourceActors.has(this.model) &&
+      this._source?.length === this.size
+    ) {
+      const activeSaved = _activeFastResourceActors.get(this.model);
+      // Only re-initialize items that will NOT be skipped in `_safePrepareData` (e.g. classes/subclasses or items with active transfer effects)
+      for (const doc of this.values()) {
+        if (!doc) continue;
+        if (!isSkippableResourceItem(doc)) {
+          if (typeof doc._initialize === "function") doc._initialize(options);
+        } else if (activeSaved) {
+          activeSaved.itemsInitSkipped = true;
+        }
+      }
+      return;
+    }
+    return wrapped(options);
+  }, { key: "cpu:actorFastResourceSkipItemInit", type: "MIXED", perfMode: "FAST" });
+
+  const okPrepEmb = wrapPathMethod(`${actorPath}.prepareEmbeddedDocuments`, function (wrapped, ...args) {
+    const saved = this ? _activeFastResourceActors.get(this) : null;
+    if (saved) {
+      if (saved.identifiedItems) this.identifiedItems = saved.identifiedItems;
+      if (saved.sourcedItems) this.sourcedItems = saved.sourcedItems;
+    }
+    return wrapped(...args);
+  }, { key: "cpu:actorFastResourceRestoreIndexes", type: "WRAPPER", perfMode: "FAST" });
+
+  const okItemPrep = wrapPathMethod(`${itemPath}._safePrepareData`, function (wrapped, ...args) {
+    if (this?.parent && _activeFastResourceActors.has(this.parent) && isSkippableResourceItem(this)) {
+      perfStats.actorItemsPrepSkipped++;
+      return;
+    }
+    return wrapped(...args);
+  }, { key: "cpu:actorFastResourceSkipItemPrep", type: "MIXED", perfMode: "FAST" });
+
+  if (typeof ItemCls.prototype.prepareFinalAttributes === "function") {
+    wrapPathMethod(`${itemPath}.prepareFinalAttributes`, function (wrapped, ...args) {
+      if (this?.parent && _activeFastResourceActors.has(this.parent) && isSkippableResourceItem(this)) {
+        // Replay O(1) actor/class side-effect counters reset during Actor#reset() / ClassData#prepareBaseData()
+        if (this.system?.attuned && this.parent.system?.attributes?.attunement) {
+          this.parent.system.attributes.attunement.value += 1;
+        }
+        if (this.type === "spell" && this.system?.classIdentifier && this.system?.countsPrepared) {
+          const sourceClass = this.parent.spellcastingClasses?.[this.system.classIdentifier];
+          const sourceSubclass = sourceClass?.subclass;
+          if (sourceClass?.system?.spellcasting?.preparation) sourceClass.system.spellcasting.preparation.value++;
+          if (sourceSubclass?.system?.spellcasting?.preparation) sourceSubclass.system.spellcasting.preparation.value++;
+        }
+        return;
+      }
+      return wrapped(...args);
+    }, { key: "cpu:actorFastResourceSkipItemFinal", type: "MIXED", perfMode: "FAST" });
+  }
+
+  const markSafeStatusEffectDispatch = (targetActor, event, collection, args, parent, expectedParent) => {
+    if (!targetActor || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return;
+    if (collection !== "effects" || (parent && parent !== expectedParent)) {
+      _pendingFastResourceActorReset.delete(targetActor);
+      return;
+    }
+    if (
+      (event === "preCreate" || event === "preDelete") &&
+      targetActor.items?.size >= 8 &&
+      targetActor.items._initialized === true &&
+      targetActor.identifiedItems &&
+      !hasResourceSensitiveEffects(targetActor)
+    ) {
+      const batch = Array.isArray(args?.[0]) ? args[0] : null;
+      let allSafe = Boolean(batch?.length && batch.length <= 8);
+      if (allSafe) {
+        if (event === "preCreate") {
+          for (let i = 0; i < batch.length; i++) {
+            if (!isSafeNoItemImpactEffectData(batch[i])) {
+              allSafe = false;
+              break;
+            }
+          }
+        } else {
+          for (let i = 0; i < batch.length; i++) {
+            const eff = targetActor.effects?.get?.(batch[i]);
+            if (!isSafeNoItemImpactEffectData(eff)) {
+              allSafe = false;
+              break;
+            }
+          }
+        }
+      }
+      if (allSafe) {
+        _pendingFastResourceActorReset.set(targetActor, {
+          ts: performance.now(),
+          itemsCount: targetActor.items.size,
+          identifiedItems: targetActor.identifiedItems,
+          sourcedItems: targetActor.sourcedItems
+        });
+      } else {
+        _pendingFastResourceActorReset.delete(targetActor);
+      }
+    } else if (event === "onCreate" || event === "onDelete" || event === "onUpdate" || event === "preUpdate") {
+      _pendingFastResourceActorReset.delete(targetActor);
+    }
+  };
+
+  if (typeof ActorCls.prototype._dispatchDescendantDocumentEvents === "function") {
+    wrapPathMethod(`${actorPath}._dispatchDescendantDocumentEvents`, function (wrapped, event, collection, args, parent) {
+      markSafeStatusEffectDispatch(this, event, collection, args, parent, this);
+      return wrapped(event, collection, args, parent);
+    }, { key: "cpu:actorFastStatusEffectDispatch", type: "WRAPPER", perfMode: "FAST" });
+  }
+
+  const ActorDeltaCls = globalThis.CONFIG?.ActorDelta?.documentClass ?? globalThis.foundry?.documents?.ActorDelta;
+  if (typeof ActorDeltaCls?.prototype?._dispatchDescendantDocumentEvents === "function") {
+    const deltaPath = globalThis.CONFIG?.ActorDelta?.documentClass
+      ? "CONFIG.ActorDelta.documentClass.prototype"
+      : "foundry.documents.ActorDelta.prototype";
+    wrapPathMethod(`${deltaPath}._dispatchDescendantDocumentEvents`, function (wrapped, event, collection, args, parent) {
+      if (!isLazySyntheticActorDelta(this) && this?.syntheticActor) {
+        markSafeStatusEffectDispatch(this.syntheticActor, event, collection, args, parent, this);
+      }
+      return wrapped(event, collection, args, parent);
+    }, { key: "cpu:actorDeltaFastStatusEffectDispatch", type: "WRAPPER", perfMode: "FAST" });
+  }
+
+  return Boolean(okUpd && okReset && okPrepData && okEmbInit && okPrepEmb && okItemPrep);
+}
+
 export function installCpuPerfEngine() {
+  teardownStartupBootMicroCaches();
   if (_cpuInstalled) return;
   _cpuInstalled = true;
 
   // Deduplicate repeated deprecation stack captures (e.g. midi-qol TokenDocument#document) even on noCanvas clients.
   patchCompatibilityWarningDedup();
+
+  // Keep item formula sensitivity cache invalidation active on noCanvas clients too (perf-sheets consumes it).
+  if (typeof globalThis.Hooks?.on === "function") {
+    for (const h of ["createItem", "updateItem", "deleteItem"]) {
+      Hooks.on(h, () => { _itemFormulaCacheGen++; });
+    }
+  }
 
   if (globalThis.game?.settings?.get?.("core", "noCanvas")) return;
   installPanDeferHover();
@@ -4358,6 +5853,8 @@ export function installCpuPerfEngine() {
   patchControlVisionCoalesce();
   patchInactiveTokenResetGuard();
   patchActorDeltaSinglePrepare();
+  patchDragCloneSyntheticActorReuse();
+  patchActorFastResourceReset();
   installVisionWorkerPatch(() => _geometryVer + _edgeVer * 1000003);
 
   Hooks.on("canvasInit", (c) => {
@@ -4417,7 +5914,8 @@ export function installCpuPerfEngine() {
     if (
       setting?.key === "empyrea-api.wallHeight" ||
       setting?.key?.startsWith?.("niks-wall-height.") ||
-      setting?.key?.startsWith?.("wall-height.")
+      setting?.key?.startsWith?.("wall-height.") ||
+      setting?.key?.startsWith?.("showstopper.")
     ) {
       _geometryVer++;
       recordGlobalGeometryMutation();
@@ -4434,12 +5932,30 @@ export function installCpuPerfEngine() {
       if (n && !n.destroyed) n.renderFlags?.set?.({ refreshVisibility: true });
     }
   });
-  Hooks.on("updateActor", (_doc, changes) => {
-    if (changes && ("name" in changes || "img" in changes || "ownership" in changes || "system" in changes)) {
+  Hooks.on("updateActor", (doc, changes) => {
+    if (!changes) return;
+    if ("name" in changes || "img" in changes || "ownership" in changes) {
+      clearEnrichCache();
+      return;
+    }
+    if ("system" in changes && !isSafeResourceOnlyActorChanges(doc, changes)) {
       clearEnrichCache();
     }
   });
-  for (const h of ["createActor", "deleteActor", "createItem", "updateItem", "deleteItem", "createActiveEffect", "updateActiveEffect", "deleteActiveEffect", "createJournalEntry", "updateJournalEntry", "deleteJournalEntry", "createJournalEntryPage", "updateJournalEntryPage", "deleteJournalEntryPage", "createScene", "updateScene", "deleteScene", "createToken", "updateToken", "deleteToken", "createMacro", "updateMacro", "deleteMacro", "createRollTable", "updateRollTable", "deleteRollTable", "createCards", "updateCards", "deleteCards", "createPlaylist", "updatePlaylist", "deletePlaylist", "createFolder", "updateFolder", "deleteFolder", "updateUser"]) {
+  Hooks.on("updateToken", (_doc, changes) => {
+    if (changes && (
+      "name" in changes ||
+      "displayName" in changes ||
+      "disposition" in changes ||
+      "hidden" in changes ||
+      "actorId" in changes ||
+      "actorLink" in changes ||
+      "ownership" in changes
+    )) {
+      clearEnrichCache();
+    }
+  });
+  for (const h of ["createActor", "deleteActor", "createItem", "updateItem", "deleteItem", "createActiveEffect", "updateActiveEffect", "deleteActiveEffect", "createJournalEntry", "updateJournalEntry", "deleteJournalEntry", "createJournalEntryPage", "updateJournalEntryPage", "deleteJournalEntryPage", "createScene", "updateScene", "deleteScene", "createToken", "deleteToken", "createMacro", "updateMacro", "deleteMacro", "createRollTable", "updateRollTable", "deleteRollTable", "createCards", "updateCards", "deleteCards", "createPlaylist", "updatePlaylist", "deletePlaylist", "createFolder", "updateFolder", "deleteFolder", "updateUser"]) {
     Hooks.on(h, () => { clearEnrichCache(); });
   }
 }

@@ -4,6 +4,7 @@ import {
   perfStats,
   wrapPathMethod
 } from "./perf-patcher.mjs";
+import { hasResourceSensitiveEffects, hasResourceSensitiveItemFormulas } from "./perf-cpu.mjs";
 
 /**
  * Boundless Sheet Render Coalescing & Minimized Defer (Foundry VTT v14+).
@@ -454,6 +455,17 @@ const SPELL_SLOT_INDEPENDENT_TABS = new Set([
   "specialTraits"
 ]);
 
+const LAZY_FIRST_RENDER_TABS = new Set([
+  "spells",
+  "inventory",
+  "features",
+  "effects",
+  "biography",
+  "bastion",
+  "renown",
+  "specialTraits"
+]);
+
 const SPELL_SLOT_KEY_RE = /^(spell\d+|pact)$/;
 const SPELL_SLOT_FIELDS = new Set(["value", "override", "max"]);
 
@@ -502,6 +514,110 @@ export function isSpellSlotOnlyActorRender(options) {
     if (!fields.length) return false;
     for (let j = 0; j < fields.length; j++) {
       if (!SPELL_SLOT_FIELDS.has(fields[j])) return false;
+    }
+  }
+  return true;
+}
+
+export function isSpellSlotValueOnlyActorRender(options) {
+  if (!isSpellSlotOnlyActorRender(options)) return false;
+  const spells = options.renderData.system.spells;
+  for (const entry of Object.values(spells)) {
+    const fields = Object.keys(entry);
+    if (fields.length !== 1 || fields[0] !== "value") return false;
+    if (typeof entry.value !== "number" || !Number.isFinite(entry.value)) return false;
+  }
+  return true;
+}
+
+function localizeSpellSlotPipLabel(n, filled, temp) {
+  const i18n = globalThis.game?.i18n;
+  if (!i18n) return "";
+  if (temp) return i18n.localize("DND5E.SpellSlotTemporary");
+  if (!filled) return i18n.localize("DND5E.SpellSlotExpended");
+  const getPlural = globalThis.dnd5e?.utils?.getPluralLocalizationKey;
+  let key = null;
+  if (typeof getPlural === "function") {
+    key = getPlural(n, (pr) => `DND5E.SpellSlotN.${pr}`, { type: "ordinal" });
+  } else {
+    try {
+      const pr = new Intl.PluralRules(i18n.lang || "en", { type: "ordinal" }).select(n);
+      const cand = `DND5E.SpellSlotN.${pr}`;
+      key = i18n.has?.(cand) ? cand : "DND5E.SpellSlotN.other";
+    } catch {
+      key = "DND5E.SpellSlotN.other";
+    }
+  }
+  return typeof i18n.format === "function" ? i18n.format(key, { n }) : i18n.localize(key);
+}
+
+/**
+ * Update `.pips` buttons inside `[data-application-part="spells"]` in place when only
+ * `system.spells.<slot>.value` changed in Play Mode, avoiding a 5000+ DOM node template rebuild.
+ * Returns `true` only if every changed slot's `.pips` container was found and updated cleanly.
+ */
+export function syncSpellSlotPipsInPlace(sheet, changedSpells) {
+  if (!sheet?.element || !sheet.actor || !changedSpells || typeof changedSpells !== "object") return false;
+  if (sheet.isEditMode) return false;
+  if (sheet.actor.statuses?.has?.("antimagic")) return false;
+  const spellsSection = sheet.element.querySelector?.('[data-application-part="spells"]');
+  if (!spellsSection) return false;
+  // Bail out to vanilla render if the spells tab renders editable inputs (e.g. edit mode or custom sheet)
+  if (spellsSection.querySelector?.('input[name^="system.spells."]')) return false;
+
+  const slotKeys = Object.keys(changedSpells);
+  if (!slotKeys.length) return false;
+  const doc = spellsSection.ownerDocument ?? globalThis.document;
+  const targets = [];
+  for (let i = 0; i < slotKeys.length; i++) {
+    const slotKey = slotKeys[i];
+    if (!SPELL_SLOT_KEY_RE.test(slotKey)) return false;
+    const slotData = sheet.actor.system?.spells?.[slotKey];
+    if (!slotData || typeof slotData !== "object") return false;
+    const pipsEl = spellsSection.querySelector?.(`.pips[data-prop="system.spells.${slotKey}.value"]`);
+    if (!pipsEl) return false;
+    const maxSlots = Number(slotData.override ?? slotData.max ?? 0) || 0;
+    const value = Number(slotData.value ?? 0) || 0;
+    const total = Math.max(0, Math.max(maxSlots, value));
+    const existing = Array.from(pipsEl.querySelectorAll?.('button[data-action="togglePip"]') ?? pipsEl.children ?? []);
+    // When a temporary-only slot level drops to 0/0 with no spells in its section, vanilla hides the section
+    if (maxSlots === 0 && value === 0) {
+      const sectionEl = pipsEl.closest?.(".items-section");
+      if (sectionEl && !sectionEl.querySelector?.("li.item")) return false;
+    }
+    if (total > existing.length && !doc?.createElement) return false;
+    targets.push({ pipsEl, maxSlots, value, total, existing });
+  }
+
+  for (let t = 0; t < targets.length; t++) {
+    const { pipsEl, maxSlots, value, total, existing } = targets[t];
+    for (let n = 1; n <= total; n++) {
+      const filled = value >= n;
+      const temp = n > maxSlots;
+      const cls = temp ? "pip filled tmp" : (filled ? "pip filled" : "pip");
+      const label = localizeSpellSlotPipLabel(n, filled, temp);
+      let btn = existing[n - 1];
+      if (!btn) {
+        btn = doc.createElement("button");
+        btn.type = "button";
+        btn.insertAdjacentHTML("afterbegin", '<dnd5e-icon src="systems/dnd5e/icons/svg/spell-slot.svg"></dnd5e-icon>');
+        pipsEl.append(btn);
+      }
+      if (btn.className !== cls) btn.className = cls;
+      if (btn.ariaLabel !== label) btn.ariaLabel = label;
+      const pressedStr = String(filled);
+      if (btn.getAttribute?.("aria-pressed") !== pressedStr) {
+        btn.ariaPressed = pressedStr;
+        btn.setAttribute?.("aria-pressed", pressedStr);
+      }
+      if (btn.dataset) {
+        btn.dataset.n = String(n);
+        btn.dataset.tooltip = label;
+        btn.dataset.action = "togglePip";
+      }
+    }
+    for (let i = existing.length - 1; i >= total; i--) {
+      existing[i].remove();
     }
   }
   return true;
@@ -858,8 +974,114 @@ const DND5E_BOUND_LISTENER_SELECTORS = [
   '.meter > [role="meter"] > input'
 ].join(", ");
 
+const DND5E_VEHICLE_INLINE_SELECTOR = '[data-action="toggleEditInline"] input[hidden]';
+
 const _boundDnd5eListenerEls = new WeakSet();
+const _boundVehicleInlineEls = new WeakSet();
+const _boundInvNumEls = new WeakSet();
+const _boundInvDeltaEls = new WeakSet();
+const _boundInvAdjEls = new WeakSet();
+const _boundInvActionEls = new WeakSet();
+const _boundInvCtxEls = new WeakSet();
+const _boundInvFocusEls = new WeakSet();
 const _NOOP_ADD_LISTENER = () => {};
+
+function markExistingInventoryListeners(root) {
+  const invs = root?.querySelectorAll?.("dnd5e-inventory");
+  if (!invs?.length) return null;
+  const prevLists = new Map();
+  for (let i = 0; i < invs.length; i++) {
+    const inv = invs[i];
+    prevLists.set(inv, inv.querySelector?.(".items-list") ?? null);
+    for (const el of inv.querySelectorAll?.('input[type="number"]') ?? []) _boundInvNumEls.add(el);
+    for (const el of inv.querySelectorAll?.('input[inputmode="numeric"]') ?? []) _boundInvDeltaEls.add(el);
+    for (const el of inv.querySelectorAll?.(".adjustment-button") ?? []) _boundInvAdjEls.add(el);
+    for (const el of inv.querySelectorAll?.(".item-action[data-action]") ?? []) _boundInvActionEls.add(el);
+    for (const el of inv.querySelectorAll?.("[data-context-menu]") ?? []) _boundInvCtxEls.add(el);
+    for (const el of inv.querySelectorAll?.("input") ?? []) _boundInvFocusEls.add(el);
+  }
+  return prevLists;
+}
+
+export function rebindMorphedInventoryListeners(root, prevLists = null) {
+  const invs = root?.querySelectorAll?.("dnd5e-inventory");
+  if (!invs?.length) return 0;
+  const ContextMenu5e = globalThis.dnd5e?.applications?.ContextMenu5e;
+  let bound = 0;
+  for (let i = 0; i < invs.length; i++) {
+    const inv = invs[i];
+    if (inv.canUse === false) {
+      for (const el of inv.querySelectorAll?.('[data-action="use"]') ?? []) {
+        if (el.dataset) delete el.dataset.action;
+        el.removeAttribute?.("data-action");
+        el.closest?.(".rollable")?.classList?.remove?.("rollable");
+      }
+    }
+    if (typeof inv._onChangeInput === "function") {
+      for (const el of inv.querySelectorAll?.('input[type="number"]') ?? []) {
+        if (_boundInvNumEls.has(el)) continue;
+        _boundInvNumEls.add(el);
+        el.addEventListener("change", inv._onChangeInput.bind(inv));
+        bound++;
+      }
+    }
+    if (typeof inv._onChangeInputDelta === "function") {
+      for (const el of inv.querySelectorAll?.('input[inputmode="numeric"]') ?? []) {
+        if (_boundInvDeltaEls.has(el)) continue;
+        _boundInvDeltaEls.add(el);
+        el.addEventListener("change", inv._onChangeInputDelta.bind(inv));
+        bound++;
+      }
+    }
+    if (typeof inv._onAdjustInput === "function") {
+      for (const el of inv.querySelectorAll?.(".adjustment-button") ?? []) {
+        if (_boundInvAdjEls.has(el)) continue;
+        _boundInvAdjEls.add(el);
+        el.addEventListener("click", inv._onAdjustInput.bind(inv));
+        bound++;
+      }
+    }
+    if (typeof inv._onAction === "function") {
+      for (const el of inv.querySelectorAll?.(".item-action[data-action]") ?? []) {
+        if (_boundInvActionEls.has(el)) continue;
+        _boundInvActionEls.add(el);
+        el.addEventListener("click", (event) => {
+          if (event.currentTarget?.ariaDisabled === "true") return;
+          void inv._onAction(event.currentTarget, event.currentTarget?.dataset?.action, { event });
+        });
+        bound++;
+      }
+    }
+    if (typeof ContextMenu5e?.triggerEvent === "function") {
+      for (const el of inv.querySelectorAll?.("[data-context-menu]") ?? []) {
+        if (_boundInvCtxEls.has(el)) continue;
+        _boundInvCtxEls.add(el);
+        el.addEventListener("click", ContextMenu5e.triggerEvent);
+        bound++;
+      }
+    }
+    for (const el of inv.querySelectorAll?.("input") ?? []) {
+      if (_boundInvFocusEls.has(el)) continue;
+      _boundInvFocusEls.add(el);
+      el.addEventListener("focus", () => el.select?.());
+      bound++;
+    }
+    if (prevLists && typeof ContextMenu5e === "function" && typeof inv._onOpenContextMenu === "function") {
+      const prevList = prevLists.get(inv);
+      const curList = inv.querySelector?.(".items-list") ?? null;
+      if (curList && curList !== prevList) {
+        try {
+          new ContextMenu5e(curList, ".activity-row[data-activity-id]", [], {
+            onOpen: inv._onOpenContextMenu.bind(inv),
+            jQuery: false
+          });
+          bound++;
+        } catch {}
+      }
+    }
+  }
+  return bound;
+}
 
 const NON_FORM_DATA_TAGS = new Set(["BUTTON", "FIELDSET", "OUTPUT", "OBJECT"]);
 
@@ -936,8 +1158,16 @@ export function createLazyHiddenTabsController({
 } = {}) {
   const dirtyBySheet = new WeakMap();
   const skippedBySheet = new WeakMap();
+  const firstRenderDeferredBySheet = new WeakMap();
   const tabHideBySheet = new WeakMap();
+  const lastHpPositiveBySheet = new WeakMap();
   const activeSheets = new Set();
+
+  const isGridventoryGridTab = (tab, sec) => Boolean(
+    tab === "inventory" &&
+    globalThis.game?.modules?.get?.("gridventory")?.active &&
+    sec?.classList?.contains?.("gv-mode-grid")
+  );
 
   const beginTabHide = (sheet, tab, sec) => {
     if (!sheet || !tab || !sec?.style) return null;
@@ -1013,7 +1243,102 @@ export function createLazyHiddenTabsController({
     return ids.size > 1 ? ids : null;
   };
 
+  const getInitialActiveTab = (sheet, tabIds) => {
+    const cur = sheet?.tabGroups?.primary;
+    if (typeof cur === "string" && tabIds.has(cur)) return cur;
+    const rawTabs = sheet?.constructor?.TABS;
+    if (Array.isArray(rawTabs)) {
+      for (const t of rawTabs) {
+        if (t?.initial && typeof t.tab === "string" && tabIds.has(t.tab)) return t.tab;
+      }
+      for (const t of rawTabs) {
+        if (typeof t?.tab === "string" && tabIds.has(t.tab)) return t.tab;
+      }
+    } else if (rawTabs && typeof rawTabs === "object") {
+      const primary = rawTabs.primary;
+      if (typeof primary?.initial === "string" && tabIds.has(primary.initial)) return primary.initial;
+      if (Array.isArray(primary?.tabs)) {
+        for (const t of primary.tabs) {
+          const id = typeof t?.id === "string" ? t.id : t?.tab;
+          if (id && tabIds.has(id)) return id;
+        }
+      }
+    }
+    return null;
+  };
+
   return {
+    prepareFirstRenderDeferredParts(sheet, options, callerSpecifiedParts) {
+      if (!sheet || !options) return null;
+      firstRenderDeferredBySheet.delete(sheet);
+      if (sheet.actor) {
+        lastHpPositiveBySheet.set(sheet, (Number(sheet.actor?.system?.attributes?.hp?.value ?? 1) || 0) > 0);
+      }
+      if (!isEnabled() || !options.isFirstRender || callerSpecifiedParts || sheet.actor?.limited) {
+        return null;
+      }
+      if (
+        sheet.element?.classList?.contains?.("tidy5e-sheet") ||
+        sheet.options?.classes?.includes?.("tidy5e-sheet")
+      ) {
+        return null;
+      }
+      if (!Array.isArray(options.parts) || options.parts.length < 2) return null;
+      const tabIds = getTabPartIds(sheet);
+      if (!tabIds) return null;
+      const activeTab = getInitialActiveTab(sheet, tabIds);
+      if (!activeTab || !tabIds.has(activeTab)) return null;
+      const gridventoryActive = Boolean(globalThis.game?.modules?.get?.("gridventory")?.active);
+      const partsCfg = sheet.constructor?.PARTS;
+      const deferred = [];
+      for (let i = 0; i < options.parts.length; i++) {
+        const partId = options.parts[i];
+        if (
+          partId === activeTab ||
+          !tabIds.has(partId) ||
+          !LAZY_FIRST_RENDER_TABS.has(partId) ||
+          !/^[A-Za-z0-9_-]+$/.test(partId) ||
+          (gridventoryActive && partId === "inventory")
+        ) {
+          continue;
+        }
+        if (partsCfg && !partsCfg[partId]?.template) continue;
+        deferred.push(partId);
+      }
+      if (!deferred.length) return null;
+      firstRenderDeferredBySheet.set(sheet, deferred);
+      return deferred;
+    },
+
+    consumeFirstRenderDeferredParts(sheet, options) {
+      if (!sheet) return null;
+      const deferred = firstRenderDeferredBySheet.get(sheet) ?? null;
+      firstRenderDeferredBySheet.delete(sheet);
+      if (!deferred || !options?.isFirstRender || !isEnabled()) return null;
+      return deferred;
+    },
+
+    markFirstRenderDeferred(sheet, deferredParts) {
+      if (!sheet || !Array.isArray(deferredParts) || !deferredParts.length) return;
+      let dirty = dirtyBySheet.get(sheet);
+      if (!dirty) {
+        dirty = new Set();
+        dirtyBySheet.set(sheet, dirty);
+      }
+      let skipped = skippedBySheet.get(sheet);
+      if (!skipped) {
+        skipped = new Set();
+        skippedBySheet.set(sheet, skipped);
+      }
+      for (let i = 0; i < deferredParts.length; i++) {
+        const partId = deferredParts[i];
+        dirty.add(partId);
+        skipped.add(partId);
+        onDeferred(partId, sheet);
+      }
+      activeSheets.add(sheet);
+    },
+
     filterRenderParts(sheet, options, callerSpecifiedParts) {
       if (!sheet || !options) return 0;
       if (!isEnabled()) {
@@ -1061,29 +1386,66 @@ export function createLazyHiddenTabsController({
       let dirty = dirtyBySheet.get(sheet);
       const hpOnly = isHpOnlyActorRender(options);
       const spellSlotOnly = !hpOnly && isSpellSlotOnlyActorRender(options);
+      const spellSlotValueOnly = spellSlotOnly && isSpellSlotValueOnlyActorRender(options);
+      const hpPositive = (Number(sheet.actor?.system?.attributes?.hp?.value ?? 1) || 0) > 0;
+      const prevHpPositive = lastHpPositiveBySheet.get(sheet);
+      lastHpPositiveBySheet.set(sheet, hpPositive);
+      const hpZeroTransition = hpOnly && (!hpPositive || prevHpPositive === false);
+      const actorHasCondEffs = Boolean((hpOnly || spellSlotOnly) && hasResourceSensitiveEffects(sheet.actor));
+      let actorHasResourceFormulaItems = false;
+      if ((hpOnly || spellSlotOnly) && !actorHasCondEffs && typeof sheet.actor?.items?.[Symbol.iterator] === "function") {
+        for (const item of sheet.actor.items) {
+          if (hasResourceSensitiveItemFormulas(item)) {
+            actorHasResourceFormulaItems = true;
+            break;
+          }
+        }
+      }
       const nextParts = [];
       const skipped = new Set();
       let deferred = 0;
 
       for (let i = 0; i < options.parts.length; i++) {
         const partId = options.parts[i];
-        if (!tabIds.has(partId) || partId === activeTab || !/^[A-Za-z0-9_-]+$/.test(partId)) {
+        if (!tabIds.has(partId) || !/^[A-Za-z0-9_-]+$/.test(partId)) {
           nextParts.push(partId);
           dirty?.delete(partId);
           continue;
         }
         const section = sheet.element.querySelector?.(`[data-application-part="${partId}"]`);
-        if (section && section.classList?.contains?.("tab") && !section.classList?.contains?.("active")) {
-          // If only HP or spell slots changed and this hidden tab does not display them, keep its intact DOM clean
-          // so switching to it later is instant (0ms) instead of rebuilding 5000+ DOM nodes.
-          const unaffected = (hpOnly && HP_INDEPENDENT_TABS.has(partId)) ||
-            (spellSlotOnly && SPELL_SLOT_INDEPENDENT_TABS.has(partId));
+        const isTabSection = Boolean(section && section.classList?.contains?.("tab"));
+        const isActivePart = partId === activeTab || Boolean(section?.classList?.contains?.("active"));
+
+        if (isTabSection) {
+          const effectsBlocked = partId === "effects" && (actorHasCondEffs || hpZeroTransition);
+          const unaffected = !actorHasCondEffs && !actorHasResourceFormulaItems && !effectsBlocked && (
+            (hpOnly && HP_INDEPENDENT_TABS.has(partId) && (!isActivePart || (hpPositive && !hpZeroTransition))) ||
+            (spellSlotOnly && SPELL_SLOT_INDEPENDENT_TABS.has(partId))
+          );
           if (unaffected && !dirty?.has(partId)) {
+            // Tab does not display HP / spell slots: keep its intact DOM clean whether hidden or active
             skipped.add(partId);
             deferred++;
             onDeferred(partId, sheet);
             continue;
           }
+          if (
+            partId === "spells" &&
+            spellSlotValueOnly &&
+            !actorHasCondEffs &&
+            !actorHasResourceFormulaItems &&
+            !dirty?.has("spells") &&
+            syncSpellSlotPipsInPlace(sheet, options.renderData.system.spells)
+          ) {
+            // Updated `.pips` buttons directly in place; skip rebuilding 5000+ spell DOM nodes
+            skipped.add(partId);
+            deferred++;
+            onDeferred(partId, sheet);
+            continue;
+          }
+        }
+
+        if (isTabSection && !isActivePart) {
           // Disable inputs inside the skipped hidden tab WITHOUT removing its DOM structure:
           // FormDataExtended ignores disabled controls (no stale-value overwrite), while sheet
           // `_onRender` hooks (e.g. dnd5e `_renderAttunement`, Gridventory) still find expected nodes.
@@ -1119,6 +1481,7 @@ export function createLazyHiddenTabsController({
     beginDirtyTabHide(sheet, tab) {
       if (!sheet || !tab || !/^[A-Za-z0-9_-]+$/.test(tab)) return null;
       const sec = sheet.element?.querySelector?.(`[data-application-part="${tab}"]`);
+      if (isGridventoryGridTab(tab, sec)) return null;
       return beginTabHide(sheet, tab, sec);
     },
 
@@ -1126,7 +1489,7 @@ export function createLazyHiddenTabsController({
       endTabHide(sheet, tab, token);
     },
 
-    onTabChanged(sheet, tab, group) {
+    onTabChanged(sheet, tab, group, { fromMaximize = false } = {}) {
       if (!sheet || !tab || (group && group !== "primary")) return false;
       const dirty = dirtyBySheet.get(sheet);
       if (sheet.minimized) {
@@ -1142,6 +1505,12 @@ export function createLazyHiddenTabsController({
       if (!dirty.size) {
         dirtyBySheet.delete(sheet);
         activeSheets.delete(sheet);
+      }
+      // In Gridventory grid view, Gridventory's own `changeTab` handler synchronously renders the live grid;
+      // firing a full native `sheet.render({ parts: ["inventory"] })` would replace the section and force a second grid build.
+      // When called from `onMaximize`, `changeTab` did NOT run, so we must still trigger a render to refresh stale content.
+      if (!fromMaximize && isGridventoryGridTab(tab, sec)) {
+        return false;
       }
       if (sheet.rendered) {
         // Hide the stale section while replacing its HTML so Chromium does not pay a
@@ -1185,13 +1554,16 @@ export function createLazyHiddenTabsController({
         }
         return false;
       }
-      return this.onTabChanged(sheet, activeTab, "primary");
+      return this.onTabChanged(sheet, activeTab, "primary", { fromMaximize: true });
     },
 
     onClose(sheet) {
       restoreAllTabHides(sheet);
       dirtyBySheet.delete(sheet);
       skippedBySheet.delete(sheet);
+      firstRenderDeferredBySheet.delete(sheet);
+      lastHpPositiveBySheet.delete(sheet);
+      _activeRenderPartsBySheet.delete(sheet);
       activeSheets.delete(sheet);
     },
 
@@ -1217,6 +1589,7 @@ export function createLazyHiddenTabsController({
         restoreAllTabHides(sheet);
         dirtyBySheet.delete(sheet);
         skippedBySheet.delete(sheet);
+        firstRenderDeferredBySheet.delete(sheet);
         activeSheets.delete(sheet);
         if (!dirty?.size || !sheet.rendered) continue;
         for (const tabId of dirty) {
@@ -1246,11 +1619,68 @@ export function patchActorSheetLazyHiddenTabs() {
 
   const basePath = "dnd5e.applications.actor.BaseActorSheet.prototype";
   const okOpts = wrapPathMethod(`${basePath}._configureRenderOptions`, async function (wrapped, options) {
+    _lazyHiddenTabs.clearSkippedParts(this);
+    _activeRenderPartsBySheet.delete(this);
     const callerSpecifiedParts = Array.isArray(options?.parts) && options.parts.length > 0;
     const res = await wrapped(options);
-    _lazyHiddenTabs.filterRenderParts(this, options, callerSpecifiedParts);
+    if (!options?.isFirstRender && (options?.window?.detach || options?.window?.attach)) {
+      return res;
+    }
+    if (options?.isFirstRender) {
+      _lazyHiddenTabs.prepareFirstRenderDeferredParts(this, options, callerSpecifiedParts);
+    } else {
+      _lazyHiddenTabs.filterRenderParts(this, options, callerSpecifiedParts);
+    }
+    if (Array.isArray(options?.parts)) _activeRenderPartsBySheet.set(this, options.parts);
     return res;
   }, { key: "sheets:lazyHiddenTabsOptions", type: "WRAPPER", perfMode: "FAST" });
+
+  if (typeof BaseActorSheet.prototype._renderHTML === "function") {
+    wrapPathMethod(`${basePath}._renderHTML`, async function (wrapped, context, options) {
+      const deferred = _lazyHiddenTabs.consumeFirstRenderDeferredParts(this, options);
+      if (!deferred?.length || !Array.isArray(options?.parts) || !globalThis.document?.createElement) {
+        return wrapped(context, options);
+      }
+      const deferredSet = new Set(deferred);
+      const origParts = options.parts;
+      const renderParts = origParts.filter((p) => !deferredSet.has(p));
+      options.parts = renderParts;
+      _activeRenderPartsBySheet.set(this, renderParts);
+      let result;
+      try {
+        result = await wrapped(context, options);
+      } catch (err) {
+        options.parts = origParts;
+        _activeRenderPartsBySheet.set(this, origParts);
+        throw err;
+      }
+      if (!result || typeof result !== "object") {
+        options.parts = origParts;
+        _activeRenderPartsBySheet.set(this, origParts);
+        return result;
+      }
+      const doc = this.element?.ownerDocument ?? globalThis.document;
+      const ordered = {};
+      for (let i = 0; i < origParts.length; i++) {
+        const partId = origParts[i];
+        if (deferredSet.has(partId) && !result[partId]) {
+          const sec = doc.createElement("section");
+          sec.className = "tab";
+          sec.dataset.applicationPart = partId;
+          sec.dataset.tab = partId;
+          sec.dataset.group = "primary";
+          ordered[partId] = sec;
+        } else if (partId in result) {
+          ordered[partId] = result[partId];
+        }
+      }
+      for (const [k, v] of Object.entries(result)) {
+        if (!(k in ordered)) ordered[k] = v;
+      }
+      _lazyHiddenTabs.markFirstRenderDeferred(this, deferred);
+      return ordered;
+    }, { key: "sheets:lazyFirstRenderHiddenTabs", type: "WRAPPER", perfMode: "FAST" });
+  }
 
   const okTab = wrapPathMethod(`${basePath}.changeTab`, function (wrapped, tab, group, options) {
     let preHideToken = null;
@@ -1283,7 +1713,7 @@ export function patchActorSheetLazyHiddenTabs() {
   // (including partial `sheet.render({ parts: [...] })` calls where `_renderCreateInventory()` receives no `options` arg).
   if (typeof BaseActorSheet.prototype._renderAttunement === "function") {
     wrapPathMethod(`${basePath}._renderAttunement`, function (wrapped, context, options) {
-      if (_lazyHiddenTabs.wasPartSkipped(this, "inventory")) return;
+      if (_lazyHiddenTabs.wasPartSkipped(this, "inventory") || _lazyHiddenTabs.hasDirtyTab(this, "inventory")) return;
       const parts = Array.isArray(options?.parts) ? options.parts : _activeRenderPartsBySheet.get(this);
       if (Array.isArray(parts) && !parts.includes("inventory")) return;
       return wrapped(context, options);
@@ -1291,7 +1721,7 @@ export function patchActorSheetLazyHiddenTabs() {
   }
   if (typeof BaseActorSheet.prototype._renderCreateInventory === "function") {
     wrapPathMethod(`${basePath}._renderCreateInventory`, function (wrapped, ...args) {
-      if (_lazyHiddenTabs.wasPartSkipped(this, "inventory")) return;
+      if (_lazyHiddenTabs.wasPartSkipped(this, "inventory") || _lazyHiddenTabs.hasDirtyTab(this, "inventory")) return;
       const activeParts = _activeRenderPartsBySheet.get(this);
       if (Array.isArray(activeParts) && !activeParts.includes("inventory")) return;
       if (this.element?.querySelector?.('[data-application-part="inventory"] .bottom > button.create-child')) return;
@@ -1300,11 +1730,80 @@ export function patchActorSheetLazyHiddenTabs() {
   }
   if (typeof BaseActorSheet.prototype._renderSpellbook === "function") {
     wrapPathMethod(`${basePath}._renderSpellbook`, function (wrapped, context, options) {
-      if (_lazyHiddenTabs.wasPartSkipped(this, "spells")) return;
+      if (_lazyHiddenTabs.wasPartSkipped(this, "spells") || _lazyHiddenTabs.hasDirtyTab(this, "spells")) return;
       const parts = Array.isArray(options?.parts) ? options.parts : _activeRenderPartsBySheet.get(this);
       if (Array.isArray(parts) && !parts.includes("spells")) return;
       return wrapped(context, options);
     }, { key: "sheets:lazyHiddenTabsSpellbook", type: "MIXED", perfMode: "FAST" });
+  }
+
+  // Preserve vanilla ContextMenu5e bindings registered in CharacterActorSheet._onFirstRender
+  // and VehicleActorSheet._onFirstRender when `features`/`inventory` are deferred on first open.
+  // Injecting a minimal hidden stub only during `_onFirstRender` lets vanilla dnd5e bind the
+  // exact native ContextMenu5e instances (favorites, pills-lg, facility, containers, station)
+  // and removes the stubs before `renderActorSheetV2` hooks (e.g. Gridventory) run.
+  const withDeferredInventoryStubs = async (sheet, tabIds, run) => {
+    const stubs = [];
+    const doc = sheet?.element?.ownerDocument ?? globalThis.document;
+    const invTag = sheet?.options?.elements?.inventory || "dnd5e-inventory";
+    if (sheet?.element?.querySelector && doc?.createElement) {
+      for (let i = 0; i < tabIds.length; i++) {
+        const tabId = tabIds[i];
+        if (!_lazyHiddenTabs.hasDirtyTab(sheet, tabId)) continue;
+        const sec = sheet.element.querySelector(`[data-tab="${tabId}"]`);
+        if (!sec || sec.querySelector?.(invTag) || sec.querySelector?.(".inventory-element")) continue;
+        const stub = doc.createElement(invTag);
+        stub.className = "inventory-element";
+        stub.hidden = true;
+        const listStub = doc.createElement("div");
+        listStub.className = "items-list";
+        stub.appendChild(listStub);
+        sec.appendChild(stub);
+        stubs.push(stub);
+      }
+    }
+    try {
+      return await run();
+    } finally {
+      for (let i = 0; i < stubs.length; i++) {
+        try { stubs[i].remove(); } catch {}
+      }
+    }
+  };
+
+  const CharActorSheet = globalThis.dnd5e?.applications?.actor?.CharacterActorSheet;
+  if (typeof CharActorSheet?.prototype?._onFirstRender === "function") {
+    wrapPathMethod("dnd5e.applications.actor.CharacterActorSheet.prototype._onFirstRender", function (wrapped, context, options) {
+      return withDeferredInventoryStubs(this, ["features", "inventory"], () => wrapped(context, options));
+    }, { key: "sheets:lazyFirstRenderCharContextMenus", type: "WRAPPER", perfMode: "FAST" });
+  }
+
+  const VehActorSheet = globalThis.dnd5e?.applications?.actor?.VehicleActorSheet;
+  if (typeof VehActorSheet?.prototype?._onFirstRender === "function") {
+    wrapPathMethod("dnd5e.applications.actor.VehicleActorSheet.prototype._onFirstRender", function (wrapped, context, options) {
+      return withDeferredInventoryStubs(this, ["inventory"], () => wrapped(context, options));
+    }, { key: "sheets:lazyFirstRenderVehicleContextMenus", type: "WRAPPER", perfMode: "FAST" });
+  }
+
+  const GroupActorSheet = globalThis.dnd5e?.applications?.actor?.GroupActorSheet;
+  if (typeof GroupActorSheet?.prototype?._renderInventoryToggle === "function") {
+    wrapPathMethod("dnd5e.applications.actor.GroupActorSheet.prototype._renderInventoryToggle", function (wrapped, ...args) {
+      const groupInventory = this.inventorySource === this.actor;
+      if (_lazyHiddenTabs.wasPartSkipped(this, "inventory") || _lazyHiddenTabs.hasDirtyTab(this, "inventory")) {
+        this.element?.classList?.toggle?.("vehicle-inventory", !groupInventory);
+        return;
+      }
+      const activeParts = _activeRenderPartsBySheet.get(this);
+      if (Array.isArray(activeParts) && !activeParts.includes("inventory")) {
+        this.element?.classList?.toggle?.("vehicle-inventory", !groupInventory);
+        return;
+      }
+      if (this.element?.querySelector?.(".inventory-element .currency > .split-button")) {
+        this.element?.classList?.toggle?.("vehicle-inventory", !groupInventory);
+        return;
+      }
+      return wrapped(...args);
+    }, { key: "sheets:lazyHiddenTabsGroupInvToggle", type: "MIXED", perfMode: "FAST" });
   }
 
   // Morph large spell/inventory/feature tab sections in-place during `_replaceHTML` so Chromium
@@ -1349,33 +1848,56 @@ export function patchActorSheetLazyHiddenTabs() {
             try {
               const preserveDisplay = priorEl.style?.display === "none";
               const wasActive = priorEl.classList.contains("active") && this.tabGroups?.primary === partId;
+              const prevInvLists = markExistingInventoryListeners(priorEl);
               syncExpandableCollapsedState(priorEl, newEl);
               morphDomElementInPlace(priorEl, newEl, { preserveDisplay, expandedSections: this.expandedSections });
               if (wasActive && !priorEl.classList.contains("active")) {
                 priorEl.classList.add("active");
               }
               restoreStaleSectionInputs(priorEl);
-              // Re-sync preserved <dnd5e-inventory> section caches and <item-list-controls>
-              // active search/filters/grouping/sorting (normally run in connectedCallback on fresh nodes).
+              // Re-bind InventoryElement direct listeners onto newly inserted rows/controls (Edit Mode, new items),
+              // re-apply ItemListControls grouping/filtering/sorting FIRST (unconditionally, matching connectedCallback
+              // defaults for origin grouping on Features and alphabetical sorting on Spells), then refresh section caches
+              // and responsive `.hidden-width` columns on preserved <dnd5e-inventory> custom elements.
+              rebindMorphedInventoryListeners(priorEl, prevInvLists);
+              const ilcs = priorEl.querySelectorAll?.("item-list-controls");
+              if (ilcs?.length) {
+                const doc = priorEl.ownerDocument ?? globalThis.document;
+                for (let i = 0; i < ilcs.length; i++) {
+                  const ilc = ilcs[i];
+                  if (ilc?.list && !ilc.list.isConnected && doc?.createElement && typeof ilc.replaceWith === "function") {
+                    const fresh = doc.createElement("item-list-controls");
+                    const attrs = ilc.attributes;
+                    if (attrs?.length) {
+                      for (let a = 0; a < attrs.length; a++) {
+                        fresh.setAttribute(attrs[a].name, attrs[a].value);
+                      }
+                    }
+                    try { ilc.replaceWith(fresh); } catch {}
+                    continue;
+                  }
+                  if (!ilc?.list?.isConnected) continue;
+                  if (typeof ilc._applyGrouping === "function") {
+                    // dnd5e ItemListControlsElement#_applyGrouping invokes _cacheSections, _applyFilters, and _applySorting
+                    try { ilc._applyGrouping(); } catch {}
+                  } else {
+                    try { ilc._applyFilters?.(); } catch {}
+                    try { ilc._applySorting?.(); } catch {}
+                  }
+                }
+              }
               const invs = priorEl.querySelectorAll?.("dnd5e-inventory");
               if (invs?.length) {
                 for (let i = 0; i < invs.length; i++) {
-                  try { invs[i]._cacheSections?.(); } catch {}
-                }
-              }
-              const ilcs = priorEl.querySelectorAll?.("item-list-controls");
-              if (ilcs?.length) {
-                for (let i = 0; i < ilcs.length; i++) {
-                  const ilc = ilcs[i];
-                  if (!ilc?.list?.isConnected) continue;
-                  const prefs = ilc.prefs;
-                  if (prefs?.group != null) {
-                    try { ilc._applyGrouping?.(); } catch {}
-                  }
-                  try { ilc._applyFilters?.(); } catch {}
-                  if (prefs?.sort && prefs.sort !== "m") {
-                    try { ilc._applySorting?.(); } catch {}
-                  }
+                  try {
+                    invs[i]._cacheSections?.();
+                    if (typeof invs[i]._onResize === "function") {
+                      const inlineSize = invs[i].getBoundingClientRect?.().width;
+                      if (Number.isFinite(inlineSize) && inlineSize > 0) {
+                        invs[i]._onResize([{ borderBoxSize: [{ inlineSize }] }]);
+                      }
+                    }
+                  } catch {}
                 }
               }
               morphed.add(partId);
@@ -1400,45 +1922,37 @@ export function patchActorSheetLazyHiddenTabs() {
   }
 
   // Prevent BaseActorSheet._onRender from attaching duplicate anonymous change/click/blur
-  // listeners onto preserved DOM nodes inside skipped hidden tabs or morphed tab sections.
+  // listeners onto ANY preserved DOM nodes across skipped tabs, morphed tabs, or partial `options.parts` renders.
+  // Newly replaced DOM elements are never in `_boundDnd5eListenerEls`, so querying `this.element` catches
+  // preserved nodes in sidebar/header/details/other tabs as well as skipped/morphed tabs.
   if (typeof BaseActorSheet.prototype._onRender === "function") {
     wrapPathMethod(`${basePath}._onRender`, async function (wrapped, context, options) {
-      const skipped = _lazyHiddenTabs.getSkippedParts(this);
-      const morphed = _morphedPartsBySheet.get(this);
       _morphedPartsBySheet.delete(this);
       const guardedEls = [];
-      if ((skipped?.size || morphed?.size) && this.element?.querySelector) {
-        const partIds = new Set();
-        if (skipped?.size) for (const p of skipped) partIds.add(p);
-        if (morphed?.size) for (const p of morphed) partIds.add(p);
-        for (const partId of partIds) {
-          if (!/^[A-Za-z0-9_-]+$/.test(partId)) continue;
-          const sec = this.element.querySelector(`[data-application-part="${partId}"]`);
-          if (!sec?.querySelectorAll) continue;
-          try {
-            const nodes = sec.querySelectorAll(DND5E_BOUND_LISTENER_SELECTORS);
-            for (let i = 0; i < nodes.length; i++) {
-              const el = nodes[i];
-              if (el && _boundDnd5eListenerEls.has(el)) {
-                el.addEventListener = _NOOP_ADD_LISTENER;
-                guardedEls.push(el);
-              }
+      if (this.isEditable && this.element?.querySelectorAll) {
+        try {
+          const nodes = this.element.querySelectorAll(DND5E_BOUND_LISTENER_SELECTORS);
+          for (let i = 0; i < nodes.length; i++) {
+            const el = nodes[i];
+            if (el && _boundDnd5eListenerEls.has(el)) {
+              const hadOwn = Object.prototype.hasOwnProperty.call(el, "addEventListener");
+              const prevOwn = el.addEventListener;
+              el.addEventListener = _NOOP_ADD_LISTENER;
+              guardedEls.push({ el, hadOwn, prevOwn });
             }
-          } catch {}
-        }
+          }
+        } catch {}
       }
-      const prevActiveParts = _activeRenderPartsBySheet.get(this);
       if (Array.isArray(options?.parts)) _activeRenderPartsBySheet.set(this, options.parts);
-      else _activeRenderPartsBySheet.delete(this);
       try {
         return await wrapped(context, options);
       } finally {
-        if (prevActiveParts !== undefined) _activeRenderPartsBySheet.set(this, prevActiveParts);
-        else _activeRenderPartsBySheet.delete(this);
         for (let i = 0; i < guardedEls.length; i++) {
-          delete guardedEls[i].addEventListener;
+          const g = guardedEls[i];
+          if (g.hadOwn) g.el.addEventListener = g.prevOwn;
+          else delete g.el.addEventListener;
         }
-        if (this.element?.querySelectorAll) {
+        if (this.isEditable && this.element?.querySelectorAll) {
           try {
             const boundNodes = this.element.querySelectorAll(DND5E_BOUND_LISTENER_SELECTORS);
             for (let i = 0; i < boundNodes.length; i++) {
@@ -1447,9 +1961,55 @@ export function patchActorSheetLazyHiddenTabs() {
             }
           } catch {}
         }
-        _lazyHiddenTabs.clearSkippedParts(this);
       }
     }, { key: "sheets:lazyHiddenTabsOnRenderGuard", type: "WRAPPER", perfMode: "FAST" });
+  }
+
+  // VehicleActorSheet._onRender unconditionally binds blur on `[data-action="toggleEditInline"] input[hidden]`
+  // (living in non-tab `sidebar`/`stations` parts) AFTER `await super._onRender()`. Guard preserved nodes
+  // using a dedicated WeakSet and suppress only `"blur"` so `super._onRender()` can still bind editable listeners
+  // if permissions transition from OBSERVER -> OWNER, and preserve outer/inner `addEventListener` overrides.
+  const VehSheet = globalThis.dnd5e?.applications?.actor?.VehicleActorSheet;
+  if (typeof VehSheet?.prototype?._onRender === "function") {
+    wrapPathMethod("dnd5e.applications.actor.VehicleActorSheet.prototype._onRender", async function (wrapped, context, options) {
+      const guarded = [];
+      if (this.element?.querySelectorAll) {
+        try {
+          const nodes = this.element.querySelectorAll(DND5E_VEHICLE_INLINE_SELECTOR);
+          for (let i = 0; i < nodes.length; i++) {
+            const el = nodes[i];
+            if (el && _boundVehicleInlineEls.has(el)) {
+              const hadOwn = Object.prototype.hasOwnProperty.call(el, "addEventListener");
+              const prevOwn = el.addEventListener;
+              const origAdd = typeof prevOwn === "function" ? prevOwn : null;
+              el.addEventListener = function (type, ...rest) {
+                if (type === "blur") return;
+                return origAdd?.call(this, type, ...rest);
+              };
+              guarded.push({ el, hadOwn, prevOwn });
+            }
+          }
+        } catch {}
+      }
+      try {
+        return await wrapped(context, options);
+      } finally {
+        for (let i = 0; i < guarded.length; i++) {
+          const g = guarded[i];
+          if (g.hadOwn) g.el.addEventListener = g.prevOwn;
+          else delete g.el.addEventListener;
+        }
+        if (this.element?.querySelectorAll) {
+          try {
+            const boundNodes = this.element.querySelectorAll(DND5E_VEHICLE_INLINE_SELECTOR);
+            for (let i = 0; i < boundNodes.length; i++) {
+              const el = boundNodes[i];
+              if (el) _boundVehicleInlineEls.add(el);
+            }
+          } catch {}
+        }
+      }
+    }, { key: "sheets:lazyHiddenTabsVehicleOnRenderGuard", type: "WRAPPER", perfMode: "FAST" });
   }
 
   if (okOpts && okTab) _lazyTabsPatched = true;
@@ -1459,6 +2019,221 @@ export function patchActorSheetLazyHiddenTabs() {
 export function _resetLazyHiddenTabsForTests() {
   _lazyTabsPatched = false;
   _lazyHiddenTabs.flushAll();
+}
+
+export function reorderListChildrenMinimal(ol, desired) {
+  if (!ol || !desired?.length) return 0;
+  // Deduplicate keeping last occurrence to match sequential `ol.append(el)` semantics
+  const finalOrder = [];
+  const seen = new Set();
+  for (let i = desired.length - 1; i >= 0; i--) {
+    const el = desired[i];
+    if (!el || seen.has(el)) continue;
+    seen.add(el);
+    finalOrder.push(el);
+  }
+  finalOrder.reverse();
+
+  const curChildren = ol.children;
+  if (curChildren && curChildren.length === finalOrder.length) {
+    let identical = true;
+    for (let i = 0; i < finalOrder.length; i++) {
+      if (curChildren[i] !== finalOrder[i]) {
+        identical = false;
+        break;
+      }
+    }
+    if (identical) return 0;
+  }
+
+  const canMoveBefore = typeof ol.moveBefore === "function" && ol.isConnected;
+  const olRoot = canMoveBefore ? ol.getRootNode?.() : null;
+  let moves = 0;
+
+  // If the list contains any foreign child not in `finalOrder` (even when lengths match),
+  // preserve exact `ol.append(el)` semantics by moving each item to the end in target order.
+  let hasForeign = false;
+  if (curChildren) {
+    if (curChildren.length !== finalOrder.length) {
+      hasForeign = true;
+    } else {
+      for (let i = 0; i < curChildren.length; i++) {
+        if (!seen.has(curChildren[i])) {
+          hasForeign = true;
+          break;
+        }
+      }
+    }
+  }
+  if (hasForeign) {
+    for (let i = 0; i < finalOrder.length; i++) {
+      const el = finalOrder[i];
+      if (canMoveBefore && el.isConnected && el.getRootNode?.() === olRoot) {
+        try {
+          ol.moveBefore(el, null);
+          moves++;
+          continue;
+        } catch {}
+      }
+      ol.insertBefore(el, null);
+      moves++;
+    }
+    return moves;
+  }
+
+  let cursor = ol.firstElementChild ?? null;
+  for (let i = 0; i < finalOrder.length; i++) {
+    const el = finalOrder[i];
+    if (el === cursor) {
+      cursor = cursor.nextElementSibling ?? null;
+      continue;
+    }
+    if (canMoveBefore && el.isConnected && el.getRootNode?.() === olRoot) {
+      try {
+        ol.moveBefore(el, cursor);
+        moves++;
+        continue;
+      } catch {}
+    }
+    ol.insertBefore(el, cursor);
+    moves++;
+  }
+  return moves;
+}
+
+let _ilcPatched = false;
+
+export function patchItemListControlsMoveBefore() {
+  if (_ilcPatched) return true;
+  const IlcCls = globalThis.dnd5e?.applications?.components?.ItemListControlsElement;
+  if (
+    typeof IlcCls?.prototype?._applyGrouping !== "function" ||
+    typeof IlcCls?.prototype?._applySorting !== "function"
+  ) {
+    return false;
+  }
+
+  const basePath = "dnd5e.applications.components.ItemListControlsElement.prototype";
+
+  // In `_applyGrouping`, skip no-op `sections[group].append(item)` when the item is already
+  // inside that target section, and use atomic `moveBefore` when moving across sections so
+  // `<dnd5e-icon>` custom elements do not re-fire `connectedCallback` (4x redundant SVG clones).
+  const okGroup = wrapPathMethod(`${basePath}._applyGrouping`, function (wrapped, ...args) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfSheetRenderMerge || !this?.list?.querySelectorAll) {
+      return wrapped(...args);
+    }
+    const lists = this.list.querySelectorAll(".item-list");
+    if (!lists?.length) return wrapped(...args);
+    const patched = [];
+    for (let i = 0; i < lists.length; i++) {
+      const ol = lists[i];
+      if (!ol || Object.prototype.hasOwnProperty.call(ol, "append")) continue;
+      const origAppend = ol.append;
+      if (typeof origAppend !== "function") continue;
+      patched.push(ol);
+      ol.append = function (...nodes) {
+        if (nodes.length === 1) {
+          const item = nodes[0];
+          if (item && item.nodeType === 1) {
+            if (item.parentElement === ol) return;
+            if (
+              typeof ol.moveBefore === "function" &&
+              ol.isConnected &&
+              item.isConnected &&
+              item.getRootNode?.() === ol.getRootNode?.()
+            ) {
+              try {
+                ol.moveBefore(item, null);
+                return;
+              } catch {}
+            }
+          }
+        }
+        return origAppend.apply(ol, nodes);
+      };
+    }
+    try {
+      return wrapped(...args);
+    } finally {
+      for (let i = 0; i < patched.length; i++) {
+        delete patched[i].append;
+      }
+    }
+  }, { key: "sheets:itemListControlsGroupingMoveBefore", type: "WRAPPER", perfMode: "FAST" });
+
+  // In `_applySorting`, buffer `ol.append(el)` calls and skip DOM mutations entirely when
+  // children are already in target order, or reorder via atomic `moveBefore`.
+  const okSort = wrapPathMethod(`${basePath}._applySorting`, function (wrapped, ...args) {
+    if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfSheetRenderMerge || !this?.list?.querySelectorAll) {
+      return wrapped(...args);
+    }
+    const lists = this.list.querySelectorAll(".item-list");
+    if (!lists?.length) return wrapped(...args);
+    const desiredByList = new Map();
+    const patched = [];
+    let aborted = false;
+    const flushBufferedOrder = () => {
+      for (let i = 0; i < patched.length; i++) {
+        const [listEl, , , listOrigAppend] = patched[i];
+        const desired = desiredByList.get(listEl);
+        if (desired) {
+          desiredByList.delete(listEl);
+          for (let j = 0; j < desired.length; j++) listOrigAppend.call(listEl, desired[j]);
+        }
+      }
+    };
+    for (let i = 0; i < lists.length; i++) {
+      const ol = lists[i];
+      if (!ol) continue;
+      const hadOwn = Object.prototype.hasOwnProperty.call(ol, "append");
+      const prevOwn = hadOwn ? ol.append : null;
+      const protoAppend = Object.getPrototypeOf(ol)?.append;
+      const origAppend = typeof protoAppend === "function" ? protoAppend : ol.append;
+      if (typeof origAppend !== "function") continue;
+      patched.push([ol, hadOwn, prevOwn, origAppend]);
+      ol.append = function (...nodes) {
+        if (!aborted && nodes.length === 1 && nodes[0]?.nodeType === 1) {
+          let arr = desiredByList.get(ol);
+          if (!arr) {
+            arr = [];
+            desiredByList.set(ol, arr);
+          }
+          arr.push(nodes[0]);
+          return;
+        }
+        if (!aborted) {
+          aborted = true;
+          flushBufferedOrder();
+        }
+        return origAppend.apply(ol, nodes);
+      };
+    }
+    let threw = false;
+    try {
+      return wrapped(...args);
+    } catch (err) {
+      threw = true;
+      throw err;
+    } finally {
+      for (let i = 0; i < patched.length; i++) {
+        const [ol, hadOwn, prevOwn] = patched[i];
+        if (hadOwn) ol.append = prevOwn;
+        else delete ol.append;
+      }
+      if (!threw && !aborted) {
+        for (const [ol, desired] of desiredByList) {
+          reorderListChildrenMinimal(ol, desired);
+        }
+      }
+    }
+  }, { key: "sheets:itemListControlsSortingMoveBefore", type: "WRAPPER", perfMode: "FAST" });
+
+  if (okGroup && okSort) _ilcPatched = true;
+  return _ilcPatched;
+}
+
+export function _resetItemListControlsPatchForTests() {
+  _ilcPatched = false;
 }
 
 function patchDiscoveredSheetClasses() {
@@ -1511,6 +2286,7 @@ function patchDiscoveredSheetClasses() {
   }
 
   patchActorSheetLazyHiddenTabs();
+  patchItemListControlsMoveBefore();
   return patched;
 }
 
@@ -1523,6 +2299,23 @@ export function refreshSheetPerfSettings() {
   }
 }
 
+export function deduplicatePartialSidebarWidgets(app, htmlEl) {
+  const activeParts = _activeRenderPartsBySheet.get(app);
+  if (!Array.isArray(activeParts) || activeParts.includes("sidebar")) return 0;
+  const root = htmlEl?.querySelector ? htmlEl : app?.element;
+  if (!root?.querySelectorAll) return 0;
+  let removed = 0;
+  for (const sel of [".sidebar .stats .sp-bar-container", ".sidebar .stats .fcu-resourcebar"]) {
+    const nodes = root.querySelectorAll(sel);
+    if (nodes && nodes.length > 1) {
+      for (let i = nodes.length - 1; i >= 1; i--) {
+        try { nodes[i].remove(); removed++; } catch {}
+      }
+    }
+  }
+  return removed;
+}
+
 export function installSheetPerfEngine() {
   if (_installed) return;
   _installed = true;
@@ -1530,6 +2323,10 @@ export function installSheetPerfEngine() {
   patchDiscoveredSheetClasses();
   Hooks.once("ready", () => {
     patchDiscoveredSheetClasses();
+    // Register after third-party modules (dnd5e-spellpoints, mana-system) so partial lazy-tab renders
+    // that do not rebuild `.sidebar` never accumulate duplicate sidebar resource bars.
+    Hooks.on("renderActorSheetV2", (app, el) => { deduplicatePartialSidebarWidgets(app, el); });
+    Hooks.on("renderCharacterActorSheet", (app, el) => { deduplicatePartialSidebarWidgets(app, el); });
   });
   Hooks.on("renderApplicationV2", (app) => {
     _sheetReleaser.cancel(app);

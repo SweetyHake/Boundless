@@ -500,6 +500,8 @@ class MegaWorld1000 {
       forceEnable
       || (canvas.tokens?.placeables?.length || 0) > 0
       || (canvas.tokens?.objects?.children?.length || 0) > 0
+      || (canvas.tokens?.preview?.children?.length || 0) > 0
+      || (canvas.tokens?._configPreview?.children?.length || 0) > 0
       || (canvas.scene?.tokens?.size || 0) > 0
     );
     ifVoid.enabled = needVoid ? (this._origIfVoidEnabled || true) : false;
@@ -826,6 +828,7 @@ class MegaWorld1000 {
     const hasAnyOverlays = layers.some(l => l.spec?.overlays && (Array.isArray(l.spec.overlays) ? l.spec.overlays.length > 0 : Object.keys(l.spec.overlays).length > 0));
     this._waitingForRoofsBeforeIndoor = hasAnyOverlays;
     this.lightBatch.hideIndoorLights = hasAnyOverlays;
+    const tLightBuildStart = performance.now();
     this.lightBatch.build(
       layers,
       pxPerFt,
@@ -850,9 +853,12 @@ class MegaWorld1000 {
 
     const tPreloadStart = performance.now();
     await Promise.all(preloadTasks);
-    if (preloadTasks.length > 0 && (performance.now() - tPreloadStart) >= 2) {
-      // Break out of TileWorkerPool's `Worker.onmessage` microtask when z=0 tiles arrived
-      // asynchronously so decode completion never stacks with mount work into a single LoAF.
+    if (
+      (preloadTasks.length > 0 && (performance.now() - tPreloadStart) >= 2) ||
+      (performance.now() - tLightBuildStart) >= 6
+    ) {
+      // Break out of TileWorkerPool's `Worker.onmessage` microtask or heavy warm `lightBatch.build()`
+      // so subsystem mount & pyramid sync never stack into a single >50ms LoAF frame.
       await yieldMountFrame();
     }
     if (this._mountGen !== mountGen) return;
@@ -1085,6 +1091,8 @@ class MegaWorld1000 {
     this.chunkStreamer.unmount();
     this.audioStreamer.unmount();
     this.wallEdits.clear();
+    this._movedWallsCacheSig = null;
+    this._movedWallsCacheMap = null;
     this.lightEdits.clear();
     this.soundEdits.clear();
     this.tileEdits.clear();

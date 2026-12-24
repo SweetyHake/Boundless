@@ -9,6 +9,7 @@ import {
 } from "./utils.mjs";
 import { registerSceneEmbeddedHandler } from "./scene-embedded-dispatcher.mjs";
 import { extractThirdPartyFlags } from "./spatial-codec.mjs";
+import { registerWrapper } from "./wrapper.mjs";
 
 const NATIVE_WALLS_MIN_SCALE = 0.22; // Stream all native Wall placeables when WallsLayer is active
 const NATIVE_DOORS_ENTER_SCALE = 0.055; // Hysteresis enter threshold for native door Walls
@@ -83,17 +84,20 @@ export class VirtualWallEditor {
     const scene = canvas.scene;
     const wallsLayer = canvas.walls;
 
-    const origWallsGet = wallsLayer.get;
-    const hadOwnWallsGet = Object.prototype.hasOwnProperty.call(wallsLayer, "get");
+    const self = this;
     const state = { active: true };
 
-    const wrappedWallsGet = (objectId) => {
-      if (state.active) {
-        const virt = this.mountedById.get(objectId);
-        if (virt) return virt.wall;
-      }
-      return origWallsGet.call(wallsLayer, objectId);
-    };
+    const getWrapHandle = registerWrapper(
+      "foundry.canvas.layers.WallsLayer.prototype.get",
+      function (wrapped, objectId) {
+        if (state.active && this === wallsLayer) {
+          const virt = self.mountedById.get(objectId);
+          if (virt) return virt.wall;
+        }
+        return wrapped(objectId);
+      },
+      { key: "boundless:wallEditorGet", type: "MIXED" }
+    );
 
     const unregisterScene = registerSceneEmbeddedHandler(scene, "Wall", {
       onUpdate: async (updates, operation) => {
@@ -123,14 +127,9 @@ export class VirtualWallEditor {
       }
     });
 
-    wallsLayer.get = wrappedWallsGet;
-
     this._patches = {
       state,
-      wallsLayer,
-      origWallsGet,
-      hadOwnWallsGet,
-      wrappedWallsGet,
+      getWrapHandle,
       unregisterScene
     };
   }
@@ -138,17 +137,14 @@ export class VirtualWallEditor {
   _removePatches() {
     if (!this._patches) return;
     const {
-      state, wallsLayer,
-      origWallsGet, hadOwnWallsGet, wrappedWallsGet,
+      state,
+      getWrapHandle,
       unregisterScene
     } = this._patches;
     state.active = false;
     try {
       unregisterScene?.();
-      if (wallsLayer.get === wrappedWallsGet) {
-        if (hadOwnWallsGet) wallsLayer.get = origWallsGet;
-        else delete wallsLayer.get;
-      }
+      getWrapHandle?.unregister?.();
     } catch {}
     this._patches = null;
   }
@@ -534,6 +530,7 @@ export class VirtualWallEditor {
     };
     if (seg.threshold) initData.threshold = foundry.utils.deepClone(seg.threshold);
     if (seg.animation?.type && seg.animation?.texture) initData.animation = foundry.utils.deepClone(seg.animation);
+    if (seg.flags && Object.keys(seg.flags).length) initData.flags = foundry.utils.deepClone(seg.flags);
 
     let doc;
     try {
@@ -542,7 +539,10 @@ export class VirtualWallEditor {
       console.warn(`${MODULE_ID} | Failed to construct virtual WallDocument ${seg.wKey}:`, err);
       return;
     }
-    doc._mmVirtualMeta = { id, wKey: seg.wKey, dKey, levelId: seg.levelId, kind: seg.kind, sk: seg.sk, idx: seg.idx };
+    doc._mmVirtualMeta = {
+      id, wKey: seg.wKey, dKey, levelId: seg.levelId, kind: seg.kind, sk: seg.sk, idx: seg.idx,
+      ...(seg.gid ? { gid: seg.gid } : {})
+    };
     // Virtual WallDocuments are not added to scene.walls so WallDocument#initializeEdge never runs;
     // expose a live `edge` getter so Foundry v14 DoorMesh.animateSlide() and WallsLayer helpers never see `null`.
     Object.defineProperty(doc, "edge", {

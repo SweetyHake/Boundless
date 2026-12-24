@@ -37,11 +37,15 @@ function getSectorKey(x, y) {
 }
 
 function buildCombatTokenIdSet(sceneId) {
-  const combatants = game.combat?.combatants;
-  if (!combatants?.size) return null;
+  const combats = globalThis.game?.combats?.contents ?? (globalThis.game?.combat ? [globalThis.game.combat] : []);
+  if (!combats.length) return null;
   const ids = new Set();
-  for (const c of combatants) {
-    if (c?.tokenId && (!sceneId || c.sceneId === sceneId)) ids.add(c.tokenId);
+  for (let i = 0; i < combats.length; i++) {
+    const combatants = combats[i]?.combatants;
+    if (!combatants?.size) continue;
+    for (const c of combatants) {
+      if (c?.tokenId && (!sceneId || c.sceneId === sceneId)) ids.add(c.tokenId);
+    }
   }
   return ids.size > 0 ? ids : null;
 }
@@ -394,6 +398,7 @@ export class TokenStreamer {
           if (!scene.tokens?.has?.(doc.id) || !doc.viewed || obj.destroyed) {
             if (!obj.destroyed) {
               try {
+                layer.quadtree?.remove?.(obj);
                 layer.objects.removeChild(obj);
                 obj.destroy({ children: true });
               } catch {}
@@ -999,6 +1004,7 @@ export class TokenStreamer {
           if (!canvas.scene?.tokens?.has?.(doc.id) || !doc.viewed || obj.destroyed) {
             if (!obj.destroyed) {
               try {
+                layer.quadtree?.remove?.(obj);
                 layer.objects.removeChild(obj);
                 obj.destroy({ children: true });
               } catch {}
@@ -1186,6 +1192,17 @@ export class TokenStreamer {
         this._finishFadeImmediate(doc.id);
         cleanupTokenShowstopperState(tok);
         this.controller?._roofHiddenTokens?.delete?.(tok);
+        // Clean up third-party overlays/animations that only listen to `deleteToken` (not `destroy`)
+        try {
+          const heText = globalThis.game?.healthEstimate?._cache?.[doc.id];
+          if (heText && !heText.destroyed) heText.visible = false;
+        } catch {}
+        try {
+          if (doc._source?.flags?.tokenmagic?.filters && globalThis.TokenMagic?.deleteFiltersOnSelected) {
+            globalThis.Anime?.removeAnimation?.(doc.id);
+          }
+        } catch {}
+        layer.quadtree?.remove?.(tok);
         layer.objects.removeChild(tok);
         tok.destroy({ children: true });
         // Restore `_destroyed = false` so the live TokenDocument stays 100% healthy and re-drawable when camera returns!
@@ -1306,6 +1323,11 @@ export class TokenStreamer {
         if (tok.mesh && !tok.mesh.destroyed) tok.mesh.renderable = false;
         setTokenJumpShadowRenderable(tok, false);
       } else if (this._lastVp) {
+        const showDetail = this._lastLodDetail !== false || Boolean(tok.controlled);
+        if (tok.nameplate && !tok.nameplate.destroyed) tok.nameplate.renderable = showDetail;
+        if (tok.tooltip && !tok.tooltip.destroyed) tok.tooltip.renderable = showDetail;
+        if (tok.bars && !tok.bars.destroyed) tok.bars.renderable = showDetail;
+        if (tok.effects && !tok.effects.destroyed) tok.effects.renderable = showDetail;
         this._queueSyncMicrotask(false);
       }
       this.impostors.queueUpsertToken(doc);
@@ -1346,8 +1368,11 @@ export class TokenStreamer {
   onCombatChanged() {
     if (!this.enabled || !canvas?.ready || !canvas.scene?.tokens) return;
     const sceneId = canvas.scene.id;
-    const combatants = game.combat?.combatants;
-    if (combatants) {
+    const combats = globalThis.game?.combats?.contents ?? (globalThis.game?.combat ? [globalThis.game.combat] : []);
+    let queuedCombat = false;
+    for (let i = 0; i < combats.length; i++) {
+      const combatants = combats[i]?.combatants;
+      if (!combatants) continue;
       for (const c of combatants) {
         if (c?.sceneId !== sceneId || !c.tokenId) continue;
         const doc = canvas.scene.tokens.get(c.tokenId);
@@ -1356,12 +1381,13 @@ export class TokenStreamer {
         if (!mounted && !this._queuedIds.has(doc.id) && !this._drawingIds.has(doc.id)) {
           this._queuedIds.add(doc.id);
           this._drawQueue.unshift({ doc, distSq: 0 });
+          queuedCombat = true;
         }
       }
-      if (this._drawQueue.length > 0 && !this._pumping && this._rafId === null) {
-        this._primeQueueTextures();
-        this._scheduleDrawPump();
-      }
+    }
+    if (queuedCombat && this._drawQueue.length > 0 && !this._pumping && this._rafId === null) {
+      this._primeQueueTextures();
+      this._scheduleDrawPump();
     }
     this._lastStreamKey = "";
     this._queueSyncMicrotask(true);
@@ -1431,7 +1457,8 @@ export class TokenStreamer {
         } else if (doc.hasStatusEffect?.(inv) || doc.hasStatusEffect?.(bur)) {
           isHiddenStatus = true;
         }
-        if (isHiddenStatus && !this.impostors?._hasSpecialDetectionMode?.()) {
+        if ((isHiddenStatus || this.impostors?._isUnmountedStealthedForVision5e?.(doc))
+            && !this.impostors?._passesSpecialDetectionRange?.(b.cx, b.cy, b.w, b.h, lid)) {
           return false;
         }
         if (canvas?.visibility?.tokenVision && typeof canvas.visibility.testVisibility === "function") {
@@ -1517,6 +1544,7 @@ export class TokenStreamer {
       if (!this.enabled || gen !== this._gen || !canvas?.ready || !canvas.scene?.tokens?.has?.(doc.id) || !doc.viewed || obj.destroyed) {
         if (obj && !obj.destroyed && (!canvas?.scene?.tokens?.has?.(doc.id) || !doc.viewed)) {
           try {
+            layer.quadtree?.remove?.(obj);
             layer.objects?.removeChild?.(obj);
             obj.destroy({ children: true });
           } catch {}
@@ -1862,6 +1890,7 @@ export class TokenStreamer {
           if (obj.destroyed || !canvas.scene?.tokens?.has?.(doc.id) || !doc.viewed) {
             if (!obj.destroyed) {
               try {
+                layer.quadtree?.remove?.(obj);
                 layer.objects.removeChild(obj);
                 obj.destroy({ children: true });
               } catch {}

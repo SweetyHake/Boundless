@@ -1484,9 +1484,10 @@ export class MegaLightBatch {
 
           const elevation = Number.isFinite(resolved.elevation) ? resolved.elevation : defaultLightElev;
           const lightId = `${levelId}::${sk}_${li}`;
+          const resolvedGid = resolved.gid ?? extra?.gid;
           if (seenSharedLightKeys) {
-            const lk = extra?.gid
-              ? `g:${extra.gid}`
+            const lk = resolvedGid
+              ? `g:${resolvedGid}`
               : `f:${lx}|${ly}|${dimFt}|${brightFt}|${elevation}|${colorHex || ""}|${alpha ?? 0.5}|${angle}|${rotation}|${anim || ""}`;
             const canonId = seenSharedLightKeys.get(lk);
             if (canonId) {
@@ -1567,11 +1568,11 @@ export class MegaLightBatch {
             id: lightId, levelId, elevation, sk, lx, ly, dimPx, vStart, vCount,
             weight: 1.0, baseWeight: suppressed ? 0.0 : 1.0, isIndoor,
             walls: useWalls, angle, rotation, darkMin, darkMax,
-            speed: style.speed, intensity: style.intensity, reverse: Boolean(extra?.reverse),
+            speed: style.speed, intensity: style.intensity, reverse: Boolean(resolved.reverse ?? extra?.reverse),
             coloration: style.coloration, attenuation: style.attenuation, luminosity: style.luminosity,
-            shadows: Number.isFinite(Number(extra?.shadows)) ? Number(extra.shadows) : 0,
-            contrast: Number.isFinite(Number(extra?.contrast)) ? Number(extra.contrast) : 0,
-            saturation: Number.isFinite(Number(extra?.saturation)) ? Number(extra.saturation) : 0,
+            shadows: Number.isFinite(Number(resolved.shadows ?? extra?.shadows)) ? Number(resolved.shadows ?? extra?.shadows) : 0,
+            contrast: Number.isFinite(Number(resolved.contrast ?? extra?.contrast)) ? Number(resolved.contrast ?? extra?.contrast) : 0,
+            saturation: Number.isFinite(Number(resolved.saturation ?? extra?.saturation)) ? Number(resolved.saturation ?? extra?.saturation) : 0,
             raw: effectiveRaw
           });
 
@@ -1937,9 +1938,10 @@ export class MegaLightBatch {
       (cb.x1 - cb.x0) <= vw * 1.5 + 1800 && (cb.y1 - cb.y0) <= vh * 1.5 + 1800
     ) {
       const hasVisible = batch.visibleIndexCount > 0 && activeCount > 0;
-      batch.illumMesh.visible = hasVisible;
-      batch.colorMesh.visible = hasVisible;
-      return hasVisible !== prevVis;
+      const { illumDisabled, colorDisabled } = this._getVisionModeDisabled();
+      batch.illumMesh.visible = hasVisible && !illumDisabled;
+      batch.colorMesh.visible = hasVisible && !colorDisabled;
+      return (batch.illumMesh.visible || batch.colorMesh.visible) !== prevVis;
     }
     const HYST_PX = 450;
     const cx0 = x0 - HYST_PX;
@@ -1988,9 +1990,10 @@ export class MegaLightBatch {
       if (cursor > 0) batch.indexBuffer.update();
     }
     const hasVisible = batch.visibleIndexCount > 0 && activeCount > 0;
-    batch.illumMesh.visible = hasVisible;
-    batch.colorMesh.visible = hasVisible;
-    return hasVisible !== prevVis;
+    const { illumDisabled, colorDisabled } = this._getVisionModeDisabled();
+    batch.illumMesh.visible = hasVisible && !illumDisabled;
+    batch.colorMesh.visible = hasVisible && !colorDisabled;
+    return (batch.illumMesh.visible || batch.colorMesh.visible) !== prevVis;
   }
 
   /**
@@ -2071,6 +2074,7 @@ export class MegaLightBatch {
       sectors,
       allLevelSectors,
       overlays,
+      tiles: layer.spec?.tiles || chunkData.tiles || null,
       nativeEdges,
       hasEditsOnLevel,
       bakedPolys: chunkData.bakedPolys || null,
@@ -2224,8 +2228,11 @@ export class MegaLightBatch {
             vStart, vCount: job.vertCursor - vStart,
             weight: 1.0, baseWeight: suppressed ? 0.0 : 1.0, isIndoor,
             walls: useWalls, angle, rotation, darkMin, darkMax,
-            speed: style.speed, intensity: style.intensity, coloration: style.coloration,
-            attenuation: style.attenuation, luminosity: style.luminosity,
+            speed: style.speed, intensity: style.intensity, reverse: Boolean(resolved.reverse ?? extra?.reverse),
+            coloration: style.coloration, attenuation: style.attenuation, luminosity: style.luminosity,
+            shadows: Number.isFinite(Number(resolved.shadows ?? extra?.shadows)) ? Number(resolved.shadows ?? extra?.shadows) : 0,
+            contrast: Number.isFinite(Number(resolved.contrast ?? extra?.contrast)) ? Number(resolved.contrast ?? extra?.contrast) : 0,
+            saturation: Number.isFinite(Number(resolved.saturation ?? extra?.saturation)) ? Number(resolved.saturation ?? extra?.saturation) : 0,
             raw: rawEntry
           });
           if (lx - dimPx < cs.minX) cs.minX = lx - dimPx;
@@ -2356,13 +2363,14 @@ export class MegaLightBatch {
       this._reconcileSharedGroup(sk, dirtyPrevBatches);
     }
     const showDetailSync = !this.macroBatch || !this._lastVp || getEffectiveScale(this._lastVp.scale) >= 0.020;
+    const { illumDisabled: vmIllumOff, colorDisabled: vmColorOff } = this._getVisionModeDisabled();
     for (const pb of dirtyPrevBatches) {
       if (pb.weightsDirty) {
         pb.weightBuffer?.update?.();
         pb.weightsDirty = false;
         const hasVis = showDetailSync && pb.visibleIndexCount > 0 && pb.activeCount > 0;
-        if (pb.illumMesh) pb.illumMesh.visible = hasVis;
-        if (pb.colorMesh) pb.colorMesh.visible = hasVis;
+        if (pb.illumMesh) pb.illumMesh.visible = hasVis && !vmIllumOff;
+        if (pb.colorMesh) pb.colorMesh.visible = hasVis && !vmColorOff;
       }
     }
     if (batch.weightsDirty) {
@@ -2375,8 +2383,8 @@ export class MegaLightBatch {
     this.totalVertices += job.vertCursor;
 
     const initVis = batch.activeCount > 0 && Boolean(this._lastVp);
-    illumMesh.visible = initVis;
-    colorMesh.visible = initVis;
+    illumMesh.visible = initVis && !vmIllumOff;
+    colorMesh.visible = initVis && !vmColorOff;
 
     const effects = this._effects || canvas?.effects;
     if (effects) this._attachSingleBatch(batch, effects);
@@ -2420,13 +2428,14 @@ export class MegaLightBatch {
         this._reconcileSharedGroup(sk, dirtyOtherBatches);
       }
       const showDetailSync = !this.macroBatch || !this._lastVp || getEffectiveScale(this._lastVp.scale) >= 0.020;
+      const { illumDisabled: vmIllumOff, colorDisabled: vmColorOff } = this._getVisionModeDisabled();
       for (const ob of dirtyOtherBatches) {
         if (ob.weightsDirty) {
           ob.weightBuffer?.update?.();
           ob.weightsDirty = false;
           const hasVis = showDetailSync && ob.visibleIndexCount > 0 && ob.activeCount > 0;
-          if (ob.illumMesh) ob.illumMesh.visible = hasVis;
-          if (ob.colorMesh) ob.colorMesh.visible = hasVis;
+          if (ob.illumMesh) ob.illumMesh.visible = hasVis && !vmIllumOff;
+          if (ob.colorMesh) ob.colorMesh.visible = hasVis && !vmColorOff;
         }
       }
     }
@@ -2457,10 +2466,11 @@ export class MegaLightBatch {
       mb.weightArray.fill(targetAlpha);
       mb.weightBuffer.update();
     }
-    const vis = targetAlpha > 0.01;
-    mb.illumMesh.visible = vis;
-    mb.colorMesh.visible = vis;
-    return vis !== prevVis;
+    const vis = targetAlpha > 0.01 && (mb.count > 0);
+    const { illumDisabled, colorDisabled } = this._getVisionModeDisabled();
+    mb.illumMesh.visible = vis && !illumDisabled;
+    mb.colorMesh.visible = vis && !colorDisabled;
+    return (mb.illumMesh.visible || mb.colorMesh.visible) !== prevVis;
   }
 
   hasVisibleLights() {
@@ -2630,10 +2640,9 @@ export class MegaLightBatch {
     }
 
     // Respect VisionMode activeLightingOptions (e.g. Blindness / Darkvision illumination overrides)
-    const vmLight = canvas.visibility?.visionModeData?.activeLightingOptions;
-    const illumDisabled = vmLight?.illumination?.visibility === 0;
-    if (this.illumMesh) {
-      this.illumMesh.visible = !illumDisabled && this.activeLightsCount > 0;
+    const { illumDisabled } = this._getVisionModeDisabled();
+    if (illumDisabled && this.illumMesh) {
+      this.illumMesh.visible = false;
     }
 
     if (!isDynamic) {
@@ -2729,11 +2738,61 @@ export class MegaLightBatch {
     u.uMacroLift = smoothstep(0.14, 0.025, getEffectiveScale(scale));
 
     // Respect VisionMode activeLightingOptions for coloration (e.g. monochromatic Darkvision / Blindness)
-    const vmLight = canvas.visibility?.visionModeData?.activeLightingOptions;
-    const colorDisabled = vmLight?.coloration?.visibility === 0;
-    if (this.colorMesh) {
-      this.colorMesh.visible = !colorDisabled && this.activeLightsCount > 0;
+    const { colorDisabled } = this._getVisionModeDisabled();
+    if (colorDisabled && this.colorMesh) {
+      this.colorMesh.visible = false;
     }
+  }
+
+  _getVisionModeDisabled() {
+    const vmLight = canvas?.visibility?.visionModeData?.activeLightingOptions;
+    return {
+      illumDisabled: vmLight?.illumination?.visibility === 0,
+      colorDisabled: vmLight?.coloration?.visibility === 0
+    };
+  }
+
+  /**
+   * Synchronize batch mesh visibility with active VisionMode options (Darkvision / Blindness)
+   * across monolithic, chunked, and macro batches — called on sightRefresh/visibility changes
+   * because PixiJS never invokes `shader.update` on a hidden mesh to turn it back on!
+   */
+  syncVisionModeVisibility() {
+    const { illumDisabled, colorDisabled } = this._getVisionModeDisabled();
+    const showDetail = !this.macroBatch || !this._lastVp || getEffectiveScale(this._lastVp.scale) >= 0.020;
+    let changed = false;
+    const applyBatch = (batch, allowDetail) => {
+      if (!batch) return;
+      const activeCount = batch.activeCount ?? batch.activeLightsCount ?? this.activeLightsCount ?? 0;
+      const hasGeom = batch.visibleIndexCount > 0 && activeCount > 0 && allowDetail;
+      if (batch.illumMesh && !batch.illumMesh.destroyed) {
+        const nextIllum = hasGeom && !illumDisabled;
+        if (batch.illumMesh.visible !== nextIllum) {
+          batch.illumMesh.visible = nextIllum;
+          changed = true;
+        }
+      }
+      if (batch.colorMesh && !batch.colorMesh.destroyed) {
+        const nextColor = hasGeom && !colorDisabled;
+        if (batch.colorMesh.visible !== nextColor) {
+          batch.colorMesh.visible = nextColor;
+          changed = true;
+        }
+      }
+    };
+    if (this._monoBatch) applyBatch(this._monoBatch, true);
+    for (const batch of this.chunkBatches.values()) {
+      applyBatch(batch, showDetail);
+    }
+    if (this.macroBatch) {
+      const prevMacroI = this.macroBatch.illumMesh?.visible;
+      const prevMacroC = this.macroBatch.colorMesh?.visible;
+      this._updateMacroCrossfade(this._lastVp?.scale ?? (canvas?.stage?.scale?.x || 1));
+      if (this.macroBatch.illumMesh?.visible !== prevMacroI || this.macroBatch.colorMesh?.visible !== prevMacroC) {
+        changed = true;
+      }
+    }
+    if (changed) this._onBatchChanged?.();
   }
 
   _applyMetaEffectiveWeight(meta) {
@@ -2853,18 +2912,21 @@ export class MegaLightBatch {
 
   flushWeights() {
     let visChanged = false;
+    const { illumDisabled, colorDisabled } = this._getVisionModeDisabled();
     const flushOne = (batch, allowDetail) => {
       if (!batch?.weightsDirty || !batch.weightBuffer) return;
       batch.weightBuffer.update();
       batch.weightsDirty = false;
       if (batch === this._monoBatch) this.weightsDirty = false;
       const hasVisible = allowDetail && batch.visibleIndexCount > 0 && batch.activeCount > 0;
-      if (batch.illumMesh && batch.illumMesh.visible !== hasVisible) {
-        batch.illumMesh.visible = hasVisible;
+      const wantIllum = hasVisible && !illumDisabled;
+      const wantColor = hasVisible && !colorDisabled;
+      if (batch.illumMesh && batch.illumMesh.visible !== wantIllum) {
+        batch.illumMesh.visible = wantIllum;
         visChanged = true;
       }
-      if (batch.colorMesh && batch.colorMesh.visible !== hasVisible) {
-        batch.colorMesh.visible = hasVisible;
+      if (batch.colorMesh && batch.colorMesh.visible !== wantColor) {
+        batch.colorMesh.visible = wantColor;
         visChanged = true;
       }
     };

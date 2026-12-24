@@ -20,12 +20,22 @@ import {
 
 const TRIM_DELAY_MS = 250;
 
+function getEffectiveKeepMessages(cfg) {
+  const configured = Math.max(5, Number(cfg?.keepMessages) || 30);
+  if (globalThis.game?.modules?.get?.("polyglot")?.active) {
+    const batchSize = Number(globalThis.CONFIG?.ChatMessage?.batchSize) || 25;
+    return Math.max(configured, batchSize);
+  }
+  return configured;
+}
+
 function findMessageEl(log, messageId) {
   if (!log || !messageId) return null;
   const kids = log.children;
   if (!kids) return null;
   for (let i = 0; i < kids.length; i++) {
-    if (kids[i]?.dataset?.messageId === messageId) return kids[i];
+    const el = kids[i];
+    if (el?.dataset?.messageId === messageId && !el.classList?.contains?.("deleting")) return el;
   }
   return null;
 }
@@ -34,8 +44,13 @@ export class ChatLogLimiterState {
   unloaded = [];
   anchorId = null;
 
+  #olderUnloaded = [];
   #pending = null;
   #promotion = null;
+  #olderFlush = null;
+  #batch = null;
+  #inFlightIds = new Set();
+  #deletingIds = new Set();
   #destroyed = false;
   #restoreOnDestroy = false;
   #trimTimer = null;
@@ -92,13 +107,30 @@ export class ChatLogLimiterState {
   async handleRenderBatch(wrapped, size) {
     const cfg = this.getConfig();
     if (!cfg.enabled) return wrapped(size);
+    if (this.#pending || this.#promotion || this.#olderFlush || this.#batch) {
+      return this.#pending ?? this.#promotion ?? this.#olderFlush ?? this.#batch;
+    }
     if (cfg.loadOnScroll && this.unloaded.length) {
       return this.restore(size);
     }
-    if (!cfg.loadOnScroll && this.#loaded().length >= cfg.keepMessages) {
-      return;
+    let effectiveSize = size;
+    if (!cfg.loadOnScroll) {
+      const keep = getEffectiveKeepMessages(cfg);
+      // When `unloaded` is empty, `anchor` is visible (not hidden), so count all non-deleting items
+      const visibleCount = this.unloaded.length ? this.#loaded().length : this.#items().length;
+      const missing = Math.max(0, keep - visibleCount);
+      if (this.unloaded.length) {
+        return missing > 0 ? this.restore(missing) : undefined;
+      }
+      if (missing <= 0) return;
+      effectiveSize = Number.isFinite(Number(size)) ? Math.min(Number(size), missing) : missing;
     }
-    return wrapped(size);
+    const prom = Promise.resolve(wrapped(effectiveSize)).finally(() => {
+      if (this.#batch === prom) this.#batch = null;
+      if (!this.#destroyed && this.getConfig().enabled) this.trimSoon();
+    });
+    this.#batch = prom;
+    return prom;
   }
 
   async handlePostOne(wrapped, message, options) {
@@ -108,26 +140,69 @@ export class ChatLogLimiterState {
   }
 
   async handleUpdateMessage(wrapped, message, options) {
-    if (this.getConfig().enabled && message && this.#isUnloaded(message)) {
-      if (message.visible) {
-        this.#insertUnloaded(message.id);
-      } else {
-        this.#forget(message.id);
-        if (!this.unloaded.length) {
-          const anchor = this.#anchor();
-          if (anchor) {
-            if (typeof anchor.removeAttribute === "function") anchor.removeAttribute("hidden");
-            anchor.hidden = false;
+    if (message && this.#inFlightIds.has(message.id)) {
+      // Wait for in-flight #restore / #promoteAnchor / #olderFlush to finish mounting `message` so native
+      // #updateMessage never appends out-of-order at the bottom or re-inserts an active anchor into unloaded.
+      while (this.#inFlightIds.has(message.id) && (this.#pending || this.#promotion || this.#olderFlush)) {
+        await Promise.all([this.#pending, this.#promotion, this.#olderFlush]);
+      }
+    }
+    if (this.getConfig().enabled && message) {
+      if (!message.visible && message.id === this.anchorId && typeof this.app.deleteMessage === "function") {
+        // Public ChatLog#updateMessage calls private #deleteMessage directly for invisible messages,
+        // bypassing our deleteMessage wrapper and skipping anchor promotion; route through deleteMessage instead.
+        return this.app.deleteMessage(message.id);
+      }
+      if (this.#isUnloaded(message)) {
+        if (message.visible) {
+          this.#insertUnloaded(message.id);
+        } else {
+          this.#forget(message.id);
+          if (!this.unloaded.length) {
+            const anchor = this.#anchor();
+            if (anchor) {
+              if (typeof anchor.removeAttribute === "function") anchor.removeAttribute("hidden");
+              anchor.hidden = false;
+            } else {
+              this.anchorId = this.#items()[0]?.dataset?.messageId ?? null;
+            }
+            await this.#flushOlderUnloadedIfReady();
           }
         }
+        if (options?.notify && message.visible && typeof this.app.notify === "function") {
+          try { this.app.notify(message); } catch {}
+        }
+        if (this.app.popout?.rendered) {
+          await this.app.popout.updateMessage(message, { notify: false });
+        }
+        return;
       }
-      if (options?.notify && message.visible && typeof this.app.notify === "function") {
-        try { this.app.notify(message); } catch {}
+      if (this.#isOlderThanHiddenAnchor(message)) {
+        if (message.visible) {
+          this.#insertOlderUnloaded(message.id);
+          if (!this.app.isPopout) message.logged = false;
+        } else {
+          this.#forgetOlder(message.id);
+        }
+        if (options?.notify && message.visible && typeof this.app.notify === "function") {
+          try { this.app.notify(message); } catch {}
+        }
+        if (this.app.popout?.rendered) {
+          await this.app.popout.updateMessage(message, { notify: false });
+        }
+        return;
       }
-      if (this.app.popout?.rendered) {
-        await this.app.popout.updateMessage(message, { notify: false });
+      if (message.visible && message.id === this.anchorId && this.unloaded.length > 0) {
+        const res = await wrapped(message, options);
+        if (this.unloaded.length > 0 && this.anchorId === message.id) {
+          const anchor = this.#anchor();
+          if (anchor) {
+            if (typeof anchor.toggleAttribute === "function") anchor.toggleAttribute("hidden", true);
+            else anchor.hidden = true;
+          }
+        }
+        return res;
       }
-      return;
     }
     return wrapped(message, options);
   }
@@ -135,8 +210,13 @@ export class ChatLogLimiterState {
   async handleDeleteMessage(wrapped, messageId, options = {}) {
     if (options?.deleteAll) {
       this.unloaded = [];
+      this.#olderUnloaded = [];
       this.anchorId = null;
       return wrapped(messageId, options);
+    }
+    if (this.#forgetOlder(messageId)) {
+      this.app.popout?.deleteMessage?.(messageId, options);
+      return;
     }
     if (this.#forget(messageId)) {
       if (!this.unloaded.length) {
@@ -144,35 +224,59 @@ export class ChatLogLimiterState {
         if (anchor) {
           if (typeof anchor.removeAttribute === "function") anchor.removeAttribute("hidden");
           anchor.hidden = false;
+        } else {
+          this.anchorId = this.#items()[0]?.dataset?.messageId ?? null;
         }
+        await this.#flushOlderUnloadedIfReady();
       }
       this.app.popout?.deleteMessage?.(messageId, options);
       return;
     }
     if (messageId === this.anchorId) {
-      if (this.unloaded.length) {
-        this.#promotion ??= this.#promoteAnchor().finally(() => { this.#promotion = null; });
-        await this.#promotion;
-      } else {
-        this.anchorId = null;
+      if (this.#pending) await this.#pending;
+      if (messageId === this.anchorId) {
+        if (this.unloaded.length) {
+          this.#promotion ??= this.#promoteAnchor().finally(() => { this.#promotion = null; });
+          await this.#promotion;
+        } else {
+          this.anchorId = null;
+        }
       }
     }
-    return wrapped(messageId, options);
+    this.#deletingIds.add(messageId);
+    let result;
+    try {
+      result = await wrapped(messageId, options);
+    } finally {
+      this.#deletingIds.delete(messageId);
+    }
+    if (!this.unloaded.length && this.#olderUnloaded.length) {
+      if (!this.#anchor()) {
+        this.anchorId = this.#items()[0]?.dataset?.messageId ?? null;
+      }
+      await this.#flushOlderUnloadedIfReady();
+    }
+    return result;
   }
 
   trim() {
-    if (this.#destroyed || this.#pending || this.#promotion || !this.app.rendered || !this.log) return 0;
+    if (this.#destroyed || this.#pending || this.#promotion || this.#olderFlush || this.#batch || this.#deletingIds.size || !this.app.rendered || !this.log) return 0;
     const cfg = this.getConfig();
     if (!cfg.enabled) return 0;
     if (cfg.loadOnScroll && !this.app.isAtBottom) return 0;
 
-    const keepMessages = Math.max(5, Number(cfg.keepMessages) || 30);
+    const keepMessages = getEffectiveKeepMessages(cfg);
     const items = this.#items();
     // Whenever `unloaded` is empty, earlier `#doRenderBatch` calls may have prepended older
     // messages before the previous anchorId; always re-anchor to the actual oldest DOM item
     // so chronological ordering is never scrambled on subsequent trims.
-    if (items.length && (!this.anchorId || !this.unloaded.length || !this.#anchor())) {
-      this.anchorId = items[0].dataset.messageId;
+    // If `unloaded` is non-empty and its anchor disappeared, never re-anchor to a newer `items[0]`
+    // (which would insert older unloaded messages AFTER `items[0]` on restore); clear anchorId so restore prepends cleanly.
+    if (!this.unloaded.length) {
+      this.anchorId = items.length ? items[0].dataset.messageId : null;
+    } else if (!this.#anchor()) {
+      this.anchorId = null;
+      return 0;
     }
 
     const loaded = this.#loaded(items);
@@ -221,15 +325,26 @@ export class ChatLogLimiterState {
   }
 
   restore(size) {
+    if (this.#promotion) {
+      return this.#promotion.then(() => this.restore(size));
+    }
     this.#pending ??= this.#restore(size).finally(() => { this.#pending = null; });
     return this.#pending;
   }
 
   async #restoreOnDisable() {
-    try {
-      await Promise.all([this.#pending, this.#promotion]);
-    } finally {
-      if (this.#canRestore()) await this.restore(Infinity);
+    while (this.#canRestore() && (this.#pending || this.#promotion || this.#olderFlush || this.#batch || this.unloaded.length || this.#olderUnloaded.length)) {
+      if (this.#pending || this.#promotion || this.#olderFlush || this.#batch) {
+        await Promise.all([this.#pending, this.#promotion, this.#olderFlush, this.#batch]);
+        continue;
+      }
+      if (this.unloaded.length) {
+        await this.restore(Infinity);
+      } else if (this.#olderUnloaded.length) {
+        await this.#flushOlderUnloadedIfReady();
+      } else {
+        break;
+      }
     }
   }
 
@@ -241,36 +356,46 @@ export class ChatLogLimiterState {
   }
 
   async #restore(size) {
+    while (this.#promotion) await this.#promotion;
     if (!this.unloaded.length || !this.#canRestore()) return 0;
     const count = Math.min(size, this.unloaded.length);
     const ids = this.unloaded.splice(-count);
-    const elements = await this.#render(ids);
-    if (!this.#canRestore()) return 0;
+    for (const id of ids) this.#inFlightIds.add(id);
+    try {
+      const elements = await this.#render(ids);
+      if (!this.#canRestore()) return 0;
 
-    const anchor = this.#anchor();
-    const first = anchor?.nextElementSibling ?? null;
-    const messages = this.deps.getMessages();
-    const isPopout = Boolean(this.app.isPopout);
+      const anchor = this.#anchor();
+      const first = anchor?.nextElementSibling ?? null;
+      const messages = this.deps.getMessages();
+      const isPopout = Boolean(this.app.isPopout);
 
-    this.#keepScroll(first, () => {
-      if (elements.length) {
-        if (anchor) anchor.after(...elements);
-        else this.log.prepend(...elements);
-      }
-      if (!isPopout) {
-        for (const el of elements) {
-          const msg = messages?.get?.(el.dataset.messageId);
-          if (msg) msg.logged = true;
+      this.#keepScroll(first, () => {
+        if (elements.length) {
+          if (anchor) anchor.after(...elements);
+          else this.log.prepend(...elements);
         }
-      }
-      if (!this.unloaded.length && anchor) {
-        if (typeof anchor.removeAttribute === "function") anchor.removeAttribute("hidden");
-        anchor.hidden = false;
-      }
-    });
+        if (!isPopout) {
+          for (const el of elements) {
+            const msg = messages?.get?.(el.dataset.messageId);
+            if (msg) msg.logged = true;
+          }
+        }
+        if (!this.unloaded.length && anchor) {
+          if (typeof anchor.removeAttribute === "function") anchor.removeAttribute("hidden");
+          anchor.hidden = false;
+        }
+      });
 
-    if (elements.length) this.deps.onRestored(elements.length);
-    return elements.length;
+      if (!this.unloaded.length && this.#olderUnloaded.length) {
+        await this.#flushOlderUnloadedIfReady();
+      }
+
+      if (elements.length) this.deps.onRestored(elements.length);
+      return elements.length;
+    } finally {
+      for (const id of ids) this.#inFlightIds.delete(id);
+    }
   }
 
   async #render(ids) {
@@ -298,25 +423,31 @@ export class ChatLogLimiterState {
   async #promoteAnchor() {
     while (this.unloaded.length) {
       const nextIds = this.unloaded.splice(0, 1);
-      const [element] = await this.#render(nextIds);
-      if (!this.#canRestore()) return;
-      const anchor = this.#anchor();
-      if (!anchor) {
-        this.anchorId = null;
+      const nextId = nextIds[0];
+      this.#inFlightIds.add(nextId);
+      try {
+        const [element] = await this.#render(nextIds);
+        if (!this.#canRestore()) return;
+        const anchor = this.#anchor();
+        if (!anchor) {
+          this.anchorId = null;
+          return;
+        }
+        if (!element) continue;
+        element.hidden = this.unloaded.length > 0;
+        if (element.hidden && typeof element.toggleAttribute === "function") {
+          element.toggleAttribute("hidden", true);
+        }
+        anchor.after(element);
+        this.anchorId = element.dataset.messageId;
+        if (!this.app.isPopout) {
+          const msg = this.deps.getMessages()?.get?.(this.anchorId);
+          if (msg) msg.logged = true;
+        }
         return;
+      } finally {
+        this.#inFlightIds.delete(nextId);
       }
-      if (!element) continue;
-      element.hidden = this.unloaded.length > 0;
-      if (element.hidden && typeof element.toggleAttribute === "function") {
-        element.toggleAttribute("hidden", true);
-      }
-      anchor.after(element);
-      this.anchorId = element.dataset.messageId;
-      if (!this.app.isPopout) {
-        const msg = this.deps.getMessages()?.get?.(this.anchorId);
-        if (msg) msg.logged = true;
-      }
-      return;
     }
     this.anchorId = null;
   }
@@ -344,6 +475,163 @@ export class ChatLogLimiterState {
     return lower >= 0 && last >= 0 && idx > lower && idx <= last;
   }
 
+  #insertOlderUnloaded(id) {
+    if (this.#olderUnloaded.includes(id)) return;
+    const contents = this.deps.getMessages()?.contents ?? [];
+    const order = (mid) => contents.findIndex((m) => m.id === mid);
+    const idx = order(id);
+    const pos = this.#olderUnloaded.findIndex((other) => order(other) > idx);
+    this.#olderUnloaded.splice(pos < 0 ? this.#olderUnloaded.length : pos, 0, id);
+  }
+
+  #forgetOlder(id) {
+    const idx = this.#olderUnloaded.indexOf(id);
+    if (idx < 0) return false;
+    this.#olderUnloaded.splice(idx, 1);
+    return true;
+  }
+
+  #isOlderThanHiddenAnchor(message) {
+    if (!message?.id || !this.unloaded.length || !this.anchorId) return false;
+    if (this.#olderUnloaded.includes(message.id)) return true;
+    if (findMessageEl(this.log, message.id)) return false;
+    const contents = this.deps.getMessages()?.contents ?? [];
+    const idx = contents.findIndex((m) => m.id === message.id);
+    const anchorIdx = contents.findIndex((m) => m.id === this.anchorId);
+    return idx >= 0 && anchorIdx >= 0 && idx < anchorIdx;
+  }
+
+  async #flushOlderUnloadedIfReady() {
+    if (this.unloaded.length || !this.#olderUnloaded.length || !this.#canRestore()) return;
+    if (this.#olderFlush) return this.#olderFlush;
+    const findInsertBounds = (items, contents, msgIdx) => {
+      let prevEl = null;
+      let nextEl = null;
+      let nextIdx = -1;
+      for (let k = 0; k < items.length; k++) {
+        const itemEl = items[k];
+        const itemIdx = contents.findIndex((m) => m.id === itemEl.dataset.messageId);
+        if (itemIdx < 0) continue;
+        if (itemIdx < msgIdx) {
+          prevEl = itemEl;
+        } else if (itemIdx > msgIdx) {
+          nextEl = itemEl;
+          nextIdx = itemIdx;
+          break;
+        }
+      }
+      return { prevEl, nextEl, nextIdx };
+    };
+    const prom = (async () => {
+      while (!this.unloaded.length && this.#olderUnloaded.length && this.#canRestore()) {
+        const pending = this.#olderUnloaded.splice(0);
+        const isPopout = Boolean(this.app.isPopout);
+        const addedInFlight = [];
+        for (let k = 0; k < pending.length; k++) {
+          const pid = pending[k];
+          if (!this.#inFlightIds.has(pid)) {
+            this.#inFlightIds.add(pid);
+            addedInFlight.push(pid);
+          }
+        }
+        try {
+          // Process from newest to oldest so consecutive revealed messages directly before `anchor`
+          // mount cleanly via `before(el)` without jumping over still-unfetched older batches.
+          for (let i = pending.length - 1; i >= 0; i--) {
+            if (!this.#canRestore()) {
+              const remaining = pending.slice(0, i + 1);
+              if (remaining.length) this.#olderUnloaded.unshift(...remaining);
+              return;
+            }
+            const id = pending[i];
+            if (this.#deletingIds.has(id) || findMessageEl(this.log, id)) continue;
+            const messages = this.deps.getMessages();
+            const contents = messages?.contents ?? [];
+            const msg = messages?.get?.(id);
+            if (!msg?.visible) continue;
+            const msgIdx = contents.findIndex((m) => m.id === id);
+            if (msgIdx < 0) continue;
+            const items = this.#items();
+            const { prevEl, nextEl, nextIdx } = findInsertBounds(items, contents, msgIdx);
+            if (!prevEl) {
+              const upperIdx = nextEl ? nextIdx : contents.length;
+              let hasGap = false;
+              for (let j = msgIdx + 1; j < upperIdx; j++) {
+                if (contents[j]?.visible && !findMessageEl(this.log, contents[j].id)) {
+                  hasGap = true;
+                  break;
+                }
+              }
+              if (hasGap) {
+                if (!isPopout) msg.logged = false;
+                continue;
+              }
+            }
+            const rendered = await this.#render([id]);
+            const el = rendered[0] ?? null;
+            if (!this.#canRestore()) {
+              const remaining = pending.slice(0, i + 1);
+              if (remaining.length) this.#olderUnloaded.unshift(...remaining);
+              return;
+            }
+            if (!el || this.#deletingIds.has(id) || findMessageEl(this.log, id)) continue;
+            const liveMessages = this.deps.getMessages();
+            const liveMsg = liveMessages?.get?.(id);
+            if (!liveMsg?.visible) continue;
+            const liveContents = liveMessages?.contents ?? [];
+            const liveMsgIdx = liveContents.findIndex((m) => m.id === id);
+            if (liveMsgIdx < 0) continue;
+            const liveItems = this.#items();
+            const liveBounds = findInsertBounds(liveItems, liveContents, liveMsgIdx);
+            if (liveBounds.nextEl) {
+              if (!liveBounds.prevEl) {
+                let liveHasGap = false;
+                for (let j = liveMsgIdx + 1; j < liveBounds.nextIdx; j++) {
+                  if (liveContents[j]?.visible && !findMessageEl(this.log, liveContents[j].id)) {
+                    liveHasGap = true;
+                    break;
+                  }
+                }
+                if (liveHasGap) {
+                  if (!isPopout) liveMsg.logged = false;
+                  continue;
+                }
+              }
+              this.#keepScroll(liveBounds.nextEl, () => {
+                if (typeof liveBounds.nextEl.before === "function") liveBounds.nextEl.before(el);
+                else this.log.prepend(el);
+                if (!liveBounds.prevEl) this.anchorId = id;
+                else if (!this.#anchor()) this.anchorId = liveItems[0]?.dataset?.messageId ?? liveBounds.prevEl.dataset.messageId;
+                if (!isPopout) liveMsg.logged = true;
+              });
+            } else if (liveBounds.prevEl) {
+              this.#keepScroll(null, () => {
+                if (typeof liveBounds.prevEl.after === "function") liveBounds.prevEl.after(el);
+                else this.log.append(el);
+                if (!this.#anchor()) this.anchorId = liveItems[0]?.dataset?.messageId ?? liveBounds.prevEl.dataset.messageId;
+                if (!isPopout) liveMsg.logged = true;
+              });
+            } else {
+              this.#keepScroll(null, () => {
+                this.log.prepend(el);
+                this.anchorId = id;
+                if (!isPopout) liveMsg.logged = true;
+              });
+            }
+          }
+        } finally {
+          for (let k = 0; k < addedInFlight.length; k++) {
+            this.#inFlightIds.delete(addedInFlight[k]);
+          }
+        }
+      }
+    })().finally(() => {
+      if (this.#olderFlush === prom) this.#olderFlush = null;
+    });
+    this.#olderFlush = prom;
+    return prom;
+  }
+
   #forget(id) {
     const idx = this.unloaded.indexOf(id);
     if (idx < 0) return false;
@@ -355,13 +643,20 @@ export class ChatLogLimiterState {
     const out = [];
     const kids = this.log?.children ?? [];
     for (let i = 0; i < kids.length; i++) {
-      if (kids[i]?.dataset?.messageId) out.push(kids[i]);
+      const el = kids[i];
+      const id = el?.dataset?.messageId;
+      if (id && !el.classList?.contains?.("deleting") && !this.#deletingIds.has(id)) out.push(el);
     }
     return out;
   }
 
   #loaded(items = this.#items()) {
-    return items.filter((li) => li.dataset.messageId !== this.anchorId);
+    if (!this.anchorId) return items;
+    const anchorIdx = items.findIndex((li) => li.dataset.messageId === this.anchorId);
+    if (anchorIdx < 0) return items;
+    // Strictly slice after the anchor so any older message revealed before `anchor`
+    // is never pushed to the tail of `this.unloaded` and re-inserted after newer messages.
+    return items.slice(anchorIdx + 1);
   }
 
   #anchor() {
@@ -384,11 +679,13 @@ const _states = new Map();
 const _restoring = new WeakMap();
 
 function getLazyChatConfig() {
-  return {
+  const cfg = {
     enabled: Boolean(PERF_CONFIG.perfEnabled && PERF_CONFIG.perfLazyChat && !isChatlogPruneActive()),
     keepMessages: Math.max(5, Number(PERF_CONFIG.perfLazyChatKeep) || 30),
     loadOnScroll: Boolean(PERF_CONFIG.perfLazyChatLoadOnScroll)
   };
+  cfg.keepMessages = getEffectiveKeepMessages(cfg);
+  return cfg;
 }
 
 function resolveChatLogPath() {

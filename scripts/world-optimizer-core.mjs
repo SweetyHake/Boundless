@@ -376,7 +376,6 @@ export function buildWorldReferenceGraph(gameObj = globalThis.game, canvasObj = 
     if (sJournal) addToMapSet(journalSceneMap, sJournal, scene.id);
 
     scanUuidRefsFromSource(getDocSource(scene), `Scene.${scene.id}`, uuidRefs, byteSizes, { includeBareUuids: true });
-    byteSizes.set(`Scene.${scene.id}`, estimateDocumentBytes(scene));
   }
 
   for (const macro of gameObj?.macros ?? []) {
@@ -389,23 +388,24 @@ export function buildWorldReferenceGraph(gameObj = globalThis.game, canvasObj = 
     if (actor.hasPlayerOwner || actor.type === "character") {
       playerActorIds.add(actor.id);
     }
-    scanUuidRefsFromSource(getDocSource(actor), `Actor.${actor.id}`, uuidRefs, byteSizes);
+    // Include bare DocumentUUIDField references (SummonActivity, CastActivity, TransformActivity, Advancement, ActiveEffect.origin)
+    scanUuidRefsFromSource(getDocSource(actor), `Actor.${actor.id}`, uuidRefs, byteSizes, { includeBareUuids: true });
   }
 
   for (const item of gameObj?.items ?? []) {
     if (!item?.id) continue;
-    scanUuidRefsFromSource(getDocSource(item), `Item.${item.id}`, uuidRefs, byteSizes);
+    scanUuidRefsFromSource(getDocSource(item), `Item.${item.id}`, uuidRefs, byteSizes, { includeBareUuids: true });
   }
 
   for (const journal of gameObj?.journal ?? []) {
     if (!journal?.id) continue;
-    scanUuidRefsFromSource(getDocSource(journal), `JournalEntry.${journal.id}`, uuidRefs, byteSizes);
+    scanUuidRefsFromSource(getDocSource(journal), `JournalEntry.${journal.id}`, uuidRefs, byteSizes, { includeBareUuids: true });
   }
 
   for (const table of gameObj?.tables ?? []) {
     if (!table?.id) continue;
     const ownerKey = `RollTable.${table.id}`;
-    scanUuidRefsFromSource(getDocSource(table), ownerKey, uuidRefs, byteSizes);
+    scanUuidRefsFromSource(getDocSource(table), ownerKey, uuidRefs, byteSizes, { includeBareUuids: true });
 
     const results = table.results ?? table._source?.results ?? [];
     for (const r of results) {
@@ -448,6 +448,7 @@ export function isSceneProtected(scene, canvasObj = globalThis.canvas, graph = n
   if (graph?.activeSceneIds?.has(scene.id)) return true;
   if (graph?.navSceneIds?.has(scene.id)) return true;
   if (graph?.combatSceneIds?.has(scene.id)) return true;
+  if (graph?.uuidRefs?.has(`Scene.${scene.id}`)) return true;
   return false;
 }
 
@@ -466,6 +467,9 @@ export function getProtectionReason(docType, doc, graph, canvasObj = globalThis.
     }
     if (doc.navigation || graph?.navSceneIds?.has(doc.id)) {
       return { code: "navigation", labelKey: "BOUNDLESS.WorldOptimizer.ReasonNavigation" };
+    }
+    if (graph?.uuidRefs?.has(`Scene.${doc.id}`)) {
+      return { code: "referenced", labelKey: "BOUNDLESS.WorldOptimizer.ReasonReferenced" };
     }
     return null;
   }
@@ -715,6 +719,53 @@ export function clearArchiveIndexCache() {
   _archiveIndexCache.clear();
 }
 
+export function userCanViewArchivedEntry(docOrEntry, user = globalThis.game?.user) {
+  if (!user || user.isGM) return true;
+  if (user.isBanned) return false;
+  if (!docOrEntry || typeof docOrEntry !== "object") return false;
+  // Mirror Foundry v14 BaseItem#getUserLevel: embedded Items ignore their own ownership field and inherit parent's level
+  if (docOrEntry.documentName === "Item" && docOrEntry.parent) {
+    return userCanViewArchivedEntry(docOrEntry.parent, user);
+  }
+  // Mirror Foundry v14 Scene embedded documents (they do NOT inherit Scene ownership, except MeasuredTemplate)
+  if (docOrEntry.parent) {
+    const dn = docOrEntry.documentName;
+    if (dn === "Tile" || dn === "Wall" || dn === "AmbientLight" || dn === "AmbientSound") {
+      return false;
+    }
+    if (dn === "MeasuredTemplate") {
+      const authorId = docOrEntry._source?.author ?? (typeof docOrEntry.author === "string" ? docOrEntry.author : docOrEntry.author?.id);
+      if (authorId && authorId === user.id) return true;
+      return userCanViewArchivedEntry(docOrEntry.parent, user);
+    }
+    if (dn === "Note" || dn === "Drawing") {
+      const authorId = docOrEntry._source?.author ?? (typeof docOrEntry.author === "string" ? docOrEntry.author : docOrEntry.author?.id);
+      return Boolean(authorId && authorId === user.id);
+    }
+    if (dn === "Token") {
+      if (docOrEntry.actor) return userCanViewArchivedEntry(docOrEntry.actor, user);
+      const actorId = docOrEntry._source?.actorId ?? docOrEntry.actorId;
+      return !actorId;
+    }
+  }
+  const inPack = Boolean(docOrEntry.inCompendium || docOrEntry.pack);
+  if (!inPack && typeof docOrEntry.testUserPermission === "function") {
+    try { return Boolean(docOrEntry.testUserPermission(user, "LIMITED")); } catch { return false; }
+  }
+  const own = docOrEntry._source?.ownership ?? docOrEntry.ownership;
+  if (!own || typeof own !== "object") {
+    return docOrEntry.parent ? userCanViewArchivedEntry(docOrEntry.parent, user) : false;
+  }
+  const uid = user.id;
+  const hasUserOwn = Boolean(uid && Object.prototype.hasOwnProperty.call(own, uid) && own[uid] !== undefined && own[uid] !== null);
+  const lvl = hasUserOwn ? own[uid] : own.default;
+  // Mirror Foundry v14 BaseRegion#getUserLevel: Region INHERIT (-1) resolves to NONE (0), NOT Scene ownership
+  if (Number(lvl) === -1 && docOrEntry.parent && docOrEntry.documentName !== "Region") {
+    return userCanViewArchivedEntry(docOrEntry.parent, user);
+  }
+  return Number(lvl) >= 1;
+}
+
 export async function refreshArchiveIndexCache(docType = null, gameObj = globalThis.game) {
   const types = docType ? [docType] : Array.from(ARCHIVABLE_TYPE_SET);
   await Promise.all(types.map(async (t) => {
@@ -723,13 +774,14 @@ export async function refreshArchiveIndexCache(docType = null, gameObj = globalT
     const map = new Map();
     if (pack) {
       try {
-        const index = await pack.getIndex({ fields: ["name", "img", "thumb"] });
+        const index = await pack.getIndex({ fields: ["name", "img", "thumb", "ownership"] });
         for (const e of index) {
           if (!e?._id) continue;
           map.set(e._id, {
             id: e._id,
             name: String(e.name || e._id),
             img: e.img || e.thumb || "",
+            ownership: e.ownership ?? null,
             packId: colId
           });
         }
@@ -757,7 +809,7 @@ export async function analyzeArchivePacks(gameObj = globalThis.game) {
     const cacheMap = new Map();
     if (pack) {
       try {
-        const index = await pack.getIndex({ fields: ["name", "img", "thumb", "folder"] });
+        const index = await pack.getIndex({ fields: ["name", "img", "thumb", "folder", "ownership"] });
         for (const e of index) {
           if (!e?._id) continue;
           const name = String(e.name || e._id);
@@ -765,6 +817,7 @@ export async function analyzeArchivePacks(gameObj = globalThis.game) {
             id: e._id,
             name,
             img: e.img || e.thumb || "",
+            ownership: e.ownership ?? null,
             packId: colId,
             searchText: name.toLowerCase()
           };
@@ -823,7 +876,8 @@ async function ensureArchiveCompendium(docType) {
     type: docType,
     label,
     name,
-    packageType: "world"
+    packageType: "world",
+    ownership: { PLAYER: "NONE", ASSISTANT: "OWNER" }
   });
   return pack;
 }
@@ -1408,6 +1462,92 @@ export function parseWorldArchiveUuid(uuid) {
   return { docType, id, embedded };
 }
 
+function clampOwnershipToReadOnly(own) {
+  if (!own || typeof own !== "object") return own;
+  const maxLvl = globalThis.CONST?.DOCUMENT_OWNERSHIP_LEVELS?.OBSERVER ?? 2;
+  const out = {};
+  for (const [k, v] of Object.entries(own)) {
+    const n = Number(v);
+    out[k] = Number.isFinite(n) && n > maxLvl ? maxLvl : v;
+  }
+  return out;
+}
+
+function clampObjectTreeReadOnly(obj) {
+  if (!obj || typeof obj !== "object") return obj;
+  if (obj.ownership && typeof obj.ownership === "object") {
+    obj.ownership = clampOwnershipToReadOnly(obj.ownership);
+  }
+  for (const key of ["pages", "items", "effects", "regions"]) {
+    const arr = obj[key];
+    if (!Array.isArray(arr)) continue;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] && typeof arr[i] === "object") clampObjectTreeReadOnly(arr[i]);
+    }
+  }
+  if (Array.isArray(obj.tokens)) {
+    for (let i = 0; i < obj.tokens.length; i++) {
+      const delta = obj.tokens[i]?.delta;
+      if (delta && typeof delta === "object") clampObjectTreeReadOnly(delta);
+    }
+  }
+  return obj;
+}
+
+function createDetachedArchivedDoc(docType, sourceDoc, { readOnly = true } = {}) {
+  const DocCls = getDocumentClass(docType);
+  if (typeof DocCls !== "function" || typeof sourceDoc?.toObject !== "function") return null;
+  try {
+    const data = sourceDoc.toObject();
+    if (readOnly) clampObjectTreeReadOnly(data);
+    // Use `fromSource(data, { strict: false })` matching Foundry's ClientDatabaseBackend so legacy/non-strict
+    // fields in archived documents never throw DataModelValidationError and fall back to pack-bound docs.
+    if (typeof DocCls.fromSource === "function") {
+      return DocCls.fromSource(data, { strict: false });
+    }
+    return new DocCls(data, { strict: false });
+  } catch {
+    return null;
+  }
+}
+
+const _inFlightUnpacks = new Map(); // "${docType}.${id}" -> Promise<restoreResult>
+
+function resolveWorldArchiveUuid(rawUuid, relativeTo = null) {
+  if (!rawUuid || typeof rawUuid !== "string") return null;
+  let uuid = rawUuid;
+  if (rawUuid.startsWith(".") && relativeTo && typeof globalThis.foundry?.utils?.parseUuid === "function") {
+    try {
+      const res = globalThis.foundry.utils.parseUuid(rawUuid, { relative: relativeTo });
+      if (res?.uuid) uuid = res.uuid;
+    } catch {}
+  }
+  const parsed = parseWorldArchiveUuid(uuid);
+  return parsed ? { uuid, parsed } : null;
+}
+
+function resolveEmbeddedFromDoc(rootDoc, embedded) {
+  if (!rootDoc || !Array.isArray(embedded) || embedded.length < 2 || (embedded.length % 2) !== 0) {
+    return null;
+  }
+  let cur = rootDoc;
+  for (let i = 0; i < embedded.length; i += 2) {
+    const embName = embedded[i];
+    const embId = embedded[i + 1];
+    if (!cur || !embName || !embId) return null;
+    let next = null;
+    if (typeof cur.getEmbeddedDocument === "function") {
+      try { next = cur.getEmbeddedDocument(embName, embId) ?? null; } catch { next = null; }
+    }
+    if (!next && embName === "JournalEntryPage") {
+      next = cur.pages?.get?.(embId) ?? null;
+    }
+    if (!next) return null;
+    cur = next;
+  }
+  return cur;
+}
+
 export async function openOrUnpackArchivedUuid(uuid, { gameObj = globalThis.game, forceUnpack = false, hash = null } = {}) {
   const parsed = parseWorldArchiveUuid(uuid);
   if (!parsed) return null;
@@ -1426,39 +1566,95 @@ export async function openOrUnpackArchivedUuid(uuid, { gameObj = globalThis.game
   const cfg = getAutomationConfig(gameObj);
   let targetDoc = null;
 
+  let isDetachedReadOnly = false;
   if (gameObj?.user?.isGM && (forceUnpack || cfg.autoUnpackEnabled)) {
-    const res = await restoreDocumentsFromArchive(docType, [id], { cascadeSceneDeps: true });
-    if (res.restoredIds.length) {
-      targetDoc = gameObj[def.collectionKey]?.get?.(res.restoredIds[0]) ?? null;
+    const unpackKey = `${docType}.${id}`;
+    let unpackProm = _inFlightUnpacks.get(unpackKey);
+    const isInitiator = !unpackProm;
+    if (!unpackProm) {
+      unpackProm = restoreDocumentsFromArchive(docType, [id], { cascadeSceneDeps: true })
+        .finally(() => {
+          if (_inFlightUnpacks.get(unpackKey) === unpackProm) _inFlightUnpacks.delete(unpackKey);
+        });
+      _inFlightUnpacks.set(unpackKey, unpackProm);
+    }
+    const res = await unpackProm;
+    const restoredId = res?.restoredIds?.[0] ?? id;
+    targetDoc = gameObj[def.collectionKey]?.get?.(restoredId) ?? null;
+    if (isInitiator && res?.restoredIds?.length && targetDoc) {
       const depsCount = (res.cascadedRestored?.Actor?.length || 0) + (res.cascadedRestored?.JournalEntry?.length || 0);
-      if (targetDoc) {
-        const msg = depsCount > 0
-          ? locFmt("BOUNDLESS.WorldOptimizer.AutoUnpackedWithDeps", { name: targetDoc.name, deps: depsCount })
-          : locFmt("BOUNDLESS.WorldOptimizer.AutoUnpacked", { name: targetDoc.name });
-        globalThis.ui?.notifications?.info?.(msg);
-      }
+      const msg = depsCount > 0
+        ? locFmt("BOUNDLESS.WorldOptimizer.AutoUnpackedWithDeps", { name: targetDoc.name, deps: depsCount })
+        : locFmt("BOUNDLESS.WorldOptimizer.AutoUnpacked", { name: targetDoc.name });
+      globalThis.ui?.notifications?.info?.(msg);
     }
   } else {
     targetDoc = await pack.getDocument(id);
+    if (!targetDoc) return null;
+    const isJournalPage = docType === "JournalEntry" && embedded?.length === 2 && embedded[0] === "JournalEntryPage";
+    if (isJournalPage) {
+      const page = resolveEmbeddedFromDoc(targetDoc, embedded);
+      if (!page || !userCanViewArchivedEntry(page, gameObj?.user)) return null;
+    } else if (embedded?.length) {
+      const embDoc = resolveEmbeddedFromDoc(targetDoc, embedded);
+      if (!embDoc || !userCanViewArchivedEntry(embDoc, gameObj?.user)) return null;
+    } else if (!userCanViewArchivedEntry(targetDoc, gameObj?.user)) {
+      return null;
+    }
+    // In Foundry v14, archive packs default to PLAYER: NONE so GM-only secrets stay hidden in the sidebar.
+    // Because Document#getUserLevel returns compendium-level NONE for any inCompendium doc, instantiate a
+    // detached client-side copy (pack: null) with ownership clamped to <= OBSERVER so DocumentSheetV2#isVisible
+    // matches doc ownership while isEditable / canUserModify stay strictly false (no save/create errors).
+    if (!gameObj?.user?.isGM && targetDoc.pack) {
+      const detached = createDetachedArchivedDoc(docType, targetDoc, { readOnly: true });
+      if (detached) {
+        targetDoc = detached;
+        isDetachedReadOnly = true;
+      }
+    }
   }
 
   if (!targetDoc) return null;
 
-  if (docType === "Scene") {
-    if (typeof targetDoc.view === "function" && !targetDoc.pack) {
+  if (docType === "Scene" && !embedded?.length) {
+    if (typeof targetDoc.view === "function" && !targetDoc.pack && !isDetachedReadOnly) {
       await targetDoc.view();
     } else {
-      targetDoc.sheet?.render?.(true);
+      targetDoc.sheet?.render?.(isDetachedReadOnly ? { force: true, editable: false } : true);
     }
     return targetDoc;
   }
 
   if (docType === "JournalEntry" && embedded?.length === 2 && embedded[0] === "JournalEntryPage") {
-    targetDoc.sheet?.render?.({ force: true, pageId: embedded[1], ...(hash ? { anchor: hash } : {}) });
+    targetDoc.sheet?.render?.({
+      force: true,
+      ...(isDetachedReadOnly ? { editable: false } : {}),
+      pageId: embedded[1],
+      ...(hash ? { anchor: hash } : {})
+    });
     return targetDoc;
   }
 
-  targetDoc.sheet?.render?.(true);
+  if (embedded?.length) {
+    const embDoc = resolveEmbeddedFromDoc(targetDoc, embedded);
+    if (!embDoc) return null;
+    if (isDetachedReadOnly && typeof embDoc.getUserLevel === "function") {
+      // Clamp detached embedded docs without an ownership field (e.g. player-authored Note/Drawing or actorless Token)
+      // to OBSERVER (2) so DocumentSheetV2#isEditable stays false and cannot submit against a missing parent Scene.
+      const origGetLevel = embDoc.getUserLevel;
+      const maxLvl = globalThis.CONST?.DOCUMENT_OWNERSHIP_LEVELS?.OBSERVER ?? 2;
+      try {
+        Object.defineProperty(embDoc, "getUserLevel", {
+          value: (u) => Math.min(maxLvl, origGetLevel.call(embDoc, u)),
+          configurable: true
+        });
+      } catch {}
+    }
+    embDoc.sheet?.render?.(isDetachedReadOnly ? { force: true, editable: false } : true);
+    return embDoc;
+  }
+
+  targetDoc.sheet?.render?.(isDetachedReadOnly ? { force: true, editable: false } : true);
   return targetDoc;
 }
 
@@ -1478,22 +1674,34 @@ export function installAutoUnpackEngine() {
           if (!el || !el.classList?.contains?.("broken")) return el;
           const [type, target, hash, name] = match.slice(1, 5);
           if (type !== "UUID" || !target) return el;
-          const parsed = parseWorldArchiveUuid(target);
-          if (!parsed) return el;
+          const resolved = resolveWorldArchiveUuid(target, options.relativeTo);
+          if (!resolved) return el;
+          const { uuid: resolvedUuid, parsed } = resolved;
 
           if (!_archiveIndexCache.has(parsed.docType)) {
             await refreshArchiveIndexCache(parsed.docType);
           }
           const entry = getArchiveIndexEntry(parsed.docType, parsed.id);
           if (!entry) return el;
+          let embDoc = null;
+          if (parsed.embedded?.length) {
+            if ((parsed.embedded.length % 2) !== 0) return el;
+            const pack = globalThis.game?.packs?.get?.(entry.packId);
+            const doc = await pack?.getDocument?.(parsed.id);
+            embDoc = resolveEmbeddedFromDoc(doc, parsed.embedded);
+            if (!embDoc || !userCanViewArchivedEntry(embDoc, globalThis.game?.user)) return el;
+          } else if (!userCanViewArchivedEntry(entry, globalThis.game?.user)) {
+            return el;
+          }
 
           el.classList.remove("broken");
           el.draggable = true;
           if (typeof el.setAttribute === "function") el.setAttribute("draggable", "true");
           el.dataset.link = "";
-          el.dataset.uuid = target;
+          el.dataset.uuid = resolvedUuid;
+          const targetType = parsed.embedded?.length >= 2 ? parsed.embedded[parsed.embedded.length - 2] : parsed.docType;
           if (parsed.embedded?.length >= 2) {
-            el.dataset.type = parsed.embedded[parsed.embedded.length - 2];
+            el.dataset.type = targetType;
             el.dataset.id = parsed.embedded[parsed.embedded.length - 1];
           } else {
             el.dataset.type = parsed.docType;
@@ -1503,8 +1711,11 @@ export function installAutoUnpackEngine() {
           el.dataset.boundlessArchived = "true";
           if (hash) el.dataset.hash = hash;
 
-          const iconCls = globalThis.CONFIG?.[parsed.docType]?.sidebarIcon || "fa-solid fa-box-archive";
-          const label = name || entry.name || target;
+          const iconCls = globalThis.CONFIG?.[targetType]?.sidebarIcon
+            || globalThis.CONFIG?.[parsed.docType]?.sidebarIcon
+            || "fa-solid fa-box-archive";
+          // Never expose a hidden parent document title when linking an embedded child (JournalEntryPage, Note, Drawing, etc.)
+          const label = name || embDoc?.name || (parsed.embedded?.length ? resolvedUuid : (entry.name || resolvedUuid));
           el.innerHTML = `<i class="${escapeHtml(iconCls)}" inert></i>${escapeHtml(label)}`;
         } catch {}
         return el;
@@ -1524,23 +1735,46 @@ export function installAutoUnpackEngine() {
           const TE = globalThis.foundry.applications.ux.TextEditor.implementation;
           const { label } = match.groups || {};
           const config = TE._parseEmbedConfig?.(match.groups?.config, { relative: options.relativeTo });
-          const parsed = parseWorldArchiveUuid(config?.uuid);
-          if (!parsed) return el;
+          const resolved = resolveWorldArchiveUuid(config?.uuid, options.relativeTo);
+          if (!resolved) return el;
+          const { parsed } = resolved;
 
           if (!_archiveIndexCache.has(parsed.docType)) {
             await refreshArchiveIndexCache(parsed.docType);
           }
           const entry = getArchiveIndexEntry(parsed.docType, parsed.id);
           if (!entry) return el;
+          if (!parsed.embedded?.length && !userCanViewArchivedEntry(entry, globalThis.game?.user)) return el;
 
           const pack = globalThis.game?.packs?.get?.(entry.packId);
-          let doc = await pack?.getDocument?.(parsed.id);
-          if (doc && parsed.embedded?.length === 2 && parsed.embedded[0] === "JournalEntryPage") {
-            doc = doc.pages?.get?.(parsed.embedded[1]) ?? doc;
+          const doc = await pack?.getDocument?.(parsed.id);
+          if (!doc) return el;
+          const packTargetDoc = parsed.embedded?.length ? resolveEmbeddedFromDoc(doc, parsed.embedded) : doc;
+          if (!packTargetDoc || !userCanViewArchivedEntry(packTargetDoc, globalThis.game?.user)) return el;
+
+          // Instantiate detached world-UUID copy so <cite> emits the original world UUID (handled by our click
+          // interceptor), then set <document-embed uuid="..."> to the cached compendium UUID so Foundry's
+          // HTMLDocumentEmbedElement#connectedCallback resolves fromUuid() cleanly and runs onEmbed(), and stamp
+          // data-pack on internal world-UUID links so TextEditor.#onDragContentLink never throws on null.
+          const detached = createDetachedArchivedDoc(parsed.docType, doc, { readOnly: !globalThis.game?.user?.isGM });
+          const rootTarget = detached ?? doc;
+          const targetDoc = parsed.embedded?.length ? resolveEmbeddedFromDoc(rootTarget, parsed.embedded) : rootTarget;
+          if (!targetDoc?.toEmbed) return el;
+          const embed = await targetDoc.toEmbed({ label, ...config }, options);
+          if (!embed) return el;
+          if (packTargetDoc?.uuid && typeof embed.setAttribute === "function") {
+            embed.setAttribute("uuid", packTargetDoc.uuid);
           }
-          if (doc?.toEmbed) {
-            return await doc.toEmbed({ label, ...config }, options);
+          if (typeof embed.querySelectorAll === "function") {
+            for (const a of embed.querySelectorAll("a[data-link][data-uuid]")) {
+              const linkParsed = parseWorldArchiveUuid(a.dataset?.uuid);
+              if (linkParsed && linkParsed.docType === parsed.docType && linkParsed.id === parsed.id) {
+                if (!a.dataset.pack) a.dataset.pack = entry.packId;
+                a.dataset.boundlessArchived = "true";
+              }
+            }
           }
+          return embed;
         } catch {}
         return el;
       },

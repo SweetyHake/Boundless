@@ -16,6 +16,7 @@ import {
   serializeTileDoc
 } from "./spatial-codec.mjs";
 import { registerSceneEmbeddedHandler } from "./scene-embedded-dispatcher.mjs";
+import { registerWrapper } from "./wrapper.mjs";
 
 const LIGHT_STREAM_MIN_SCALE = 0.22;
 const SOUND_STREAM_MIN_SCALE = 0.18;
@@ -407,6 +408,7 @@ class VirtualPlaceableLayerEditor {
     const flagUpdate = {};
     const docs = [];
     const pendingEntries = [];
+    const promoteEntries = [];
 
     for (const u of updates) {
       const id = u._id ?? u.id;
@@ -418,6 +420,15 @@ class VirtualPlaceableLayerEditor {
       delete patch._id;
       delete patch.id;
       const diff = entry.doc.updateSource(patch);
+      if (this.adapter.shouldPromoteToNative?.(entry)) {
+        const nativeObj = typeof entry.doc.toObject === "function"
+          ? entry.doc.toObject()
+          : foundry.utils.deepClone(entry.doc._source ?? {});
+        delete nativeObj._id;
+        flagUpdate[`flags.${MODULE_ID}.${this.adapter.editsFlagKey}.${entry.levelId}.${entry.key}`] = null;
+        promoteEntries.push({ entry, prevSource, nativeObj });
+        continue;
+      }
       const nextState = this.adapter.serializeUpdatedDoc(entry);
       flagUpdate[`flags.${MODULE_ID}.${this.adapter.editsFlagKey}.${entry.levelId}.${entry.key}`] = nextState;
       pendingEntries.push({ entry, prevSource, prevMeta, diff, nextState });
@@ -426,12 +437,31 @@ class VirtualPlaceableLayerEditor {
 
     if (!Object.keys(flagUpdate).length) return docs;
 
+    let createdNative = [];
+    if (promoteEntries.length) {
+      try {
+        createdNative = await scene.createEmbeddedDocuments(
+          this.adapter.docName,
+          promoteEntries.map((p) => p.nativeObj)
+        );
+      } catch (err) {
+        for (const { entry, prevSource } of [...pendingEntries, ...promoteEntries]) {
+          try { entry.doc.updateSource(prevSource); } catch {}
+        }
+        throw err;
+      }
+      if (Array.isArray(createdNative)) docs.push(...createdNative);
+    }
+
     const releaseEcho = this.controller._markLocalEditEcho?.(this.adapter.editsFlagKey);
     try {
       await scene.update(flagUpdate);
     } catch (err) {
-      for (const { entry, prevSource } of pendingEntries) {
+      for (const { entry, prevSource } of [...pendingEntries, ...promoteEntries]) {
         try { entry.doc.updateSource(prevSource); } catch {}
+      }
+      if (createdNative?.length) {
+        try { await scene.deleteEmbeddedDocuments(this.adapter.docName, createdNative.map((d) => d.id)); } catch {}
       }
       throw err;
     } finally {
@@ -439,6 +469,11 @@ class VirtualPlaceableLayerEditor {
     }
 
     const viewedLayer = this.owner._getViewedLayer?.();
+    for (const { entry } of promoteEntries) {
+      this.controller[this.adapter.setEditLocalMethod](entry.levelId, entry.key, null);
+      this.adapter.beforeDestroyEntry?.(this, entry);
+      destroyPlaceableEntry(this.canvasLayer, entry, this.byKey, this.byId, { closeSheet: true });
+    }
     for (const { entry, prevMeta, diff, nextState } of pendingEntries) {
       this.controller[this.adapter.setEditLocalMethod](entry.levelId, entry.key, nextState);
       entry.editsRev = this.editsRev;
@@ -629,8 +664,11 @@ const LIGHT_ADAPTER = {
     syncOpenSheetPreview(sheet, patch);
   },
   capturePreUpdateMeta: (entry) => ({ prevAngle: entry.doc.config?.angle ?? 360 }),
+  shouldPromoteToNative: (entry) => Boolean(entry.doc.config?.negative || entry.doc.vision || (entry.doc.config?.priority ?? 0) > 0),
   serializeUpdatedDoc: (entry) => {
     const s = serializeLightDoc(entry.doc, { defaultElev: entry.doc.elevation ?? 0 });
+    const origGid = entry.doc._mmVirtualLight?.gid;
+    if (origGid && !s.gid) s.gid = origGid;
     s.x = Math.round(s.x);
     s.y = Math.round(s.y);
     return s;
@@ -720,6 +758,8 @@ const SOUND_ADAPTER = {
   },
   serializeUpdatedDoc: (entry) => {
     const s = serializeSoundDoc(entry.doc, { defaultElev: entry.doc.elevation ?? 0 });
+    const origGid = entry.doc._mmVirtualSound?.gid;
+    if (origGid && !s.gid) s.gid = origGid;
     s.x = Math.round(s.x);
     s.y = Math.round(s.y);
     return s;
@@ -856,8 +896,8 @@ const TILE_ADAPTER = {
           entry.placeable.renderFlags.set({ refresh: true });
           entry.placeable.applyRenderFlags();
           entry.placeable._updateQuadtree?.();
-          if (srcChanged && sheet?.rendered && sheet._preview?.rendered && sheet._preview.texture?.src === entry.doc.texture?.src) {
-            sheet._preview.object?.renderFlags?.set?.({ redraw: true });
+          if (srcChanged && sheet?.rendered && sheet._preview?.object && !sheet._preview.object.destroyed && sheet._preview.texture?.src === entry.doc.texture?.src) {
+            sheet._preview.object.renderFlags?.set?.({ redraw: true });
           }
         }
       })().catch(() => {
@@ -869,6 +909,8 @@ const TILE_ADAPTER = {
   capturePreUpdateMeta: (entry) => ({ prevSrc: entry.doc.texture?.src || "" }),
   serializeUpdatedDoc: (entry) => {
     const s = serializeTileDoc(entry.doc, { defaultElev: entry.doc.elevation ?? 0 });
+    const origGid = entry.doc._mmVirtualTile?.gid;
+    if (origGid && !s.gid) s.gid = origGid;
     s.x = Math.round(s.x);
     s.y = Math.round(s.y);
     return s;
@@ -927,8 +969,10 @@ export class VirtualLayerEditors {
 
   get lightsByKey() { return this._light.byKey; }
   get lightsById() { return this._light.byId; }
+  get lightMacroGfx() { return this._light.macroGfx; }
   get soundsByKey() { return this._sound.byKey; }
   get soundsById() { return this._sound.byId; }
+  get soundMacroGfx() { return this._sound.macroGfx; }
   get tilesByKey() { return this._tile.byKey; }
   get tilesById() { return this._tile.byId; }
 
@@ -1037,14 +1081,28 @@ export class VirtualLayerEditors {
     const layerPatches = [];
     const sceneUnregisters = [];
 
+    const wrapTargetByKind = {
+      light: "foundry.canvas.layers.LightingLayer.prototype.get",
+      sound: "foundry.canvas.layers.SoundsLayer.prototype.get",
+      tile: "foundry.canvas.layers.TilesLayer.prototype.get"
+    };
+
     for (const ed of [this._light, this._sound, this._tile]) {
       const layerObj = ed.canvasLayer;
-      if (layerObj && typeof layerObj.get === "function") {
-        const origGet = layerObj.get;
-        const hadOwn = Object.prototype.hasOwnProperty.call(layerObj, "get");
-        const wrappedGet = (id) => (state.active ? ed.byId.get(id)?.placeable : null) || origGet.call(layerObj, id);
-        layerObj.get = wrappedGet;
-        layerPatches.push({ layerObj, origGet, hadOwn, wrappedGet });
+      const targetPath = wrapTargetByKind[ed.adapter.kind];
+      if (layerObj && targetPath) {
+        const handle = registerWrapper(
+          targetPath,
+          function (wrapped, id) {
+            if (state.active && this === layerObj) {
+              const virt = ed.byId.get(id)?.placeable;
+              if (virt) return virt;
+            }
+            return wrapped(id);
+          },
+          { key: `boundless:layerEditorGet:${ed.adapter.kind}`, type: "MIXED" }
+        );
+        if (handle) layerPatches.push(handle);
       }
       sceneUnregisters.push(registerSceneEmbeddedHandler(scene, ed.adapter.docName, {
         onUpdate: async (updates) => {
@@ -1084,12 +1142,7 @@ export class VirtualLayerEditors {
     state.active = false;
     try {
       for (const unreg of sceneUnregisters) unreg?.();
-      for (const p of layerPatches) {
-        if (p.layerObj.get === p.wrappedGet) {
-          if (p.hadOwn) p.layerObj.get = p.origGet;
-          else delete p.layerObj.get;
-        }
-      }
+      for (const h of layerPatches) h?.unregister?.();
     } catch {}
     this._patches = null;
   }

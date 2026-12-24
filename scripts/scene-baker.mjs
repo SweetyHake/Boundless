@@ -1,6 +1,7 @@
 import { MODULE_ID, getLevelBaseElevation, resolveFoundryRoute } from "./utils.mjs";
 import { computeLevelBakedPolys } from "./light-batch.mjs";
 import {
+  computeTileRotatedAABB,
   toPlainEditRecord,
   resolveWallItem,
   encodeWallToSector,
@@ -106,16 +107,31 @@ export function isStaticBackgroundBakeableTile(tile, levelId, {
   }
 
   if (sceneBounds) {
-    const scaleX = Math.abs(Number(tile.texture?.scaleX) || 1);
-    const scaleY = Math.abs(Number(tile.texture?.scaleY) || 1);
-    const halfDiag = Math.hypot(w * scaleX, h * scaleY) * 0.5;
-    const cx = Number(tile.x) || 0;
-    const cy = Number(tile.y) || 0;
+    const scaleX = Number.isFinite(Number(tile.texture?.scaleX)) && Number(tile.texture?.scaleX) !== 0
+      ? Number(tile.texture.scaleX)
+      : 1;
+    const scaleY = Number.isFinite(Number(tile.texture?.scaleY)) && Number(tile.texture?.scaleY) !== 0
+      ? Number(tile.texture.scaleY)
+      : 1;
+    const ax = Number.isFinite(Number(tile.texture?.anchorX)) ? Number(tile.texture.anchorX) : 0.5;
+    const ay = Number.isFinite(Number(tile.texture?.anchorY)) ? Number(tile.texture.anchorY) : 0.5;
+    const aabb = computeTileRotatedAABB({
+      x: Number(tile.x) || 0,
+      y: Number(tile.y) || 0,
+      w,
+      h,
+      anchorX: ax,
+      anchorY: ay,
+      scaleX,
+      scaleY,
+      rot: Number(tile.rotation) || 0
+    });
+    // Reject tiles extending into scene padding outside sceneBounds so sliceAndUploadPyramid never clips/loses them
     if (
-      cx + halfDiag <= sceneBounds.x ||
-      cx - halfDiag >= sceneBounds.x + sceneBounds.w ||
-      cy + halfDiag <= sceneBounds.y ||
-      cy - halfDiag >= sceneBounds.y + sceneBounds.h
+      aabb.minX < sceneBounds.x - 1 ||
+      aabb.maxX > sceneBounds.x + sceneBounds.w + 1 ||
+      aabb.minY < sceneBounds.y - 1 ||
+      aabb.maxY > sceneBounds.y + sceneBounds.h + 1
     ) {
       return false;
     }
@@ -715,17 +731,32 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
   // Guard against direct API re-baking of an already-baked scene (which would overwrite the manifest with empty geometry)
   const sceneHasBoundless = Boolean(sourceScene.flags?.[MODULE_ID]?.enabled || sourceScene.flags?.[MODULE_ID]?.manifestUrl);
   const origMultiLevel = origLevels.length > 1;
+  const origDims = typeof sourceScene.getDimensions === "function" ? sourceScene.getDimensions() : null;
+  const origSceneBounds = origDims
+    ? {
+        x: origDims.sceneX || 0,
+        y: origDims.sceneY || 0,
+        w: origDims.sceneWidth || sourceScene.width || 4000,
+        h: origDims.sceneHeight || sourceScene.height || 4000
+      }
+    : null;
   const allSelectedAlreadyBaked = selectedOrigIndices.every((idx) => {
     const lvl = origLevels[idx];
     const lFlags = lvl?.flags?.[MODULE_ID];
     const hasManifest = Boolean(lFlags?.manifestUrl || (sceneHasBoundless && lFlags?.enabled !== false));
     const fgSrc = typeof lvl?.foreground === "string" ? lvl.foreground : lvl?.foreground?.src;
-    const hasBg = Boolean(lvl?.background?.src && !VIDEO_EXT_RE.test(lvl.background.src));
-    const hasFg = Boolean(fgSrc && !VIDEO_EXT_RE.test(fgSrc));
+    const rawBgSrc = lvl?.background?.src || "";
+    const hasBg = Boolean(rawBgSrc && !isVideoPath(rawBgSrc));
+    const hasFg = Boolean(fgSrc && !isVideoPath(fgSrc));
     const baseElev = getLevelBaseElevation(lvl);
+    const canBakeLevelBgTiles = bakeStaticBgTiles && (!rawBgSrc || (hasBg && clearBackground));
     const hasBgTiles = Boolean(
-      bakeStaticBgTiles &&
-      Array.from(sourceScene.tiles || []).some(t => isStaticBackgroundBakeableTile(t, lvl.id, { baseElev, isMultiLevelScene: origMultiLevel }))
+      canBakeLevelBgTiles &&
+      Array.from(sourceScene.tiles || []).some(t => isStaticBackgroundBakeableTile(t, lvl.id, {
+        baseElev,
+        isMultiLevelScene: origMultiLevel,
+        sceneBounds: origSceneBounds
+      }))
     );
     return hasManifest && !hasBg && !hasFg && !hasBgTiles;
   });
@@ -812,9 +843,13 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
         loadedImg = await loadImageSource(bgSrc, signal, { fallbackW: sceneBounds.w, fallbackH: sceneBounds.h });
       }
 
-      // Collect and load static floor/ground tiles eligible for rasterization into the background pyramid
+      // Collect and load static floor/ground tiles eligible for rasterization into the background pyramid.
+      // Only rasterize floor tiles when the native background is absent or will actually be replaced by the
+      // raster pyramid (`hasRasterBg && clearBackground`); otherwise keep them as virtual tiles so video
+      // backgrounds are never covered and Unbake never skips stitching / loses tiles.
       const loadedBgTiles = [];
-      if (bakeStaticBgTiles) {
+      const canBakeBgTiles = bakeStaticBgTiles && (!bgSrc || (hasRasterBg && clearBackground));
+      if (canBakeBgTiles) {
         const baseElev = getLevelBaseElevation(level);
         const isMultiLevelScene = targetLevels.length > 1;
         const candidateTiles = Array.from(targetScene.tiles || [])
@@ -994,7 +1029,13 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
       if (hasBg) {
         spec.pyramidBaseUrl = bgBaseUrl;
         spec.maxZoomZ = plan.maxZoomZ;
-        if (job.bgSrc) spec.origBackgroundSrc = job.bgSrc;
+        // Only record origBackgroundSrc when no static floor tiles were baked into the pyramid;
+        // otherwise Unbake must stitch the pyramid so baked floor tiles are never permanently lost.
+        if (bakedBgTileIds.size > 0) {
+          spec.bakedBgTilesCount = bakedBgTileIds.size;
+        } else if (job.bgSrc) {
+          spec.origBackgroundSrc = job.bgSrc;
+        }
         const bgTint = normalizeColorCss(level.background?.tint);
         if (bgTint) spec.backgroundTint = bgTint;
         if (Number.isFinite(level.background?.alphaThreshold) && level.background.alphaThreshold !== 0.75) {
@@ -1365,7 +1406,8 @@ export function mergeEditsIntoLevelSpec(spec, {
           doorSound: "",
           threshold: extra?.threshold || null,
           animation: null,
-          gid: extra?.gid || undefined
+          gid: extra?.gid || undefined,
+          flags: extra?.flags || undefined
         });
       }
       for (const d of sec.d || []) {
@@ -2244,7 +2286,7 @@ export async function unbakeSceneFromBoundless(controller, scene, {
         let stitchedBg = false;
         let stitchedFg = false;
         if (!dstLevel.background?.src) {
-          if (spec.origBackgroundSrc && await checkAssetExists(spec.origBackgroundSrc)) {
+          if (!spec.bakedBgTilesCount && spec.origBackgroundSrc && await checkAssetExists(spec.origBackgroundSrc)) {
             lvlPatch["background.src"] = spec.origBackgroundSrc;
             restoredOrigBg = true;
             if (spec.backgroundTint) lvlPatch["background.tint"] = spec.backgroundTint;

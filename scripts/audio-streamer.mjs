@@ -285,7 +285,9 @@ export class MegaAudioStreamer {
             volume: item.volume,
             easing: Boolean(item.easing)
           };
-          if (item.effects) initData.effects = cloneEffects(item.effects);
+          initData.effects = item.effects
+            ? cloneEffects(item.effects)
+            : { base: { type: null, intensity: 5 }, muffled: { type: null, intensity: 5 } };
           existing.initialize(initData);
           if (fxChanged && typeof existing.resetEffects === "function") {
             try { existing.resetEffects(); } catch {}

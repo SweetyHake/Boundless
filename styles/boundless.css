@@ -46,6 +46,13 @@ body.boundless-ui-perf .directory .directory-list .directory-item.scene {
   contain-intrinsic-size: auto 100px;
 }
 
+/* Skip Chromium layout/paint work for off-scroll rows in large dnd5e actor sheets
+   while keeping expanded summaries and Gridventory grid cells untouched. */
+body.boundless-ui-perf .dnd5e2.sheet.actor .items-list:not(.gv-grid):not(.gv-inventory-root) .item.collapsible.collapsed {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 36px;
+}
+
 /* Hidden oldest-message anchor for Boundless Lazy Chat DOM limiter */
 .chat-scroll > .chat-log > li.message[hidden] {
   display: none !important;

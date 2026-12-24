@@ -1468,14 +1468,25 @@ export class TokenImpostorLayer {
       }
     }
 
-    // Strict Foundry v14 tokenVision CPU gate (prevents any leak into explored-only FoW or Invisible enemies!)
+    // Strict Foundry v14 tokenVision CPU gate (prevents any leak into explored-only FoW or Invisible/Stealthed enemies!)
     if (visCtx.tokenVision && !isVisionSource) {
       if (!visCtx.isGM && !owned) {
         if (!visCtx.hasActiveVision) return res;
-        if (isTokenInvisibleSafe(doc)) {
-          // Allow special detection modes (See Invisibility, Truesight, Blindsight, Tremorsense) to reveal via testVisibility
-          const hasSpecialDetection = this._hasSpecialDetectionMode();
-          if (!hasSpecialDetection) return res;
+        const unmounted = !obj || obj.destroyed;
+        const isInvis = isTokenInvisibleSafe(doc);
+        if (isInvis) {
+          // Vanilla DetectionMode#_canDetect only filters INVISIBLE/BURROW when `target instanceof Token`.
+          // For unmounted NPCs (`obj == null`), verify range against actual special detection modes rather
+          // than letting `testVisibility` fall through to 60-120ft basicSight!
+          if (unmounted) {
+            if (!this._passesSpecialDetectionRange(cx, cy, w, h, lid)) return res;
+          } else if (!this._hasSpecialDetectionMode(lid)) {
+            return res;
+          }
+        } else if (unmounted && this._isUnmountedStealthedForVision5e(doc)) {
+          // Under vision-5e, unmounted hidden/stealthed/burrowed NPCs cannot run Token-based detection rules;
+          // keep impostor hidden until mounted or within a special detection mode range.
+          if (!this._passesSpecialDetectionRange(cx, cy, w, h, lid)) return res;
         }
         if (!this._passesVisionCheck(cx, cy, elev, w, h, visCtx.visionBoxes, obj)) return res;
       } else if (visCtx.isGM && visCtx.hasActiveVision && !obj?.controlled) {
@@ -1490,10 +1501,64 @@ export class TokenImpostorLayer {
     return res;
   }
 
-  _hasSpecialDetectionMode() {
+  _isUnmountedStealthedForVision5e(doc) {
+    if (!globalThis.game?.modules?.get?.("vision-5e")?.active) return false;
+    const v5 = doc?._source?.flags?.["vision-5e"] ?? doc?.flags?.["vision-5e"];
+    if (v5 && (v5.hidden || v5.stealthed || v5.burrowed || v5.ethereal)) return true;
+    const isStealthStatus = (st) =>
+      st === "hidden" || st === "hiding" || st === "burrowing" || st === "ethereal" || st === "invisible";
+    if (!doc?.isLazyDelta) {
+      if (typeof doc?.hasStatusEffect === "function") {
+        if (doc.hasStatusEffect("hidden") || doc.hasStatusEffect("hiding") || doc.hasStatusEffect("burrowing") || doc.hasStatusEffect("ethereal") || doc.hasStatusEffect("invisible")) {
+          return true;
+        }
+      }
+      const actorSt = doc?.actor?.statuses;
+      if (actorSt) {
+        for (const st of actorSt) {
+          if (isStealthStatus(st)) return true;
+        }
+      }
+    } else {
+      const baseSt = doc.baseActor?.statuses;
+      if (baseSt) {
+        for (const st of baseSt) {
+          if (isStealthStatus(st)) return true;
+        }
+      }
+    }
+    const effects = doc?._source?.delta?.effects;
+    if (Array.isArray(effects)) {
+      for (let i = 0; i < effects.length; i++) {
+        const eff = effects[i];
+        if (!eff || eff.disabled) continue;
+        const sts = eff.statuses;
+        if (Array.isArray(sts)) {
+          for (let j = 0; j < sts.length; j++) {
+            if (isStealthStatus(sts[j])) return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  _passesSpecialDetectionRange(cx, cy, w, h, levelId = null) {
     const sources = canvas?.effects?.visionSources;
-    if (!sources?.size) return false;
+    if (!sources || (!sources.size && !sources.length)) return false;
+    const dim = canvas?.dimensions;
+    const pxPerFt = (dim && Number(dim.distance) > 0) ? (dim.size / dim.distance) : 20;
+    const pad = Math.max(w || 100, h || 100) * 0.5;
+    const cfgModes = globalThis.CONFIG?.Canvas?.detectionModes;
     for (const vs of sources) {
+      if (!vs?.active) continue;
+      if (levelId) {
+        const vsLid = (typeof vs.level === "string" ? vs.level : vs.level?.id)
+          ?? vs.data?.level
+          ?? vs.object?.document?._source?.level
+          ?? vs.object?.document?.level;
+        if (vsLid && vsLid !== levelId) continue;
+      }
       const modes = vs?.object?.document?.detectionModes;
       if (!modes) continue;
       const entries = Array.isArray(modes) ? modes : Object.entries(modes);
@@ -1502,7 +1567,44 @@ export class TokenImpostorLayer {
         const id = Array.isArray(entry) ? entry[0] : entry?.id;
         const m = Array.isArray(entry) ? entry[1] : entry;
         if (!m?.enabled) continue;
-        if (id && id !== "basicSight" && id !== "lightPerception" && (m.range === null || m.range === Infinity || Number(m.range) > 0)) {
+        if (!id || id === "basicSight" || id === "lightPerception" || id === "hearing") continue;
+        if (cfgModes?.[id]?.imprecise === true) continue;
+        if (m.range === null || m.range === Infinity) return true;
+        const rangeFt = Number(m.range);
+        if (!(rangeFt > 0)) continue;
+        const rangePx = rangeFt * pxPerFt + pad;
+        const dx = cx - (vs.x ?? 0);
+        const dy = cy - (vs.y ?? 0);
+        if ((dx * dx + dy * dy) <= rangePx * rangePx) return true;
+      }
+    }
+    return false;
+  }
+
+  _hasSpecialDetectionMode(levelId = null) {
+    const sources = canvas?.effects?.visionSources;
+    if (!sources || (!sources.size && !sources.length)) return false;
+    const cfgModes = globalThis.CONFIG?.Canvas?.detectionModes;
+    for (const vs of sources) {
+      if (!vs?.active) continue;
+      if (levelId) {
+        const vsLid = (typeof vs.level === "string" ? vs.level : vs.level?.id)
+          ?? vs.data?.level
+          ?? vs.object?.document?._source?.level
+          ?? vs.object?.document?.level;
+        if (vsLid && vsLid !== levelId) continue;
+      }
+      const modes = vs?.object?.document?.detectionModes;
+      if (!modes) continue;
+      const entries = Array.isArray(modes) ? modes : Object.entries(modes);
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        const id = Array.isArray(entry) ? entry[0] : entry?.id;
+        const m = Array.isArray(entry) ? entry[1] : entry;
+        if (!m?.enabled) continue;
+        if (!id || id === "basicSight" || id === "lightPerception" || id === "hearing") continue;
+        if (cfgModes?.[id]?.imprecise === true) continue;
+        if (m.range === null || m.range === Infinity || Number(m.range) > 0) {
           return true;
         }
       }

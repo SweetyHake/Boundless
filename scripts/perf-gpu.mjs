@@ -1018,15 +1018,21 @@ function attachTokenUiBatcher() {
       if (!tok || tok.destroyed || !tok.visible || !tok.renderable || tok.worldAlpha <= 0) continue;
 
       let hasCustom = false;
-      let hasCustomUnderlay = false;
+      let hasCustomOrderSensitive = false;
       const tKids = tok.children;
       if (tKids.length > 0) {
+        const barsIdx = tok.bars ? tKids.indexOf(tok.bars) : -1;
+        const borderZ = tok.border?.zIndex ?? 0;
         for (let j = 0; j < tKids.length; j++) {
           const c = tKids[j];
           if (!c || c.destroyed || !c.visible || !c.renderable || c.worldAlpha <= 0) continue;
           if (!isStandardTokenChild(tok, c)) {
             hasCustom = true;
-            if ((c.zIndex ?? 0) < 0) { hasCustomUnderlay = true; break; }
+            const cz = c.zIndex ?? 0;
+            if (cz < 0 || cz > borderZ || (barsIdx >= 0 && j < barsIdx)) {
+              hasCustomOrderSensitive = true;
+              break;
+            }
           }
         }
       }
@@ -1057,7 +1063,7 @@ function attachTokenUiBatcher() {
         !tok.bars ||
         tok.detectionFilter != null ||
         (tok._detectionLevel !== undefined && tok._detectionLevel < 2) ||
-        hasCustomUnderlay
+        hasCustomOrderSensitive
       ) {
         if (batchTokens.length > 0) {
           renderBatchedTokenPasses(renderer, batchTokens, passMask);
@@ -1066,10 +1072,11 @@ function attachTokenUiBatcher() {
         }
         tok.render(renderer);
       } else {
-        // Preserve vanilla Z-isolation of Token#voidMesh (ERASE): if an upper token with an active
-        // voidMesh overlaps any earlier token in the current batch, flush the earlier batch first
-        // so the upper token's voidMesh erases the lower token's bars/effects/nameplate.
-        if (batchTokens.length > 0 && isChildRenderable(tok.voidMesh)) {
+        // Preserve vanilla Z-isolation of Token#voidMesh (ERASE) in both directions:
+        // flush the current batch if either the incoming token OR an earlier token in the batch
+        // has a renderable voidMesh and their expanded bounds overlap.
+        const tokHasVoid = isChildRenderable(tok.voidMesh);
+        if (batchTokens.length > 0 && (tokHasVoid || (passMask & TP_VOID) !== 0)) {
           const tx = tok.x ?? tok.document?.x ?? 0;
           const ty = tok.y ?? tok.document?.y ?? 0;
           const tw = tok.w || 100;
@@ -1088,11 +1095,18 @@ function attachTokenUiBatcher() {
           let overlapsBatch = false;
           for (let bIdx = 0; bIdx < batchTokens.length; bIdx++) {
             const prev = batchTokens[bIdx];
+            if (!tokHasVoid && !isChildRenderable(prev.voidMesh)) continue;
             const px = prev.x ?? prev.document?.x ?? 0;
             const py = prev.y ?? prev.document?.y ?? 0;
             const pw = prev.w || 100;
             const ph = prev.h || 100;
-            const pPad = Math.max(pw, ph) * 0.45;
+            const pScale = !tokHasVoid ? Math.max(
+              1,
+              Math.abs(Number(prev.document?.texture?.scaleX) || 1),
+              Math.abs(Number(prev.document?.texture?.scaleY) || 1),
+              prev.document?.ring?.enabled ? (Number(prev.document?.ring?.subject?.scale) || 1) : 1
+            ) : 1;
+            const pPad = Math.max(pw, ph) * (tokHasVoid ? 0.45 : Math.max(0.6, (pScale - 0.5) * 0.75));
             if (ax0 < px + pw + pPad && ax1 > px - pPad && ay0 < py + ph + pPad && ay1 > py - pPad) {
               overlapsBatch = true;
               break;
@@ -1757,6 +1771,8 @@ export function hasVisibleTokenVoidMesh(tokens = globalThis.canvas?.tokens?.plac
   if (tokens === globalThis.canvas?.tokens?.placeables) {
     const previews = globalThis.canvas?.tokens?.preview?.children;
     if (checkList(previews)) return true;
+    const configPreviews = globalThis.canvas?.tokens?._configPreview?.children;
+    if (checkList(configPreviews)) return true;
   }
   return false;
 }
@@ -1794,6 +1810,131 @@ export function patchInterfaceVoidFilter() {
 
 export function _resetInterfaceVoidPatchForTests() {
   _interfaceVoidPatched = false;
+  _emptyEffectPassesPatched = false;
+}
+
+let _emptyEffectPassesPatched = false;
+
+export function canBypassEmptyBgLighting(lighting) {
+  if (!lighting || lighting.destroyed || !lighting.visible || !lighting.renderable) return false;
+  const kids = lighting.children;
+  if (kids?.length) {
+    for (let i = 0; i < kids.length; i++) {
+      const c = kids[i];
+      if (c && !c.destroyed && c.visible && c.renderable && c.alpha > 0) return false;
+    }
+  }
+  const filters = lighting.filters;
+  if (!filters || filters.length !== 1) return false;
+  const f = filters[0];
+  if (!f || !f.enabled || (lighting.filter && f !== lighting.filter)) return false;
+  return (f.uniforms?.contrast ?? 0) === 0;
+}
+
+export function canBypassEmptyColoration(coloration) {
+  if (!coloration || coloration.destroyed || !coloration.visible || !coloration.renderable) return false;
+  const kids = coloration.children;
+  if (kids?.length) {
+    for (let i = 0; i < kids.length; i++) {
+      const c = kids[i];
+      if (!c || c.destroyed || !c.visible || !c.renderable || c.alpha <= 0) continue;
+      // CanvasColorationEffects keeps a single `#background` LegacyGraphics with zIndex === -Infinity
+      if (c.zIndex === -Infinity) continue;
+      return false;
+    }
+  }
+  const filters = coloration.filters;
+  if (!filters || filters.length !== 1) return false;
+  const f = filters[0];
+  if (!f || !f.enabled || (coloration.filter && f !== coloration.filter)) return false;
+  if ((f.uniforms?.contrast ?? 0) !== 0) return false;
+  const rc = f.uniforms?.replacementColor;
+  if (rc && (rc[0] !== 0 || rc[1] !== 0 || rc[2] !== 0)) return false;
+  return true;
+}
+
+export function canBypassEmptyWeather(weather) {
+  if (!weather || weather.destroyed || !weather.visible || !weather.renderable) return false;
+  if (weather.effects?.size > 0) return false;
+  if (weather.weatherEffects?.children?.length > 0) return false;
+  if (weather.filters?.some?.(f => f?.enabled)) return false;
+  const kids = weather.children;
+  if (kids?.length) {
+    for (let i = 0; i < kids.length; i++) {
+      const c = kids[i];
+      if (!c || c === weather.weatherEffects || c === weather.suppression || c.destroyed) continue;
+      if (!c.visible || !c.renderable) continue;
+      // Only skip provably empty plain containers; never hide leaf PIXI objects (Sprite, Mesh, Graphics, QuadMesh)
+      const isLeafOrNonEmpty = !Array.isArray(c.children) || c.children.length > 0 || Boolean(c.isSprite || c.geometry || c._geometry || c.texture);
+      if (isLeafOrNonEmpty) return false;
+    }
+  }
+  return true;
+}
+
+export function patchEmptyEffectPassesBypass() {
+  if (_emptyEffectPassesPatched) return true;
+  let patched = 0;
+  if (typeof globalThis.foundry?.canvas?.layers?.CanvasBackgroundAlterationEffects?.prototype?.render === "function") {
+    const h = wrapPathMethod(
+      "foundry.canvas.layers.CanvasBackgroundAlterationEffects.prototype.render",
+      function (wrapped, renderer) {
+        if (!PERF_CONFIG.perfEnabled || globalThis.Boundless?.active || globalThis.Boundless?._mounting) {
+          return wrapped(renderer);
+        }
+        const lighting = this.lighting;
+        if (canBypassEmptyBgLighting(lighting)) {
+          lighting.visible = false;
+          try {
+            return wrapped(renderer);
+          } finally {
+            lighting.visible = true;
+          }
+        }
+        return wrapped(renderer);
+      },
+      { type: "WRAPPER", key: "gpu:emptyBgLightingBypass", perfMode: "FAST" }
+    );
+    if (h) patched++;
+  }
+  if (typeof globalThis.foundry?.canvas?.layers?.CanvasColorationEffects?.prototype?.render === "function") {
+    const h = wrapPathMethod(
+      "foundry.canvas.layers.CanvasColorationEffects.prototype.render",
+      function (wrapped, renderer) {
+        if (
+          PERF_CONFIG.perfEnabled &&
+          !globalThis.Boundless?.active &&
+          !globalThis.Boundless?._mounting &&
+          canBypassEmptyColoration(this)
+        ) {
+          return;
+        }
+        return wrapped(renderer);
+      },
+      { type: "MIXED", key: "gpu:emptyColorationBypass", perfMode: "FAST" }
+    );
+    if (h) patched++;
+  }
+  if (typeof globalThis.foundry?.canvas?.layers?.WeatherEffects?.prototype?.render === "function") {
+    const h = wrapPathMethod(
+      "foundry.canvas.layers.WeatherEffects.prototype.render",
+      function (wrapped, renderer) {
+        if (
+          PERF_CONFIG.perfEnabled &&
+          !globalThis.Boundless?.active &&
+          !globalThis.Boundless?._mounting &&
+          canBypassEmptyWeather(this)
+        ) {
+          return;
+        }
+        return wrapped(renderer);
+      },
+      { type: "MIXED", key: "gpu:emptyWeatherBypass", perfMode: "FAST" }
+    );
+    if (h) patched++;
+  }
+  if (patched > 0) _emptyEffectPassesPatched = true;
+  return patched > 0;
 }
 
 function syncHiDpiStageFilters(mode) {
@@ -1817,6 +1958,7 @@ function syncHiDpiStageFilters(mode) {
       (c.tokens?.placeables?.length || 0) > 0
       || (c.tokens?.objects?.children?.length || 0) > 0
       || (c.tokens?.preview?.children?.length || 0) > 0
+      || (c.tokens?._configPreview?.children?.length || 0) > 0
       || (c.scene?.tokens?.size || 0) > 0
     );
     const disableVoid = Boolean(PERF_CONFIG.perfEnabled && mode !== "full" && !hasTokens);
@@ -1875,6 +2017,10 @@ function isExternalVideoPoolActive() {
   return Boolean(globalThis.game?.modules?.get?.("burn-video-tokens")?.active);
 }
 
+function isMultipleRingsActive() {
+  return Boolean(globalThis.game?.modules?.get?.("multiple-rings")?.active);
+}
+
 function getCachedTextureVideoSource(src) {
   if (!src) return null;
   const getter = globalThis.foundry?.canvas?.getTexture ?? globalThis.getTexture;
@@ -1886,15 +2032,74 @@ function getCachedTextureVideoSource(src) {
   }
 }
 
+function normalizeVideoPathForMatch(raw) {
+  if (typeof raw !== "string" || !raw) return "";
+  let s = raw.trim().split(/[?#]/)[0];
+  try {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = new URL(s).pathname;
+  } catch {}
+  try { s = decodeURIComponent(s); } catch {}
+  return s.replace(/^\/+/, "");
+}
+
+function isVideoSourceUsedByMultipleRings(source) {
+  if (!source || !isMultipleRingsActive()) return false;
+  const sourcePaths = [];
+  for (const candidate of [source.getAttribute?.("src"), source.currentSrc, source.src]) {
+    const norm = normalizeVideoPathForMatch(candidate);
+    if (norm && !sourcePaths.includes(norm)) sourcePaths.push(norm);
+  }
+  const matchesSrc = (p) => {
+    if (!p || typeof p !== "string") return false;
+    if (getCachedTextureVideoSource(p) === source) return true;
+    if (!sourcePaths.length) return false;
+    const norm = normalizeVideoPathForMatch(p);
+    if (!norm) return false;
+    for (let i = 0; i < sourcePaths.length; i++) {
+      if (sourcePaths[i] === norm) return true;
+    }
+    return false;
+  };
+  const checkDoc = (doc) => {
+    if (!doc || !doc.ring?.enabled) return false;
+    const mrSrc = doc.flags?.["multiple-rings"]?.subjectVideo ?? doc._source?.flags?.["multiple-rings"]?.subjectVideo;
+    if (matchesSrc(mrSrc)) return true;
+    if (matchesSrc(doc.ring?.subject?.texture)) return true;
+    if (matchesSrc(doc.texture?.src)) return true;
+    return false;
+  };
+  for (const tok of _videoPoolDrawingTokens) {
+    if (checkDoc(tok?.document)) return true;
+  }
+  const placeables = globalThis.canvas?.tokens?.placeables;
+  if (placeables?.length) {
+    for (let i = 0; i < placeables.length; i++) {
+      if (checkDoc(placeables[i]?.document)) return true;
+    }
+  }
+  const sceneTokens = globalThis.canvas?.scene?.tokens;
+  if (sceneTokens && typeof sceneTokens[Symbol.iterator] === "function") {
+    for (const doc of sceneTokens) {
+      if (checkDoc(doc)) return true;
+    }
+  }
+  return false;
+}
+
 function findDrawingTokenForVideoSource(source) {
   if (!source) return null;
+  // multiple-rings clones ring subject videos asynchronously and destroys the `<video>` element
+  // directly in `releaseVideoTexture`; never hand out a shared pool BaseTexture for any source used by a ring token.
+  const mrActive = isMultipleRingsActive();
+  if (mrActive && isVideoSourceUsedByMultipleRings(source)) return null;
   for (const tile of _videoPoolDrawingTiles) {
     if (getCachedTextureVideoSource(tile?.document?.texture?.src) === source) return null;
   }
   for (const tok of _videoPoolDrawingTokens) {
     if (!tok || tok.destroyed || tok.isPreview || tok._original) continue;
+    if (mrActive && tok.document?.ring?.enabled) continue;
     const src = tok.document?.texture?.src;
-    const ringSrc = tok.document?.ring?.enabled ? tok.document?.ring?.subject?.texture : null;
+    const ringSrc = (!mrActive && tok.document?.ring?.enabled) ? tok.document?.ring?.subject?.texture : null;
     if (getCachedTextureVideoSource(src) === source || (ringSrc && getCachedTextureVideoSource(ringSrc) === source)) {
       return tok;
     }
@@ -1930,6 +2135,8 @@ function countLivePoolHolders(entry) {
 }
 
 function destroyPoolEntry(entry) {
+  if (!entry) return;
+  entry.destroyed = true;
   _videoPoolEntries.delete(entry);
   if (entry.video) {
     _videoPoolByElement.delete(entry.video);
@@ -2075,6 +2282,21 @@ export async function acquireSharedVideoTexture(source, token, createCopy) {
           const base = tex?.baseTexture;
           if (!base || base.destroyed) throw new Error("Empty BaseTexture from cloneTexture");
           const vid = base.resource?.source;
+          // If the pool entry was torn down (e.g. scene switch) while `createCopy()` was in flight,
+          // dispose the freshly created video & BaseTexture immediately so they never leak.
+          if (entry.destroyed) {
+            if (vid) {
+              try {
+                vid.pause?.();
+                vid.src = "";
+                vid.load?.();
+              } catch {}
+            }
+            try { tex.destroy?.(true); } catch {
+              try { base.destroy?.(); } catch {}
+            }
+            return;
+          }
           entry.base = base;
           entry.video = vid ?? null;
           if (vid) {
@@ -2098,6 +2320,10 @@ export async function acquireSharedVideoTexture(source, token, createCopy) {
       })();
     }
     await entry.loading;
+    if (entry.destroyed || !entry.base || entry.base.destroyed) {
+      if (token?.destroyed) throw ABORT_DESTROYED_VIDEO_TOKEN;
+      return createCopy();
+    }
     if (reused) perfStats.videoPoolSharedHits++;
     const TexCtor = globalThis.PIXI?.Texture;
     return TexCtor ? new TexCtor(entry.base) : { baseTexture: entry.base };
@@ -2105,6 +2331,8 @@ export async function acquireSharedVideoTexture(source, token, createCopy) {
     entry.waiting = Math.max(0, entry.waiting - 1);
   }
 }
+
+const ABORT_DESTROYED_VIDEO_TOKEN = Symbol("blDestroyedVideoToken");
 
 export function patchSharedVideoTokenPool() {
   if (_videoPoolPatched) return true;
@@ -2118,6 +2346,9 @@ export function patchSharedVideoTokenPool() {
       _videoPoolDrawingTokens.add(this);
       try {
         return await wrapped(...args);
+      } catch (err) {
+        if (err === ABORT_DESTROYED_VIDEO_TOKEN && this.destroyed) return;
+        throw err;
       } finally {
         _videoPoolDrawingTokens.delete(this);
         if (this.destroyed) scheduleSharedVideoPoolPrune(200);
@@ -2181,6 +2412,27 @@ export function patchSharedVideoTokenPool() {
     },
     { type: "MIXED", key: "gpu:videoPoolPlay", perfMode: "FAST" }
   );
+  if (typeof globalThis.foundry?.helpers?.media?.VideoHelper?.prototype?.stop === "function") {
+    wrapPathMethod(
+      "foundry.helpers.media.VideoHelper.prototype.stop",
+      function (wrapped, video, ...args) {
+        const entry = video ? _videoPoolByElement.get(video) : null;
+        if (
+          entry &&
+          !entry.destroyed &&
+          PERF_CONFIG.perfEnabled &&
+          PERF_CONFIG.perfVideoCulling &&
+          !isExternalVideoPoolActive() &&
+          countLivePoolHolders(entry) > 1
+        ) {
+          scheduleSharedVideoPoolPrune();
+          return;
+        }
+        return wrapped(video, ...args);
+      },
+      { type: "MIXED", key: "gpu:videoPoolStop", perfMode: "FAST" }
+    );
+  }
   if (okTok && okClone) {
     _videoPoolPatched = true;
     return true;
@@ -2423,13 +2675,22 @@ function flushDeferredVideoUpdates() {
   _videoBudgetUsed = 0;
   const batch = Array.from(_deferredVideoUpdates);
   _deferredVideoUpdates.clear();
+  let processed = 0;
   for (let i = 0; i < batch.length; i++) {
     const res = batch[i];
     if (!res || res.destroyed) continue;
     const src = res.source;
     if (!src || src.paused || src.ended) continue;
+    if (processed > 0 && (performance.now() - now) >= 4.0) {
+      for (let j = i; j < batch.length; j++) {
+        if (batch[j] && !batch[j].destroyed) _deferredVideoUpdates.add(batch[j]);
+      }
+      scheduleDeferredVideoFlush();
+      break;
+    }
     try {
       res.update?.();
+      processed++;
     } catch {}
   }
 }
@@ -2664,6 +2925,7 @@ export function patchVideoCanPlayStagger() {
       !this ||
       this.destroyed ||
       globalThis.document?.hidden ||
+      globalThis.canvas?.loading ||
       typeof globalThis.requestAnimationFrame !== "function" ||
       isProtectedSceneVideo(this.source)
     ) {
@@ -2893,7 +3155,11 @@ export function syncVideoTextureCulling(viewportOverride = undefined) {
   };
 
   visitPlaceables(c.tokens?.placeables, true);
+  visitPlaceables(c.tokens?.preview?.children, true);
+  visitPlaceables(c.tokens?._configPreview?.children, true);
   visitPlaceables(c.tiles?.placeables, false);
+  visitPlaceables(c.tiles?.preview?.children, false);
+  visitPlaceables(c.tiles?._configPreview?.children, false);
 
   // Enforce concurrent active video-token budget so distant/dense scenes do not saturate the HW video decoder
   const tokenCandidates = [];
@@ -3017,6 +3283,11 @@ export function installGpuPerfEngine() {
   if (!_videoVisibilityBound && typeof globalThis.document?.addEventListener === "function") {
     _videoVisibilityBound = true;
     globalThis.document.addEventListener("visibilitychange", () => {
+      // rAF pauses on background tabs; flush queued video canplay callbacks so TextureLoader
+      // does not hit its stall timeout while the user is switched to another tab.
+      if (globalThis.document?.hidden && _deferredCanPlayQueue.length > 0) {
+        clearDeferredCanPlayQueue();
+      }
       syncVideoTextureCulling();
     });
   }
@@ -3040,6 +3311,7 @@ export function installGpuPerfEngine() {
       patchDnd5eMapLocationIcons();
       patchDnd5eHpBars();
       patchInterfaceVoidFilter();
+      patchEmptyEffectPassesBypass();
       attachTokenUiBatcher();
       attachWallsBatcher();
       applyLightingRenderScale(true);
@@ -3155,6 +3427,14 @@ export function refreshGpuPerfSettings() {
     for (const s of sounds) {
       if (s.controlIcon && !s.controlIcon.destroyed) {
         try { s.controlIcon._refresh?.(); } catch {}
+      }
+    }
+  }
+  const lights = globalThis.canvas?.lighting?.placeables;
+  if (lights?.length) {
+    for (const l of lights) {
+      if (l.controlIcon && !l.controlIcon.destroyed) {
+        try { l.controlIcon._refresh?.(); } catch {}
       }
     }
   }

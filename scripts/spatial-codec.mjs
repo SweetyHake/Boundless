@@ -182,7 +182,6 @@ export function resolveWallItem(sk, kind, idx, raw, wallEditsObj, doorStatesObj,
     ? (raw?.[6] && typeof raw[6] === "object" ? raw[6] : null)
     : (raw?.[9] && typeof raw[9] === "object" ? raw[9] : null);
   const rawGid = rawExtra?.gid || undefined;
-  const rawFlags = rawExtra?.flags || undefined;
   let seg = null;
   if (wallEditsObj && Object.prototype.hasOwnProperty.call(wallEditsObj, wKey)) {
     const ov = wallEditsObj[wKey];
@@ -200,7 +199,7 @@ export function resolveWallItem(sk, kind, idx, raw, wallEditsObj, doorStatesObj,
       threshold: ov.threshold || null,
       animation: (ov.animation?.type && ov.animation?.texture) ? ov.animation : null,
       gid: ov.gid || rawGid,
-      flags: ov.flags || rawFlags
+      flags: ov.flags || undefined
     };
   } else if (kind === "d") {
     const [x1, y1, x2, y2, door, ds, extra] = raw;
@@ -399,7 +398,7 @@ export function resolveLightItem(sk, idx, raw, lightEditsObj, defaultElev) {
       contrast: Number.isFinite(ov.contrast) ? ov.contrast : 0,
       saturation: Number.isFinite(ov.saturation) ? ov.saturation : 0,
       gid: ov.gid || rawEx?.gid || undefined,
-      flags: ov.flags || rawEx?.flags || undefined
+      flags: ov.flags || undefined
     };
   }
   const [x, y, dim, bright, color, alpha, anim, customElev, extra] = raw;
@@ -560,9 +559,9 @@ export function resolveSoundItem(sk, idx, raw, soundEditsObj, defaultElev) {
       darkMax: ov.darkMax ?? 1,
       elevation: Number.isFinite(ov.elevation) ? ov.elevation : defaultElev,
       hidden: Boolean(ov.hidden),
-      effects: ov.effects || rawEx?.effects || undefined,
+      effects: ov.effects || undefined,
       gid: ov.gid || rawEx?.gid || undefined,
-      flags: ov.flags || rawEx?.flags || undefined
+      flags: ov.flags || undefined
     };
   }
   const [x, y, radius, path, volume, walls, easing, darkMin, darkMax, customElev, extra] = raw;
@@ -624,7 +623,11 @@ export function virtualSoundToDocData(item, levelId, { includeDefaults = false }
     levels: [levelId]
   };
   if (includeDefaults || item.repeat === false) data.repeat = item.repeat !== false;
-  if (item.effects && Object.keys(item.effects).length) data.effects = item.effects;
+  if (item.effects && Object.keys(item.effects).length) {
+    data.effects = item.effects;
+  } else if (includeDefaults) {
+    data.effects = { base: { type: null, intensity: 5 }, muffled: { type: null, intensity: 5 } };
+  }
   if (item.flags && Object.keys(item.flags).length) data.flags = item.flags;
   return data;
 }
@@ -675,7 +678,7 @@ export function resolveTileItem(tid, raw, tileEditsObj, defaultElev) {
     if (ov === null) return null;
     const preserved = {};
     if (raw && typeof raw === "object") {
-      for (const k of ["minZ", "maxZ", "sortLayer", "hoverFade", "surfaceMode", "walkable", "gid", "flags"]) {
+      for (const k of ["minZ", "maxZ", "sortLayer", "hoverFade", "surfaceMode", "walkable", "gid"]) {
         if (raw[k] !== undefined) preserved[k] = raw[k];
       }
     }

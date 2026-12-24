@@ -122,6 +122,7 @@ export const perfStats = {
   sweepSkipped: 0,
   lightSourcesRefreshSkipped: 0,
   fastSweepEdgesRuns: 0,
+  actorItemsPrepSkipped: 0,
   visionWorkerSyncs: 0,
   visionWorkerDispatched: 0,
   visionWorkerHits: 0,
@@ -152,6 +153,7 @@ export const perfStats = {
   controlVisionCoalesced: 0,
   inactiveTokenResetsSkipped: 0,
   actorDeltaPreparesSkipped: 0,
+  dragCloneDeltaReused: 0,
 
   // UI & Sheets & Chat & Uploads
   sheetRendersMerged: 0,

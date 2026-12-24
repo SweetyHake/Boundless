@@ -504,7 +504,7 @@ export async function benchmarkCurrentScene(opts = {}) {
 
     // M9: TextEditor.enrichHTML (40x)
     {
-      const sample = `<p>Benchmark [[/r 2d6 + 4]] and @UUID[Scene.${scene.id}]{${scene.name}} with repeated journal markup.</p>`;
+      const sample = `<p>Benchmark @UUID[Scene.${scene.id}]{${scene.name}} with repeated journal markup and styled paragraphs.</p>`;
       const { off, on } = await runABBA(async (warmup) => {
         const n = warmup ? 3 : 40;
         const t0 = performance.now();

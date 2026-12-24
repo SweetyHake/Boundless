@@ -42,6 +42,8 @@ export const editsMethods = {
     if (levelMap && levelMap.has(wKey)) {
       const ov = levelMap.get(wKey);
       if (ov === null) return null;
+      const rawExtra = kind === "d" ? raw?.[6] : raw?.[9];
+      const gid = ov.gid || rawExtra?.gid;
       return {
         kind,
         levelId,
@@ -59,7 +61,7 @@ export const editsMethods = {
         doorSound: ov.doorSound || "",
         threshold: ov.threshold || null,
         animation: (ov.animation?.type && ov.animation?.texture) ? ov.animation : null,
-        ...(ov.gid ? { gid: ov.gid } : {}),
+        ...(gid ? { gid } : {}),
         ...(ov.flags ? { flags: ov.flags } : {})
       };
     }
@@ -209,6 +211,8 @@ export const editsMethods = {
     if (levelMap && levelMap.has(lKey)) {
       const ov = levelMap.get(lKey);
       if (ov === null) return null;
+      const rawEx = (raw?.[8] && typeof raw[8] === "object") ? raw[8] : null;
+      const gid = ov.gid || rawEx?.gid;
       return {
         levelId, sk, idx, lKey,
         x: ov.x, y: ov.y,
@@ -226,7 +230,7 @@ export const editsMethods = {
         shadows: Number.isFinite(Number(ov.shadows)) ? Number(ov.shadows) : 0,
         contrast: Number.isFinite(Number(ov.contrast)) ? Number(ov.contrast) : 0,
         saturation: Number.isFinite(Number(ov.saturation)) ? Number(ov.saturation) : 0,
-        ...(ov.gid ? { gid: ov.gid } : {}),
+        ...(gid ? { gid } : {}),
         ...(ov.flags ? { flags: ov.flags } : {}),
         ...extractLightStyle(ov)
       };
@@ -293,6 +297,8 @@ export const editsMethods = {
     if (levelMap && levelMap.has(sKey)) {
       const ov = levelMap.get(sKey);
       if (ov === null) return null;
+      const rawEx = (raw?.[10] && typeof raw[10] === "object") ? raw[10] : null;
+      const gid = ov.gid || rawEx?.gid;
       return {
         levelId, sk, idx, sKey,
         x: ov.x, y: ov.y, radius: ov.radius ?? 20, path: ov.path || "",
@@ -302,7 +308,7 @@ export const editsMethods = {
         darkMin: ov.darkMin ?? 0, darkMax: ov.darkMax ?? 1,
         elevation: Number.isFinite(ov.elevation) ? ov.elevation : defaultElev,
         hidden: Boolean(ov.hidden),
-        ...(ov.gid ? { gid: ov.gid } : {}),
+        ...(gid ? { gid } : {}),
         ...(ov.flags ? { flags: ov.flags } : {})
       };
     }
@@ -362,7 +368,7 @@ export const editsMethods = {
       if (ov !== null) {
         const preserved = {};
         if (raw && typeof raw === "object") {
-          for (const k of ["minZ", "maxZ", "sortLayer", "hoverFade", "surfaceMode", "walkable", "gid", "flags"]) {
+          for (const k of ["minZ", "maxZ", "sortLayer", "hoverFade", "surfaceMode", "walkable", "gid"]) {
             if (raw[k] !== undefined) preserved[k] = raw[k];
           }
         }

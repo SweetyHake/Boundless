@@ -30,10 +30,6 @@ export function computeSmartSelectAllPlan({
   largeSceneThreshold = LARGE_SCENE_THRESHOLD,
   doublePressWindowMs = DOUBLE_PRESS_WINDOW_MS
 } = {}) {
-  if (!isBoundless && totalOnLevel <= largeSceneThreshold) {
-    return { action: "native", nextState: null };
-  }
-
   const isRepeat = Boolean(
     lastState &&
     lastState.layerName === layerName &&
@@ -42,7 +38,11 @@ export function computeSmartSelectAllPlan({
   );
 
   if (isRepeat) {
-    return { action: "level", nextState: null };
+    return { action: "level", nextState: null, gmUnfiltered: Boolean(lastState.gmUnfiltered) };
+  }
+
+  if (!isBoundless && totalOnLevel <= largeSceneThreshold) {
+    return { action: "native", nextState: null };
   }
 
   if (inViewCount === 0 && totalOnLevel > 0) {
@@ -233,6 +233,7 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
   }
 
   const runBulkOnTokenLayer = (layer, fn) => {
+    const prevControlledCount = _bulkSelectDepth === 0 ? (layer?.controlled?.length || 0) : -1;
     _bulkSelectDepth++;
     try {
       return fn();
@@ -245,13 +246,16 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
         _bulkPerceptionFlags = null;
 
         if (visionDirty && globalThis.canvas?.ready) {
+          const nextControlledCount = layer?.controlled?.length || 0;
+          const stayedNonZero = prevControlledCount > 0 && nextControlledCount > 0;
           const placeables = layer?.placeables;
           const reinitTargets = new Set();
           for (const t of _bulkSuppressedTokens) {
             if (t && !t.destroyed) reinitTargets.add(t);
           }
           _bulkSuppressedTokens.clear();
-          if (Array.isArray(placeables)) {
+          // Only when transitioning 0 <-> N controlled tokens can non-selected owned vision tokens flip `_isVisionSource()`
+          if (!stayedNonZero && Array.isArray(placeables)) {
             for (let i = 0; i < placeables.length; i++) {
               const t = placeables[i];
               if (!t || t.destroyed) continue;
@@ -420,7 +424,10 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
 
   let lastSelectAllState = null;
   if (typeof globalThis.Hooks?.on === "function") {
-    globalThis.Hooks.on("canvasTearDown", () => { lastSelectAllState = null; });
+    globalThis.Hooks.on("canvasTearDown", () => {
+      lastSelectAllState = null;
+      _bulkSuppressedTokens.clear();
+    });
   }
   if (PlaceablesLayerCls?.prototype?._onSelectAllKey) {
     registerWrapper(
@@ -533,6 +540,7 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
 
       // Standard placeable layers (drawings, notes, templates, regions, or dense standard scenes > 80 objects)
       if (vp) {
+        const hadControlledBefore = (this.controlled?.length || 0) > 0;
         const allControllable = Array.from(this.controllableObjects());
         const rect = new PIXI.Rectangle(vp.x0, vp.y0, vp.x1 - vp.x0, vp.y1 - vp.y0);
         let inViewCount = 0;
@@ -548,6 +556,9 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
           layerName,
           levelId
         });
+        if (plan.nextState) {
+          plan.nextState.gmUnfiltered = Boolean(this === canvas?.tokens && game.user?.isGM && !hadControlledBefore);
+        }
         lastSelectAllState = plan.nextState;
 
         if (plan.action === "prompt-level-empty") {
@@ -565,6 +576,26 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
           return true;
         }
         if (plan.action === "level") {
+          // If stage 1 narrowed GM vision by selecting a sight-enabled token in the viewport,
+          // stage 2 must still expand to all tokens on the current level (100% parity with vanilla GM Ctrl+A).
+          if (plan.gmUnfiltered && this === canvas?.tokens && game.user?.isGM) {
+            const curLevelId = canvas?.level?.id || null;
+            runBulkOnTokenLayer(this, () => {
+              let controlledChanged = false;
+              const list = this.placeables || [];
+              for (let i = 0; i < list.length; i++) {
+                const p = list[i];
+                if (!p || p.destroyed || p.controlled || !p.renderable || !p.interactive) continue;
+                if (curLevelId && p.document?.level && p.document.level !== curLevelId) continue;
+                if (p.control({ releaseOthers: false, renderSidebar: false })) controlledChanged = true;
+              }
+              if (controlledChanged) {
+                ui?.placeables?.render?.();
+                if (game.activeTool === "select") ui?.placeablesPalette?.render?.();
+              }
+            });
+            return true;
+          }
           return wrapped(event);
         }
       }

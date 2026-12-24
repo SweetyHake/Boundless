@@ -2998,7 +2998,11 @@ test("fastCloneEdgeForSweep, fastIdentifySweepEdges, and fastIdentifySweepVertic
   const cloned = fastCloneEdgeForSweep(e1, FakeEdge.prototype);
   assert.equal(cloned instanceof FakeEdge, true);
   assert.equal(cloned.a, e1.a, "reuses immutable Point reference");
-  assert.equal(cloned.intersections, e1.intersections, "reuses immutable intersections reference");
+  assert.deepEqual(cloned.intersections, e1.intersections, "preserves intersections entries");
+  assert.notEqual(cloned.intersections, e1.intersections, "isolates intersections map so mods like Showstopper never pollute source edges");
+  assert.notEqual(cloned.intersections.lvl1, e1.intersections.lvl1, "isolates per-level intersections array");
+  cloned.intersections.lvl1.push({ edge: { id: "ss-vdoor-sight.1.0" }, intersection: { x: 150, y: 100 } });
+  assert.equal(e1.intersections.lvl1.length, 0, "pushing into cloned intersections must not mutate source edge");
   cloned.vertexA = "mutated";
   assert.equal(e1.vertexA, undefined, "source edge is never mutated");
 
