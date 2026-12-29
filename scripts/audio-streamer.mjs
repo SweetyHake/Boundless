@@ -148,6 +148,7 @@ export class MegaAudioStreamer {
       const lid = level?.id;
       if (!lid || !Number.isFinite(simSectorPx) || simSectorPx <= 0 || !Number.isFinite(simGrid) || simGrid <= 0) continue;
       const visitedSectors = new Set();
+      const seenKeys = new Set();
 
       for (const a of anchors) {
         if (a.levelId && a.levelId !== lid) continue;
@@ -163,6 +164,7 @@ export class MegaAudioStreamer {
             const list = sectors[sk]?.s;
             if (!list?.length) continue;
             for (let si = 0; si < list.length; si++) {
+              seenKeys.add(`${sk}:s:${si}`);
               const raw = list[si];
               const item = resolveSoundFn
                 ? resolveSoundFn(lid, sk, si, raw, level)
@@ -192,7 +194,7 @@ export class MegaAudioStreamer {
           const parts = sKey.split(":");
           if (parts.length !== 3 || parts[1] !== "s") continue;
           const [sk, , idxStr] = parts;
-          if (visitedSectors.has(sk)) continue;
+          if (seenKeys.has(sKey)) continue;
           const si = Number(idxStr);
           const raw = sectors[sk]?.s?.[si] ?? null;
           const item = resolveSoundFn

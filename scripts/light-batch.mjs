@@ -287,7 +287,36 @@ function appendLightGeometry(bufs, lx, ly, dimPx, ratio, effAlpha, phase, r, g, 
   }
 }
 
-function isLightIndoor(lx, ly, elevation, topElev, overlays, sectors, allLevelSectors, simSectorPx, fallbackSx, fallbackSy, tiles = null) {
+function isPointInsideTileSpec(px, py, tSpec) {
+  const rawW = tSpec?.w || 0;
+  const rawH = tSpec?.h || 0;
+  if (rawW <= 0 || rawH <= 0) return false;
+  const sx = Number.isFinite(tSpec.scaleX) && tSpec.scaleX !== 0 ? tSpec.scaleX : 1;
+  const sy = Number.isFinite(tSpec.scaleY) && tSpec.scaleY !== 0 ? tSpec.scaleY : 1;
+  const w = rawW * Math.abs(sx);
+  const h = rawH * Math.abs(sy);
+  const rawAx = tSpec.anchorX != null ? tSpec.anchorX : 0.5;
+  const rawAy = tSpec.anchorY != null ? tSpec.anchorY : 0.5;
+  const ax = sx < 0 ? (1 - rawAx) : rawAx;
+  const ay = sy < 0 ? (1 - rawAy) : rawAy;
+  const pivX = tSpec.anchorX == null ? (tSpec.x + rawW * 0.5) : tSpec.x;
+  const pivY = tSpec.anchorY == null ? (tSpec.y + rawH * 0.5) : tSpec.y;
+  const dx = px - pivX;
+  const dy = py - pivY;
+  const rot = tSpec.rot || 0;
+  let lx = dx;
+  let ly = dy;
+  if (rot) {
+    const rad = (-rot * Math.PI) / 180;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    lx = dx * c - dy * s;
+    ly = dx * s + dy * c;
+  }
+  return lx >= -ax * w && lx <= (1 - ax) * w && ly >= -ay * h && ly <= (1 - ay) * h;
+}
+
+export function isLightIndoor(lx, ly, elevation, topElev, overlays, sectors, allLevelSectors, simSectorPx, fallbackSx, fallbackSy, tiles = null) {
   const hasOv = hasSpecOverlays(overlays);
   const hasTiles = Array.isArray(tiles) && tiles.length > 0;
   if (elevation >= topElev || (!hasOv && !hasTiles)) return false;
@@ -310,10 +339,10 @@ function isLightIndoor(lx, ly, elevation, topElev, overlays, sectors, allLevelSe
         if (tList?.length) {
           for (const tid of tList) {
             const t = tiles[tid];
-            if (!t || t.minZ === undefined || !t.restrictsLight) continue;
+            if (!t || t.hidden || t.minZ === undefined || !t.restrictsLight) continue;
             const tElev = Number.isFinite(t.elevation) ? t.elevation : topElev;
             if (elevation >= tElev) continue;
-            if (lx >= t.x && lx <= t.x + t.w && ly >= t.y && ly <= t.y + t.h) return true;
+            if (isPointInsideTileSpec(lx, ly, t)) return true;
           }
         }
       }

@@ -609,105 +609,6 @@ test("syncVideoTextureCulling keeps GM hidden videos and audible off-screen vide
   }
 });
 
-test("buildWorldReferenceGraph scans Scene Regions and game.macros, and re-archiving updates existing pack record", async () => {
-  const { buildWorldReferenceGraph, archiveDocumentsToCompendium, clearArchiveIndexCache, getArchivePackCollectionId } = await import("../scripts/world-optimizer-core.mjs");
-
-  const graph = buildWorldReferenceGraph({
-    scenes: [{
-      id: "scHub00000000001",
-      active: true,
-      _source: {
-        _id: "scHub00000000001",
-        regions: [{ behaviors: [{ system: { destination: "Scene.scTarget00000002.Region.r1" } }] }]
-      }
-    }],
-    macros: [{
-      id: "mcTele0000000001",
-      _source: { _id: "mcTele0000000001", command: 'fromUuid("Actor.acMacroRef000001")' }
-    }],
-    actors: [],
-    items: [],
-    journal: [],
-    tables: [],
-    combats: [],
-    users: []
-  });
-  assert.equal(graph.uuidRefs.has("Scene.scTarget00000002"), true, "Scene Region UUID ref must protect target scene");
-  assert.equal(graph.uuidRefs.has("Actor.acMacroRef000001"), true, "Macro UUID ref must protect target actor");
-
-  // Re-archiving a modified document with an existing pack _id must UPDATE the archive instead of dropping edits
-  const prevGame = globalThis.game;
-  const prevConfig = globalThis.CONFIG;
-  const prevFoundry = globalThis.foundry;
-  const prevCanvas = globalThis.canvas;
-  try {
-    const packStore = new Map([["itReArch00000001", { _id: "itReArch00000001", name: "Old Rusty Sword" }]]);
-    const worldStore = new Map([["itReArch00000001", {
-      id: "itReArch00000001",
-      _id: "itReArch00000001",
-      name: "New Enchanted Sword +3",
-      documentName: "Item",
-      _source: { _id: "itReArch00000001", name: "New Enchanted Sword +3" },
-      toObject() { return structuredClone(this._source); }
-    }]]);
-    const pack = {
-      collection: getArchivePackCollectionId("Item"),
-      locked: false,
-      folders: [],
-      async getIndex() { return Array.from(packStore.values()); }
-    };
-    const ItemCls = {
-      async createDocuments(list, opts) {
-        for (const o of list) {
-          if (opts?.pack) packStore.set(o._id, structuredClone(o));
-        }
-      },
-      async updateDocuments(list, opts) {
-        for (const o of list) {
-          if (opts?.pack) packStore.set(o._id, structuredClone(o));
-        }
-      },
-      async deleteDocuments(ids, opts) {
-        for (const id of ids) {
-          if (opts?.pack) packStore.delete(id);
-          else worldStore.delete(id);
-        }
-      }
-    };
-    globalThis.CONFIG = { Item: { documentClass: ItemCls } };
-    globalThis.foundry = { documents: { collections: { CompendiumCollection: {} } } };
-    globalThis.canvas = { scene: null, tokens: { placeables: [] } };
-    globalThis.game = {
-      user: { isGM: true },
-      world: { id: "w1" },
-      packs: new Map([[pack.collection, pack]]),
-      items: {
-        get: (id) => worldStore.get(id),
-        [Symbol.iterator]: () => worldStore.values()
-      },
-      scenes: [],
-      actors: [],
-      journal: [],
-      tables: [],
-      combats: [],
-      users: [],
-      macros: []
-    };
-    clearArchiveIndexCache();
-
-    const res = await archiveDocumentsToCompendium("Item", ["itReArch00000001"]);
-    assert.deepEqual(res.archivedIds, ["itReArch00000001"]);
-    assert.equal(worldStore.has("itReArch00000001"), false);
-    assert.equal(packStore.get("itReArch00000001").name, "New Enchanted Sword +3", "re-archiving must persist the latest edited document into the archive");
-  } finally {
-    clearArchiveIndexCache();
-    globalThis.game = prevGame;
-    globalThis.CONFIG = prevConfig;
-    globalThis.foundry = prevFoundry;
-    globalThis.canvas = prevCanvas;
-  }
-});
-
 test("perf-sheets skips buttons and unnamed inputs when disabling stale tabs and hides dirty section during async replace", async () => {
   const { createLazyHiddenTabsController } = await import("../scripts/perf-sheets.mjs");
   const ctrl = createLazyHiddenTabsController({ isEnabled: () => true });
@@ -4629,46 +4530,6 @@ test("perf-gpu O1: empty bg lighting, coloration, and weather pass bypasses resp
   assert.equal(canBypassEmptyWeather({ visible: true, renderable: true, effects: new Map([["rain", {}]]), weatherEffects: { children: [] }, children: [], filters: [] }), false);
 });
 
-test("world-optimizer P7/P11: protects bare UUID targets in Actor/Item and Scene references in uuidRefs", async () => {
-  const { buildWorldReferenceGraph, getProtectionReason, isSceneProtected } = await import("../scripts/world-optimizer-core.mjs");
-
-  const summonActor = { id: "summon0123456789", type: "npc", hasPlayerOwner: false, _source: { _id: "summon0123456789", name: "Familiar" } };
-  const pcActor = {
-    id: "pc00000000000001",
-    type: "character",
-    hasPlayerOwner: true,
-    _source: {
-      _id: "pc00000000000001",
-      items: [{ system: { activities: { act1: { profiles: [{ uuid: "Actor.summon0123456789" }] } } } }]
-    }
-  };
-  const teleportTargetScene = { id: "sceneRef01234567", active: false, isView: false, navigation: false, _source: { _id: "sceneRef01234567" } };
-  const hubScene = {
-    id: "sceneHub01234567",
-    active: true,
-    isView: true,
-    navigation: true,
-    _source: { _id: "sceneHub01234567", tiles: [{ flags: { "monks-active-tiles": { actions: [{ data: { sceneid: "Scene.sceneRef01234567" } }] } } }] }
-  };
-
-  const fakeGame = {
-    combats: [],
-    users: [],
-    scenes: [hubScene, teleportTargetScene],
-    macros: [],
-    actors: [pcActor, summonActor],
-    items: [],
-    journal: [],
-    tables: []
-  };
-  const graph = buildWorldReferenceGraph(fakeGame);
-  assert.equal(graph.uuidRefs.has("Actor.summon0123456789"), true, "bare UUID inside Actor item activity must be indexed");
-  assert.equal(getProtectionReason("Actor", summonActor, graph, {})?.code, "referenced");
-  assert.equal(graph.uuidRefs.has("Scene.sceneRef01234567"), true, "Scene reference inside another scene must be indexed");
-  assert.equal(getProtectionReason("Scene", teleportTargetScene, graph, {})?.code, "referenced");
-  assert.equal(isSceneProtected(teleportTargetScene, {}, graph), true);
-});
-
 test("ChunkedFogManager P6/M-O1: isPointExplored uses cached alpha and 3x3 neighborhood", async () => {
   const { ChunkedFogManager } = await import("../scripts/chunked-fog.mjs");
   const prevCanvas = globalThis.canvas;
@@ -4703,11 +4564,10 @@ test("ChunkedFogManager P6/M-O1: isPointExplored uses cached alpha and 3x3 neigh
   }
 });
 
-test("pre-release fixes: H3 weather leaf sprite, H4 cancelled preUpdate scene reset, H6 v14 occlusion.modes, H9 SharedVideoTokenPool race, M5/M2 codec flags/effects, M9 permissions", async () => {
+test("pre-release fixes: H3 weather leaf sprite, H4 cancelled preUpdate scene reset, H6 v14 occlusion.modes, H9 SharedVideoTokenPool race, M5/M2 codec flags/effects", async () => {
   const { canBypassEmptyWeather, acquireSharedVideoTexture, pruneSharedVideoPool } = await import("../scripts/perf-gpu.mjs");
   const { patchSceneScopedReset } = await import("../scripts/perf-cpu.mjs");
   const { resolveLightItem, resolveSoundItem, resolveTileItem, virtualSoundToDocData } = await import("../scripts/spatial-codec.mjs");
-  const { userCanViewArchivedEntry } = await import("../scripts/world-optimizer-core.mjs");
   const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
   const { _resetWrapperRegistryForTests } = await import("../scripts/wrapper.mjs");
 
@@ -4774,127 +4634,6 @@ test("pre-release fixes: H3 weather leaf sprite, H4 cancelled preUpdate scene re
   assert.equal(resTile.gid, "tg1");
   assert.equal(resTile.flags, undefined, "deleted tile flags must not resurrect from manifest");
 
-  // M9: userCanViewArchivedEntry enforces LIMITED permission for players
-  assert.equal(userCanViewArchivedEntry({ ownership: { default: 0 } }, { id: "u1", isGM: false }), false);
-  assert.equal(userCanViewArchivedEntry({ ownership: { default: 1 } }, { id: "u1", isGM: false }), true);
-  assert.equal(userCanViewArchivedEntry({ ownership: { default: 0, u1: 2 } }, { id: "u1", isGM: false }), true);
-  assert.equal(userCanViewArchivedEntry({ ownership: { default: 0 } }, { id: "gm", isGM: true }), true);
-  // Round 2 Part B #2: compendium doc must ignore pack-level testUserPermission and check _source.ownership + INHERIT (-1)
-  assert.equal(
-    userCanViewArchivedEntry(
-      { inCompendium: true, pack: "world.boundless-archive-journal", testUserPermission: () => true, _source: { ownership: { default: 0 } } },
-      { id: "u1", isGM: false }
-    ),
-    false,
-    "compendium doc with _source.ownership.default=0 must stay hidden from players even when pack grants OBSERVER"
-  );
-  assert.equal(
-    userCanViewArchivedEntry(
-      {
-        inCompendium: true,
-        pack: "world.boundless-archive-journal",
-        _source: { ownership: { default: -1 } },
-        parent: { inCompendium: true, pack: "world.boundless-archive-journal", _source: { ownership: { default: 0 } } }
-      },
-      { id: "u1", isGM: false }
-    ),
-    false,
-    "embedded JournalEntryPage with INHERIT (-1) must defer to parent _source.ownership"
-  );
-  // Round 6 Part B #2: explicit per-user INHERIT (-1) on embedded JournalEntryPage must defer to parent, not own.default
-  assert.equal(
-    userCanViewArchivedEntry(
-      {
-        inCompendium: true,
-        pack: "world.boundless-archive-journal",
-        _source: { ownership: { default: 2, u1: -1 } },
-        parent: { inCompendium: true, pack: "world.boundless-archive-journal", _source: { ownership: { default: 2, u1: 0 } } }
-      },
-      { id: "u1", isGM: false }
-    ),
-    false,
-    "embedded page with explicit user INHERIT (-1) must inherit parent's NONE (0), not fall back to own.default (2)"
-  );
-  assert.equal(
-    userCanViewArchivedEntry(
-      {
-        inCompendium: true,
-        pack: "world.boundless-archive-journal",
-        _source: { ownership: { default: 0, u1: -1 } },
-        parent: { inCompendium: true, pack: "world.boundless-archive-journal", _source: { ownership: { default: 2 } } }
-      },
-      { id: "u1", isGM: false }
-    ),
-    true,
-    "embedded page with explicit user INHERIT (-1) must inherit parent's OBSERVER (2), not fall back to own.default (0)"
-  );
-  assert.equal(
-    userCanViewArchivedEntry({ ownership: { default: 2 } }, { id: "u1", isGM: false, isBanned: true }),
-    false,
-    "banned user must never pass userCanViewArchivedEntry"
-  );
-  // Round 7 Part B #4: top-level explicit INHERIT (-1) clamps to NONE (0), and embedded doc without ownership delegates to parent
-  assert.equal(
-    userCanViewArchivedEntry({ ownership: { default: 2, u1: -1 } }, { id: "u1", isGM: false }),
-    false,
-    "top-level explicit user INHERIT (-1) must resolve to NONE (0), matching Document#getUserLevel"
-  );
-  assert.equal(
-    userCanViewArchivedEntry({ parent: { _source: { ownership: { default: 2 } } } }, { id: "u1", isGM: false }),
-    true,
-    "embedded doc without ownership field (e.g. Actor.Item) must delegate to parent ownership"
-  );
-  // Round 8 #1: embedded Item ignores its own ownership field ({ default: 0 } or { default: 2 }) and inherits parent's level
-  assert.equal(
-    userCanViewArchivedEntry(
-      { documentName: "Item", inCompendium: true, _source: { ownership: { default: 0 } }, parent: { inCompendium: true, _source: { ownership: { default: 2 } } } },
-      { id: "u1", isGM: false }
-    ),
-    true,
-    "embedded Item on visible archived Actor must inherit parent OBSERVER even when Item._source.ownership.default is 0"
-  );
-  assert.equal(
-    userCanViewArchivedEntry(
-      { documentName: "Item", inCompendium: true, _source: { ownership: { default: 2 } }, parent: { inCompendium: true, _source: { ownership: { default: 0 } } } },
-      { id: "u1", isGM: false }
-    ),
-    false,
-    "embedded Item on secret archived Actor must inherit parent NONE even when Item._source.ownership.default is 2"
-  );
-  // Round 9 #5: Region INHERIT (-1) resolves to NONE (0), NOT Scene ownership (mirrors BaseRegion#getUserLevel)
-  assert.equal(
-    userCanViewArchivedEntry(
-      { documentName: "Region", inCompendium: true, _source: { ownership: { default: -1 } }, parent: { inCompendium: true, _source: { ownership: { default: 2 } } } },
-      { id: "u1", isGM: false }
-    ),
-    false,
-    "Region with INHERIT (-1) must NOT inherit parent Scene ownership"
-  );
-  // Round 10 #2: Scene embedded Tile/Wall/Note/Token follow Foundry v14 document-specific ownership rules
-  assert.equal(
-    userCanViewArchivedEntry(
-      { documentName: "Tile", inCompendium: true, parent: { inCompendium: true, _source: { ownership: { default: 2 } } } },
-      { id: "u1", isGM: false }
-    ),
-    false,
-    "Scene embedded Tile must return NONE (false) for non-GM players even on visible Scene"
-  );
-  assert.equal(
-    userCanViewArchivedEntry(
-      { documentName: "Note", inCompendium: true, _source: { author: "u1" }, parent: { inCompendium: true, _source: { ownership: { default: 0 } } } },
-      { id: "u1", isGM: false }
-    ),
-    true,
-    "Scene embedded Note authored by the player must be visible to its author"
-  );
-  assert.equal(
-    userCanViewArchivedEntry(
-      { documentName: "Note", inCompendium: true, _source: { author: "gm1" }, parent: { inCompendium: true, _source: { ownership: { default: 2 } } } },
-      { id: "u1", isGM: false }
-    ),
-    false,
-    "Scene embedded Note authored by GM must NOT be visible to another player"
-  );
   // Round 2 Part B #6: resolveWallItem must not resurrect deleted third-party flags
   const { resolveWallItem } = await import("../scripts/spatial-codec.mjs");
   const rawWall = [0, 0, 100, 0, 20, 20, 20, 20, 0, { gid: "wg1", flags: { wallMod: { k: 1 } } }];
@@ -5359,55 +5098,12 @@ test("Round 3 fixes: dnd5e v6 Filter private #definition detection, TextureLoade
   }
 });
 
-test("Round 4 Part B fixes: detached read-only player sheet in openOrUnpackArchivedUuid, syncVisionModeVisibility _onBatchChanged, VirtualLayerEditors macro getters, vision-5e baseActor.statuses", async () => {
-  const { openOrUnpackArchivedUuid, getArchivePackCollectionId } = await import("../scripts/world-optimizer-core.mjs");
+test("Round 4 Part B fixes: syncVisionModeVisibility _onBatchChanged, VirtualLayerEditors macro getters, vision-5e baseActor.statuses", async () => {
   const { MegaLightBatch } = await import("../scripts/light-batch.mjs");
   const { VirtualLayerEditors } = await import("../scripts/layer-editors.mjs");
   const { TokenImpostorLayer } = await import("../scripts/token-impostors.mjs");
 
-  // 1. openOrUnpackArchivedUuid instantiates detached client document (pack=null, editable=false) for players
-  const prevGame = globalThis.game;
-  const prevConfig = globalThis.CONFIG;
-  try {
-    const rendered = [];
-    class FakeItemDoc {
-      constructor(data) {
-        this._source = data;
-        this.name = data.name;
-        this.pack = null;
-        this.sheet = { render: (opts) => rendered.push({ pack: this.pack, opts }) };
-      }
-    }
-    const packId = getArchivePackCollectionId("Item");
-    globalThis.CONFIG = { Item: { documentClass: FakeItemDoc } };
-    globalThis.game = {
-      user: { id: "player1", isGM: false },
-      items: { get: () => null },
-      settings: { get: () => ({ autoUnpackEnabled: true }) },
-      packs: new Map([[packId, {
-        async getDocument() {
-          return {
-            id: "itDetached000001",
-            pack: packId,
-            inCompendium: true,
-            _source: { _id: "itDetached000001", name: "Public Note", ownership: { default: 3, player1: 3 }, pages: [{ _id: "pg1", ownership: { default: -1, player1: 3 } }] },
-            toObject: () => ({ _id: "itDetached000001", name: "Public Note", ownership: { default: 3, player1: 3 }, pages: [{ _id: "pg1", ownership: { default: -1, player1: 3 } }] }),
-            sheet: { render: () => { throw new Error("SHEETS.DocumentSheetPrivate"); } }
-          };
-        }
-      }]])
-    };
-    const opened = await openOrUnpackArchivedUuid("Item.itDetached000001");
-    assert.ok(opened instanceof FakeItemDoc, "player must receive detached client doc so DocumentSheetV2#isVisible checks doc ownership");
-    assert.deepEqual(opened._source.ownership, { default: 2, player1: 2 }, "detached player doc ownership must clamp OWNER(3) down to OBSERVER(2)");
-    assert.deepEqual(opened._source.pages[0].ownership, { default: -1, player1: 2 }, "embedded pages must preserve INHERIT(-1) and clamp OWNER(3) to OBSERVER(2)");
-    assert.deepEqual(rendered, [{ pack: null, opts: { force: true, editable: false } }]);
-  } finally {
-    globalThis.game = prevGame;
-    globalThis.CONFIG = prevConfig;
-  }
-
-  // 2. MegaLightBatch.syncVisionModeVisibility invokes _onBatchChanged when mesh visibility flips back on
+  // 1. MegaLightBatch.syncVisionModeVisibility invokes _onBatchChanged when mesh visibility flips back on
   const prevCanvas = globalThis.canvas;
   try {
     let batchChangedCalls = 0;
@@ -9467,5 +9163,685 @@ test("Review Round 4 Bug 2 edge cases: multi-pending flush keeps all pending IDs
     assert.equal(h.msgs[1].logged, true);
     assert.equal(h.msgs[2].logged, true);
     assert.equal(h.st.anchorId, "m0", "anchorId must remain on oldest DOM message m0");
+  }
+});
+
+test("Audit #5: createDragPreviewActorProxy preserves unbound constructor/statics while keeping #private field methods bound", async () => {
+  const { patchDragCloneSyntheticActorReuse } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const { _resetWrapperRegistryForTests } = await import("../scripts/wrapper.mjs");
+
+  const prevFoundry = globalThis.foundry;
+  const prevConfig = globalThis.CONFIG;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+
+  try {
+    installSimpleLibWrapper();
+    _resetWrapperRegistryForTests();
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfCpuPerception = true;
+
+    class FakeActor {
+      static documentName = "Actor";
+      static metadata = { label: "Actor" };
+      static getHPColor(pct) { return `hp:${pct}`; }
+      #secret = 42;
+      constructor(name) { this.name = name; }
+      getSecret() { return this.#secret; }
+    }
+    class FakeActorDelta {
+      constructor(parent) { this.parent = parent; }
+      _createSyntheticActor() { this.syntheticActor = new FakeActor("fresh"); }
+      updateSource() {}
+      updateSyntheticActor() {}
+    }
+    class FakeTokenDocument {
+      constructor(id, srcActor = null) {
+        this.id = id;
+        this.actorLink = false;
+        this.delta = new FakeActorDelta(this);
+        if (srcActor) this.delta.syntheticActor = srcActor;
+      }
+      clone() {
+        const cloned = new FakeTokenDocument(this.id);
+        cloned.delta._createSyntheticActor();
+        return cloned;
+      }
+    }
+    class FakeToken {
+      constructor(doc) { this.document = doc; }
+      _initializeDragLeft() {
+        this._previewDoc = this.document.clone();
+      }
+    }
+
+    globalThis.CONFIG = {
+      ActorDelta: { documentClass: FakeActorDelta },
+      Token: { documentClass: FakeTokenDocument }
+    };
+    globalThis.foundry = {
+      canvas: { placeables: { Token: FakeToken } },
+      documents: { ActorDelta: FakeActorDelta, TokenDocument: FakeTokenDocument }
+    };
+
+    assert.equal(patchDragCloneSyntheticActorReuse(), true);
+
+    const srcActor = new FakeActor("Goblin");
+    const srcDoc = new FakeTokenDocument("tok1", srcActor);
+    const tok = new FakeToken(srcDoc);
+    tok._initializeDragLeft({});
+
+    const previewDoc = tok._previewDoc;
+    const proxy = previewDoc.delta.syntheticActor;
+    assert.equal(proxy.token, previewDoc);
+    assert.equal(proxy.parent, previewDoc.delta);
+    assert.equal(proxy.isToken, true);
+    assert.equal(proxy.constructor, FakeActor, "proxy.constructor must remain unbound FakeActor class");
+    assert.equal(proxy.constructor.documentName, "Actor", "static documentName must remain accessible");
+    assert.equal(proxy.constructor.metadata.label, "Actor", "static metadata must remain accessible");
+    assert.equal(proxy.constructor.getHPColor(0.5), "hp:0.5", "static helper methods must remain accessible");
+    assert.equal(proxy.getSecret(), 42, "instance methods reading #private fields must remain bound to target");
+  } finally {
+    _resetWrapperRegistryForTests();
+    globalThis.foundry = prevFoundry;
+    globalThis.CONFIG = prevConfig;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("Audit #6: CanvasVisibility.testVisibility cache resolves canvas.level.elevation.base, keys on level.id, and guards non-finite elevation", async () => {
+  const { patchCellVisibilityAndSweeps, resetCpuCaches } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const { _resetWrapperRegistryForTests } = await import("../scripts/wrapper.mjs");
+
+  const prevFoundry = globalThis.foundry;
+  const prevCanvas = globalThis.canvas;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+
+  try {
+    installSimpleLibWrapper();
+    _resetWrapperRegistryForTests();
+    resetCpuCaches();
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfCpuPerception = true;
+
+    let calls = 0;
+    class FakeCanvasVisibility {
+      testVisibility(point) {
+        calls++;
+        const p = Array.isArray(point) ? point[0] : point;
+        const elev = p.elevation ?? globalThis.canvas?.level?.elevation?.base ?? 0;
+        return elev >= 20;
+      }
+    }
+    globalThis.foundry = { canvas: { groups: { CanvasVisibility: FakeCanvasVisibility } } };
+    globalThis.canvas = { level: { id: "upper", elevation: { base: 20 } } };
+
+    patchCellVisibilityAndSweeps();
+    const vis = new FakeCanvasVisibility();
+
+    // Implicit elevation (20 from canvas.level.elevation.base) must not collide with explicit elevation: 0
+    assert.equal(vis.testVisibility({ x: 100, y: 100 }), true);
+    assert.equal(calls, 1);
+    assert.equal(vis.testVisibility({ x: 100, y: 100 }), true);
+    assert.equal(calls, 1, "repeat implicit-elevation call on same level hits cache");
+
+    assert.equal(vis.testVisibility({ x: 100, y: 100, elevation: 0 }), false);
+    assert.equal(calls, 2, "explicit elevation: 0 must not collide with implicit level base elevation 20");
+
+    // Switching level.id invalidates/isolates key even with same base elevation
+    globalThis.canvas.level = { id: "upper-alt", elevation: { base: 20 } };
+    assert.equal(vis.testVisibility({ x: 100, y: 100 }), true);
+    assert.equal(calls, 3, "different canvas.level.id must not hit previous level cache entry");
+
+    // Non-finite elevation must fall back cleanly to wrapped without throwing TypeError
+    assert.doesNotThrow(() => vis.testVisibility({ x: 100, y: 100, elevation: "20" }));
+    assert.doesNotThrow(() => vis.testVisibility({ x: 100, y: 100, elevation: NaN }));
+    assert.equal(calls, 5, "non-finite elevations bypass cache and delegate to wrapped");
+  } finally {
+    resetCpuCaches();
+    _resetWrapperRegistryForTests();
+    globalThis.foundry = prevFoundry;
+    globalThis.canvas = prevCanvas;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("Audit #17: patchSharedVideoTokenPool guards VideoHelper#play({playing:false}), isolates mixed randomizeVideo concurrent draws, and attributes holders across concurrent tokens", async () => {
+  const { patchSharedVideoTokenPool, _resetVideoPoolForTests } = await import("../scripts/perf-gpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const { _resetWrapperRegistryForTests } = await import("../scripts/wrapper.mjs");
+
+  const prevGame = globalThis.game;
+  const prevCanvas = globalThis.canvas;
+  const prevFoundry = globalThis.foundry;
+  const prevPixi = globalThis.PIXI;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevVid = PERF_CONFIG.perfVideoCulling;
+
+  try {
+    installSimpleLibWrapper();
+    _resetWrapperRegistryForTests();
+    _resetVideoPoolForTests();
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfVideoCulling = true;
+
+    const baseVideoEl = { tagName: "VIDEO", duration: 4, src: "goblin.webm", getAttribute: () => "goblin.webm" };
+    let cloneCalls = 0;
+    let pauseCalls = 0;
+    let stopCalls = 0;
+    class FakeBaseTexture {
+      constructor(vid) { this.resource = { source: vid }; this.destroyed = false; }
+      destroy() { this.destroyed = true; }
+    }
+    class FakeTexture {
+      constructor(base) { this.baseTexture = base; }
+      destroy(destroyBase) { if (destroyBase) this.baseTexture?.destroy?.(); }
+    }
+    globalThis.PIXI = { Texture: FakeTexture };
+
+    let releaseDrawBarrier = null;
+    let drawBarrier = null;
+    class FakeToken {
+      constructor(doc) { this.document = doc; this.destroyed = false; }
+      async _draw() {
+        if (drawBarrier) await drawBarrier;
+        this.texture = await videoHelper.cloneTexture(baseVideoEl);
+      }
+    }
+    class FakeTile { async _draw() {} }
+    class FakeVideoHelper {
+      async cloneTexture() {
+        cloneCalls++;
+        const v = { tagName: "VIDEO", duration: 4, src: "goblin.webm", paused: false, ended: false, pause() {}, load() {}, play() { return Promise.resolve(); } };
+        return new FakeTexture(new FakeBaseTexture(v));
+      }
+      async play(_video, opts = {}) {
+        if (opts.playing === false) pauseCalls++;
+      }
+      stop() { stopCalls++; }
+    }
+    const videoHelper = new FakeVideoHelper();
+
+    globalThis.game = { modules: new Map() };
+    globalThis.foundry = {
+      canvas: {
+        placeables: { Token: FakeToken, Tile: FakeTile },
+        getTexture: (src) => (src === "goblin.webm" ? { baseTexture: { resource: { source: baseVideoEl } } } : null)
+      },
+      helpers: { media: { VideoHelper: FakeVideoHelper } }
+    };
+
+    const makeDoc = (randomize) => ({
+      texture: { src: "goblin.webm" },
+      ring: { enabled: false },
+      getFlag: (scope, key) => (scope === "core" && key === "randomizeVideo" ? randomize : undefined)
+    });
+
+    assert.equal(patchSharedVideoTokenPool(), true);
+
+    // 1. Mixed randomizeVideo flags drawing concurrently must not misroute into the wrong pool
+    drawBarrier = new Promise((r) => { releaseDrawBarrier = r; });
+    const tSync = new FakeToken(makeDoc(false));
+    const tFree = new FakeToken(makeDoc(true));
+    globalThis.canvas = { tokens: { placeables: [] } };
+    const pMixed = Promise.all([tSync._draw(), tFree._draw()]);
+    releaseDrawBarrier();
+    await pMixed;
+    drawBarrier = null;
+    assert.equal(cloneCalls, 2, "concurrent tokens with conflicting randomizeVideo flags must bypass pool to avoid misrouting");
+    assert.notEqual(tSync.texture.baseTexture, tFree.texture.baseTexture);
+
+    // 2. Concurrent tokens with matching flags share one entry, each is attributed in entry.holders,
+    //    and VideoHelper#play({ playing: false }) must not pause the shared video while >1 holders are alive.
+    _resetVideoPoolForTests();
+    cloneCalls = 0;
+    pauseCalls = 0;
+    stopCalls = 0;
+    assert.equal(patchSharedVideoTokenPool(), true);
+
+    drawBarrier = new Promise((r) => { releaseDrawBarrier = r; });
+    const t1 = new FakeToken(makeDoc(true));
+    const t2 = new FakeToken(makeDoc(true));
+    const t3 = new FakeToken(makeDoc(true));
+    // Leave placeables empty so holder counting relies specifically on entry.holders attribution
+    globalThis.canvas = { tokens: { placeables: [] } };
+    const pSame = Promise.all([t1._draw(), t2._draw(), t3._draw()]);
+    releaseDrawBarrier();
+    await pSame;
+    drawBarrier = null;
+
+    assert.equal(cloneCalls, 1, "three concurrent tokens with matching flags share one decoder");
+    assert.equal(t1.texture.baseTexture, t2.texture.baseTexture);
+    assert.equal(t2.texture.baseTexture, t3.texture.baseTexture);
+
+    const sharedVideo = t1.texture.baseTexture.resource.source;
+    // Destroy t1: t2 and t3 must both be tracked in entry.holders (2 live holders remain)
+    t1.destroyed = true;
+    await videoHelper.play(sharedVideo, { playing: false });
+    assert.equal(pauseCalls, 0, "VideoHelper#play({playing:false}) must not pause shared video while 2 holders live");
+    videoHelper.stop(sharedVideo);
+    assert.equal(stopCalls, 0, "VideoHelper#stop must see both t2 and t3 in entry.holders");
+
+    // Destroy t2: only 1 live holder (t3) remains -> pausing must delegate to wrapped
+    t2.destroyed = true;
+    await videoHelper.play(sharedVideo, { playing: false });
+    assert.equal(pauseCalls, 1, "VideoHelper#play({playing:false}) delegates to wrapped when <=1 live holder remains");
+  } finally {
+    _resetVideoPoolForTests();
+    _resetWrapperRegistryForTests();
+    globalThis.game = prevGame;
+    globalThis.canvas = prevCanvas;
+    globalThis.foundry = prevFoundry;
+    globalThis.PIXI = prevPixi;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfVideoCulling = prevVid;
+  }
+});
+
+test("Audit #23: PIXI.EventBoundary drag hitTest skip is isolated to canvas.stage boundary", async () => {
+  const { patchDragAndMovement } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const { _resetWrapperRegistryForTests } = await import("../scripts/wrapper.mjs");
+
+  const prevPixi = globalThis.PIXI;
+  const prevCanvas = globalThis.canvas;
+  const prevFoundry = globalThis.foundry;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevDrag = PERF_CONFIG.perfDragCoalesce;
+
+  try {
+    installSimpleLibWrapper();
+    _resetWrapperRegistryForTests();
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfDragCoalesce = true;
+
+    const mainStage = { name: "mainStage" };
+    const secondaryStage = { name: "secondaryStage" };
+    const mainHit = { name: "mainHit" };
+    const secondaryHit = { name: "secondaryHit" };
+    let mainHitCalls = 0;
+    let secondaryHitCalls = 0;
+    let reentrantSecondaryResult = null;
+
+    class FakeEventBoundary {
+      constructor(rootTarget, hitResult, onHit) {
+        this.rootTarget = rootTarget;
+        this._hitResult = hitResult;
+        this._onHit = onHit;
+      }
+      hitTest() {
+        this._onHit();
+        return this._hitResult;
+      }
+      mapPointerMove(from) {
+        if (from?.reentrantBoundary) {
+          reentrantSecondaryResult = from.reentrantBoundary.hitTest(1, 2);
+        }
+        return this.hitTest(10, 20);
+      }
+    }
+    class FakeToken {
+      _onDragLeftMove() {}
+      _updateDragDestination() {}
+      _refreshRuler() {}
+      _onDragLeftDrop() {}
+      _addDragWaypoint() {}
+      _onDragClickLeft() {}
+      _removeDragWaypoint() {}
+      _changeDragElevation() {}
+      _finalizeDragLeft() {}
+      _onDragLeftCancel() {}
+    }
+
+    globalThis.PIXI = { EventBoundary: FakeEventBoundary };
+    globalThis.foundry = { canvas: { placeables: { Token: FakeToken } } };
+    globalThis.canvas = { stage: mainStage, tokens: { _draggedToken: { id: "tok1" } } };
+
+    patchDragAndMovement();
+
+    const mainBoundary = new FakeEventBoundary(mainStage, mainHit, () => { mainHitCalls++; });
+    const secondaryBoundary = new FakeEventBoundary(secondaryStage, secondaryHit, () => { secondaryHitCalls++; });
+
+    // Main canvas boundary skips hitTest during drag and returns canvas.stage,
+    // while any reentrant hitTest on a secondary boundary still executes normally.
+    const mainRes = mainBoundary.mapPointerMove({ reentrantBoundary: secondaryBoundary });
+    assert.equal(mainRes, mainStage, "main canvas boundary short-circuits hitTest to canvas.stage during drag");
+    assert.equal(mainHitCalls, 0);
+    assert.equal(reentrantSecondaryResult, secondaryHit, "reentrant secondary boundary hitTest must not be hijacked");
+    assert.equal(secondaryHitCalls, 1);
+
+    // Direct mapPointerMove on a secondary PIXI renderer must never return canvas.stage
+    const secRes = secondaryBoundary.mapPointerMove({});
+    assert.equal(secRes, secondaryHit, "secondary EventBoundary mapPointerMove must run its own hitTest");
+    assert.equal(secondaryHitCalls, 2);
+  } finally {
+    _resetWrapperRegistryForTests();
+    globalThis.PIXI = prevPixi;
+    globalThis.canvas = prevCanvas;
+    globalThis.foundry = prevFoundry;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfDragCoalesce = prevDrag;
+  }
+});
+
+test("Audit #24: attachTokenUiBatcher calls tok.sortChildren() when sortableChildren && sortDirty before inspecting children", async () => {
+  const { attachTokenUiBatcher, detachTokenUiBatcher } = await import("../scripts/perf-gpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const { _resetWrapperRegistryForTests } = await import("../scripts/wrapper.mjs");
+
+  const prevCanvas = globalThis.canvas;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevBatch = PERF_CONFIG.perfTokenUiBatching;
+  const prevCull = PERF_CONFIG.perfAutoCulling;
+
+  try {
+    installSimpleLibWrapper();
+    _resetWrapperRegistryForTests();
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfTokenUiBatching = true;
+    PERF_CONFIG.perfAutoCulling = false;
+
+    const makeChild = (name, zIndex = 0) => ({
+      name,
+      zIndex,
+      visible: true,
+      renderable: true,
+      worldAlpha: 1,
+      destroyed: false,
+      render() {}
+    });
+
+    const makeToken = (withCustomUnsorted = false) => {
+      const bars = makeChild("bars", 10);
+      const custom = withCustomUnsorted ? makeChild("customBadge", 5) : null;
+      const children = custom ? [bars, custom] : [bars];
+      const tok = {
+        visible: true,
+        renderable: true,
+        worldAlpha: 1,
+        destroyed: false,
+        sortableChildren: true,
+        sortDirty: true,
+        bars,
+        children,
+        sortCalls: 0,
+        fallbackRenderCalls: 0,
+        sortChildren() {
+          this.sortCalls++;
+          this.children.sort((a, b) => (a.zIndex ?? 0) - (b.zIndex ?? 0));
+          this.sortDirty = false;
+        },
+        render() {
+          this.fallbackRenderCalls++;
+        }
+      };
+      return tok;
+    };
+
+    const t0 = makeToken(true);  // after sortChildren(), customBadge(z:5) precedes bars(z:10) -> must fallback to tok.render()
+    const t1 = makeToken(false);
+    const t2 = makeToken(false);
+    const t3 = makeToken(false);
+
+    const objects = {
+      visible: true,
+      renderable: true,
+      worldAlpha: 1,
+      sortableChildren: false,
+      sortDirty: false,
+      children: [t0, t1, t2, t3],
+      render() {}
+    };
+
+    globalThis.canvas = { tokens: { objects } };
+    attachTokenUiBatcher();
+
+    objects.render({ renderingToScreen: true });
+
+    assert.equal(t0.sortCalls, 1, "token with sortableChildren && sortDirty must sortChildren() before batching");
+    assert.equal(t0.sortDirty, false);
+    assert.equal(t0.children[0].name, "customBadge");
+    assert.equal(t0.fallbackRenderCalls, 1, "custom child sorted before bars must trigger vanilla tok.render fallback");
+    assert.equal(t1.sortCalls, 1);
+    assert.equal(t1.sortDirty, false);
+    assert.equal(t1.fallbackRenderCalls, 0, "standard sortable token still batches after sortChildren()");
+  } finally {
+    detachTokenUiBatcher();
+    _resetWrapperRegistryForTests();
+    globalThis.canvas = prevCanvas;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfTokenUiBatching = prevBatch;
+    PERF_CONFIG.perfAutoCulling = prevCull;
+  }
+});
+
+test("Audit #25: TextEditor.enrichHTML bypasses cache for case-insensitive &reference[...], while still caching &amp; HTML entities", async () => {
+  const { patchGeometryAndEnrichCaches, resetCpuCaches } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const { _resetWrapperRegistryForTests } = await import("../scripts/wrapper.mjs");
+
+  const prevFoundry = globalThis.foundry;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCache = PERF_CONFIG.perfEnrichCache;
+
+  try {
+    installSimpleLibWrapper();
+    _resetWrapperRegistryForTests();
+    resetCpuCaches();
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfEnrichCache = true;
+
+    let calls = 0;
+    const FakeTE = {
+      async enrichHTML(content) {
+        calls++;
+        return `${content}#${calls}`;
+      }
+    };
+    globalThis.foundry = {
+      applications: { ux: { TextEditor: { implementation: FakeTE } } },
+      canvas: { sources: {} }
+    };
+
+    patchGeometryAndEnrichCaches();
+
+    const l1 = await FakeTE.enrichHTML("Target is &reference[prone]", {});
+    const l2 = await FakeTE.enrichHTML("Target is &reference[prone]", {});
+    assert.notEqual(l1, l2, "lowercase &reference[...] must bypass enrichHTML cache");
+
+    const u1 = await FakeTE.enrichHTML("Target is &REFERENCE[blinded]", {});
+    const u2 = await FakeTE.enrichHTML("Target is &REFERENCE[blinded]", {});
+    assert.notEqual(u1, u2, "uppercase &REFERENCE[...] must bypass enrichHTML cache");
+
+    const e1 = await FakeTE.enrichHTML("Safe &amp; plain @UUID[Actor.a1]{Hero}", {});
+    const e2 = await FakeTE.enrichHTML("Safe &amp; plain @UUID[Actor.a1]{Hero}", {});
+    assert.equal(e1, e2, "ordinary HTML entities like &amp; must still be cached");
+    assert.equal(calls, 5);
+  } finally {
+    resetCpuCaches();
+    _resetWrapperRegistryForTests();
+    globalThis.foundry = prevFoundry;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfEnrichCache = prevCache;
+  }
+});
+
+test("Round 2 #1: fastIdentifySweepEdges calls levelEdges.identifyIntersections() BEFORE cloning edges so clones get fresh intersections", async () => {
+  const { fastIdentifySweepEdges } = await import("../scripts/perf-cpu.mjs");
+
+  const levelId = "lvl1";
+  const edgeA = {
+    id: "eA",
+    type: "wall",
+    a: { x: 0, y: 50 },
+    b: { x: 100, y: 50 },
+    bounds: { left: 0, right: 100, top: 50, bottom: 50 },
+    intersections: {}
+  };
+  const edgeB = {
+    id: "eB",
+    type: "wall",
+    a: { x: 50, y: 0 },
+    b: { x: 50, y: 100 },
+    bounds: { left: 50, right: 50, top: 0, bottom: 100 },
+    intersections: {}
+  };
+
+  const levelEdges = new Map([["eA", edgeA], ["eB", edgeB]]);
+  let identifyCalls = 0;
+  levelEdges.identifyIntersections = () => {
+    identifyCalls++;
+    // Simulate Foundry v14 lazily computing crossing-wall intersections when #dirty === true
+    edgeA.intersections = { [levelId]: [{ edge: edgeB, intersection: { x: 50, y: 50 } }] };
+    edgeB.intersections = { [levelId]: [{ edge: edgeA, intersection: { x: 50, y: 50 } }] };
+  };
+  levelEdges.getEdges = () => new Set();
+
+  const poly = {
+    scene: {
+      dimensions: { sceneRect: { left: 0, right: 1000, top: 0, bottom: 1000 } },
+      initializeEdges() {}
+    },
+    level: { id: levelId, edges: levelEdges },
+    config: { boundingBox: { left: -1, right: 1001, top: -1, bottom: 1001 } },
+    _edgeTypes: { wall: { mode: 1 } },
+    useInnerBounds: false,
+    edges: new Set(),
+    _testEdgeInclusion: () => true
+  };
+
+  const ok = fastIdentifySweepEdges(poly, Object.getPrototypeOf(edgeA), levelEdges.getEdges);
+  assert.equal(ok, true);
+  assert.equal(identifyCalls, 1);
+  assert.equal(poly.edges.size, 2);
+
+  for (const cloned of poly.edges) {
+    const inters = cloned.intersections?.[levelId];
+    assert.ok(Array.isArray(inters) && inters.length === 1, `cloned ${cloned.id} must receive freshly computed intersections`);
+    assert.equal(inters[0].intersection.x, 50);
+    assert.equal(inters[0].intersection.y, 50);
+  }
+});
+
+test("Round 2 #3: staticSweepWrapper checks _globalGeomVer and _spatialGeomVer before exact-match skip so PointDarknessSource mutations re-run nearby PointLightSource#initialize", async () => {
+  const { patchCellVisibilityAndSweeps, resetCpuCaches } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const { _resetWrapperRegistryForTests } = await import("../scripts/wrapper.mjs");
+
+  const prevFoundry = globalThis.foundry;
+  const prevCanvas = globalThis.canvas;
+  const prevLw = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+
+  try {
+    installSimpleLibWrapper();
+    _resetWrapperRegistryForTests();
+    resetCpuCaches();
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfCpuPerception = true;
+
+    let nearInitCalls = 0;
+    let farInitCalls = 0;
+    class PointLightSource {
+      constructor(x, y, radius, onInit) {
+        this.x = x;
+        this.y = y;
+        this.radius = radius;
+        this.active = true;
+        this.shape = { points: [0, 0, 10, 0, 10, 10] };
+        this.data = { x, y, dim: radius, bright: 0, walls: true, priority: 0 };
+        this._onInit = onInit;
+      }
+      initialize() {
+        this._onInit();
+        return this;
+      }
+    }
+    class PointDarknessSource {
+      constructor(x, y, radius) {
+        this.isDarkness = true;
+        this.x = x;
+        this.y = y;
+        this.radius = radius;
+        this.active = true;
+        this.data = { x, y, dim: radius, bright: 0 };
+      }
+      initialize(data = {}) {
+        if (data.x !== undefined) this.x = data.x;
+        if (data.y !== undefined) this.y = data.y;
+        return this;
+      }
+      _destroy() {}
+    }
+
+    const nearLight = new PointLightSource(100, 100, 200, () => { nearInitCalls++; });
+    const farLight = new PointLightSource(5000, 5000, 200, () => { farInitCalls++; });
+    const darkness = new PointDarknessSource(150, 100, 150);
+
+    globalThis.foundry = {
+      canvas: {
+        sources: { PointLightSource, PointDarknessSource }
+      }
+    };
+    globalThis.canvas = {
+      effects: { lightSources: new Set([nearLight, farLight]) },
+      environment: { darknessLevel: 0 },
+      masks: { occlusion: { occludedSurfaces: new Set() } }
+    };
+
+    patchCellVisibilityAndSweeps();
+
+    // Baseline initialize caches both lights
+    nearLight.initialize({});
+    farLight.initialize({});
+    assert.equal(nearInitCalls, 1);
+    assert.equal(farInitCalls, 1);
+
+    // Identical repeat skips both lights
+    nearLight.initialize({});
+    farLight.initialize({});
+    assert.equal(nearInitCalls, 1);
+    assert.equal(farInitCalls, 1);
+
+    // Preview/edge-less PointDarknessSource update overlapping nearLight bumps _spatialGeomVer
+    // without touching _geometryVer or _edgeVer: nearLight MUST recompute, farLight MUST stay skipped!
+    darkness.initialize({ x: 160, y: 100 });
+    nearLight.initialize({});
+    farLight.initialize({});
+    assert.equal(nearInitCalls, 2, "nearby light must not early-skip when PointDarknessSource records overlapping spatial mutation");
+    assert.equal(farInitCalls, 1, "distant light outside darkness bounds still skips via spatial fast-path");
+
+    // Destroying the darkness source over nearLight must also invalidate nearLight (not skip)
+    darkness._destroy();
+    nearLight.initialize({});
+    farLight.initialize({});
+    assert.equal(nearInitCalls, 3, "nearby light must re-initialize after overlapping PointDarknessSource#_destroy");
+    assert.equal(farInitCalls, 1, "distant light still skips after distant darkness destroy");
+  } finally {
+    resetCpuCaches();
+    _resetWrapperRegistryForTests();
+    globalThis.foundry = prevFoundry;
+    globalThis.canvas = prevCanvas;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
   }
 });

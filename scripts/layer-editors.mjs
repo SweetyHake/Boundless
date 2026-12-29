@@ -430,7 +430,9 @@ class VirtualPlaceableLayerEditor {
         continue;
       }
       const nextState = this.adapter.serializeUpdatedDoc(entry);
-      flagUpdate[`flags.${MODULE_ID}.${this.adapter.editsFlagKey}.${entry.levelId}.${entry.key}`] = nextState;
+      const replaceOp = foundry.data?.operators?.ForcedReplacement?.create;
+      flagUpdate[`flags.${MODULE_ID}.${this.adapter.editsFlagKey}.${entry.levelId}.${entry.key}`] =
+        typeof replaceOp === "function" ? replaceOp(nextState) : nextState;
       pendingEntries.push({ entry, prevSource, prevMeta, diff, nextState });
       docs.push(entry.doc);
     }

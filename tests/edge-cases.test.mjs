@@ -1735,7 +1735,7 @@ test("MegaAudioStreamer.update never materializes lazy ActorDelta on canvasPan",
   assert.equal(actorTouched, false, "MegaAudioStreamer must never trigger lazy ActorDelta materialization");
 });
 
-test("lightingMethods rejects non-canonical dKey syntax and toggles mmv_* edges for moved doors", async () => {
+test("lightingMethods rejects non-canonical dKey syntax and toggles canonical edge for moved doors", async () => {
   installBaseGlobals();
   const { lightingMethods } = await import("../scripts/boundless-lighting.mjs");
 
@@ -1773,17 +1773,18 @@ test("lightingMethods rejects non-canonical dKey syntax and toggles mmv_* edges 
   assert.equal(info.kind, "d");
   assert.equal(info.sk, "0_0");
 
-  // Simulate moved-door edge in destination sector 2_0
-  const mEid = "mmv_lvl1_2_0_d_0_0_0";
-  edges.set(mEid, { id: mEid });
+  // Simulate moved-door canonical edge in destination sector 2_0
+  const canonEid = info.eid;
+  edges.set(canonEid, { id: canonEid });
 
-  // Open moved door -> mmv_* edge must be removed
+  // Open moved door -> canonical edge must be removed
   ctrl._applyDoorStateLocal(info, 1, { playSound: false, deferRefresh: true });
-  assert.equal(edges.has(mEid), false, "opening a moved door must delete its mmv_* edge");
+  assert.equal(edges.has(canonEid), false, "opening a moved door must delete its canonical edge");
 
-  // Close moved door while only destination sector 2_0 (not home 0_0) is in simSectors -> mmv_* edge must be restored
+  // Close moved door while only destination sector 2_0 (not home 0_0) is in simSectors -> canonical edge must be restored
   ctrl._applyDoorStateLocal(info, 0, { playSound: false, deferRefresh: true });
-  assert.equal(edges.has(mEid), true, "closing a moved door must restore its mmv_* edge in active destination sector");
+  assert.equal(edges.has(canonEid), true, "closing a moved door must restore its canonical edge in active destination sector");
+  assert.equal(edges.size, 1, "closing a moved door must not create duplicate edges");
 });
 
 test("TokenImpostorLayer.refreshTokenStates updates O(K) slots and flush() coalesces atlas uploads during active decodes", async () => {
@@ -2298,12 +2299,11 @@ test("ChunkedFogManager._loadPersistedFog treats missing fogMeta as stale when s
   assert.equal(clearedFlag, true, "stale legacy fog flag should be cleaned up");
 });
 
-test("overlayMethods.isPointUnderBakedRoof respects maxZ and pyramidMethods._saveCameraNow targets explicit sceneId", async () => {
+test("overlayMethods.isPointUnderBakedRoof respects maxZ", async () => {
   installBaseGlobals();
   const { overlayMethods } = await import("../scripts/boundless-overlays.mjs");
-  const { pyramidMethods } = await import("../scripts/boundless-pyramid.mjs");
 
-  // 1) isPointUnderBakedRoof must ignore virtual roof tiles above their maxZ cutoff
+  // isPointUnderBakedRoof must ignore virtual roof tiles above their maxZ cutoff
   const lvlObj = { id: "lvl1", isView: true, elevation: { bottom: 0, top: 20 } };
   globalThis.canvas = { level: lvlObj, masks: {} };
   const tileSpec = { x: 0, y: 0, w: 500, h: 500, elevation: 20, alpha: 1, minZ: 1, maxZ: 4, src: "roof.webp" };
@@ -2329,27 +2329,6 @@ test("overlayMethods.isPointUnderBakedRoof respects maxZ and pyramidMethods._sav
   assert.equal(ovCtrl.isPointUnderBakedRoof("lvl1", 100, 100, 0), false, "roof tile with maxZ=4 must not occlude when curTargetZ=5");
   ovCtrl.levelLayers.get("lvl1").lastTargetZ = 4;
   assert.equal(ovCtrl.isPointUnderBakedRoof("lvl1", 100, 100, 0), true, "roof tile with maxZ=4 should occlude when curTargetZ=4 and unmounted");
-
-  // 2) _saveCameraNow(true, prevSceneId) must write to prevSceneId even if canvas.scene already switched
-  const storage = new Map();
-  globalThis.localStorage = {
-    setItem(k, v) { storage.set(k, v); },
-    getItem(k) { return storage.get(k) ?? null; }
-  };
-  globalThis.game = { world: { id: "w1" }, user: { id: "u1" } };
-  globalThis.canvas = {
-    scene: { id: "newScene" },
-    stage: { pivot: { x: 1234, y: 5678 }, scale: { x: 0.75 } }
-  };
-  const pyrCtrl = {
-    ...pyramidMethods,
-    active: true,
-    _mountedSceneId: "oldScene",
-    _lastSavedCamStr: ""
-  };
-  pyrCtrl._saveCameraNow(true, "oldScene");
-  assert.equal(storage.has("boundless.camera.w1.oldScene"), true, "camera must be saved under prevSceneId");
-  assert.equal(storage.has("boundless.camera.w1.newScene"), false, "must NOT overwrite newScene camera slot");
 });
 
 test("TokenImpostorLayer evicts LRU atlas slots when full and resets atlas on flush({ forceAtlas: true })", async () => {
@@ -3685,4 +3664,550 @@ test("pyramidMethods._stepPyramidTileSwaps swaps LOD atomically in 1 frame and r
   assert.equal(c1.isTileFullyReplacedByDesired(oldEdge, { x0: 0, y0: 0, x1: 1000, y1: 1000 }, partialBucket), false, "uncovered right/bottom edge must block premature retirement");
   const fullBucket = [{ x0: 0, y0: 0, sizePx: 1000 }];
   assert.equal(c1.isTileFullyReplacedByDesired(oldEdge, { x0: 0, y0: 0, x1: 1000, y1: 1000 }, fullBucket), true, "fully covered tile may retire");
+});
+
+test("Audit #7: isLightIndoor honors Foundry v14 tile anchor, rotation, scale, and hidden flag", async () => {
+  installBaseGlobals();
+  const { isLightIndoor } = await import("../scripts/light-batch.mjs");
+
+  // Centered v14 roof tile (anchor 0.5, 0.5): occupies x=[300..700], y=[400..600]
+  const centeredRoof = {
+    x: 500, y: 500, w: 400, h: 200,
+    anchorX: 0.5, anchorY: 0.5, rot: 0,
+    minZ: 3, restrictsLight: true, elevation: 20, hidden: false
+  };
+  // Rotated 90deg roof tile centered at (1500, 1500): w=400, h=100 -> occupies x=[1450..1550], y=[1300..1700]
+  const rotatedRoof = {
+    x: 1500, y: 1500, w: 400, h: 100,
+    anchorX: 0.5, anchorY: 0.5, rot: 90,
+    minZ: 3, restrictsLight: true, elevation: 20, hidden: false
+  };
+  // Hidden roof tile centered at (2500, 2500)
+  const hiddenRoof = {
+    x: 2500, y: 2500, w: 400, h: 400,
+    anchorX: 0.5, anchorY: 0.5, rot: 0,
+    minZ: 3, restrictsLight: true, elevation: 20, hidden: true
+  };
+  const tiles = [centeredRoof, rotatedRoof, hiddenRoof];
+  const sectors = {
+    "0_0": { t: [0] },
+    "1_1": { t: [1] },
+    "2_2": { t: [2] }
+  };
+
+  assert.equal(isLightIndoor(350, 450, 6, 20, null, sectors, null, 1000, 0, 0, tiles), true, "top-left quadrant of centered v14 roof must be indoor");
+  assert.equal(isLightIndoor(750, 650, 6, 20, null, sectors, null, 1000, 0, 0, tiles), false, "outside bottom-right of centered v14 roof must NOT be indoor");
+  assert.equal(isLightIndoor(1500, 1650, 6, 20, null, sectors, null, 1000, 1, 1, tiles), true, "inside 90deg rotated roof must be indoor");
+  assert.equal(isLightIndoor(1650, 1500, 6, 20, null, sectors, null, 1000, 1, 1, tiles), false, "outside 90deg rotated roof must NOT be indoor");
+  assert.equal(isLightIndoor(2500, 2500, 6, 20, null, sectors, null, 1000, 2, 2, tiles), false, "hidden minZ roof tile must NOT mark light as indoor");
+});
+
+test("Audit #8: moved virtual wallEdits emit a single canonical Edge across overlapping simSectors and refcount cleanup", async () => {
+  installBaseGlobals();
+  class MockEdge {
+    constructor(a, b, opts) { this.a = a; this.b = b; Object.assign(this, opts); }
+  }
+  globalThis.foundry = { canvas: { geometry: { edges: { Edge: MockEdge } } } };
+  globalThis.CONFIG.Canvas.lightSourceClass = class {};
+
+  const { lightingMethods } = await import("../scripts/boundless-lighting.mjs");
+  const levelEdges = new Map();
+  const level = { id: "lvl1", isView: true, edges: levelEdges };
+  const movedSeg = { c: [1200, 500, 2300, 500], move: 20, sight: 10, light: 10, sound: 20, dir: 0, door: 0, ds: 0 };
+  const movedDoorSeg = { c: [1400, 600, 1500, 600], move: 20, sight: 10, light: 10, sound: 20, dir: 0, door: 1, ds: 0 };
+  const layer = {
+    level,
+    simGrid: 5,
+    simSectorPx: 1000,
+    spec: {
+      sectors: {
+        "0_0": { w: [[100, 100, 200, 100, 20, 10, 10, 20, 0]], d: [[100, 200, 200, 200, 1, 0]] },
+        "1_0": { w: [], d: [] },
+        "2_0": { w: [], d: [] },
+        "4_4": { w: [], d: [] }
+      }
+    }
+  };
+
+  const tok = {
+    destroyed: false, isPreview: false, controlled: true,
+    center: { x: 1000, y: 500 },
+    document: { level: "lvl1", light: { dim: 0, bright: 0 }, hasPlayerOwner: true },
+    vision: { active: false }
+  };
+  globalThis.canvas = {
+    ready: true,
+    level,
+    dimensions: { size: 100, distance: 5 },
+    environment: { darknessLevel: 0 },
+    stage: { scale: { x: 0.1 } },
+    effects: { animateLightSources: false, visionSources: new Set(), darknessSources: new Set(), lightSources: new Set() },
+    tokens: { placeables: [tok], controlled: [tok] },
+    perception: { update() {}, applyRenderFlags() {} }
+  };
+
+  const ctrl = Object.assign(Object.create(lightingMethods), {
+    active: true,
+    _mounting: false,
+    visibleLevelLayers: [layer],
+    levelLayers: new Map([["lvl1", layer]]),
+    simSectors: new Map(),
+    dynamicLights: new Map(),
+    _lightFades: new Map(),
+    openDoors: new Map(),
+    doorStates: new Map(),
+    closingDoorTimers: new Map(),
+    wallEditsRev: 1,
+    wallEdits: new Map([["lvl1", new Map([
+      ["0_0:w:0", movedSeg],
+      ["0_0:d:0", movedDoorSeg]
+    ])]]),
+    lightEdits: new Map(),
+    lightBatch: {
+      lightMetaById: new Map(),
+      useBakedRoofMask: false,
+      hideIndoorLights: false,
+      flushWeights() {},
+      attachTo() {}
+    },
+    wallEditor: { mountedByDoorKey: new Map(), applyDoorStateToMounted: () => false },
+    resolveVirtualWall(_lid, kind, sk, idx) {
+      if (sk === "0_0" && kind === "w" && idx === 0) return movedSeg;
+      if (sk === "0_0" && kind === "d" && idx === 0) return movedDoorSeg;
+      return null;
+    }
+  });
+
+  // Token at x=1000 loads sectors 0_0, 1_0, 2_0 simultaneously -> exactly 1 canonical edge per moved wall/door
+  ctrl.updateSimAndLightBubbles(true);
+  assert.equal(ctrl.simSectors.has("lvl1::0_0"), true);
+  assert.equal(ctrl.simSectors.has("lvl1::1_0"), true);
+  assert.equal(ctrl.simSectors.has("lvl1::2_0"), true);
+  assert.equal(levelEdges.size, 2, "must have exactly 1 canonical edge for moved wall and 1 for moved door (no mmv duplicates)");
+  assert.ok(levelEdges.has("mw_lvl1_0_0_0"));
+  assert.ok(levelEdges.has("md_lvl1::0_0_0"));
+
+  // Move token to x=2500 -> 0_0 unloads while 1_0 & 2_0 remain -> shared canonical wall edge must survive
+  tok.center = { x: 2500, y: 500 };
+  ctrl.updateSimAndLightBubbles(false);
+  assert.equal(ctrl.simSectors.has("lvl1::0_0"), false);
+  assert.equal(ctrl.simSectors.has("lvl1::1_0"), true);
+  assert.equal(ctrl.simSectors.has("lvl1::2_0"), true);
+  assert.ok(levelEdges.has("mw_lvl1_0_0_0"), "shared moved wall edge must survive unloading origSk while target sector stays loaded");
+  assert.ok(levelEdges.has("md_lvl1::0_0_0"), "shared moved door edge must survive unloading origSk while target sector stays loaded");
+
+  // Toggle moved door open and closed while only target sector 1_0 is loaded
+  const doorInfo = ctrl._resolveDoorByKey("lvl1::0_0_0");
+  ctrl._applyDoorStateLocal(doorInfo, 1, { playSound: false, deferRefresh: true });
+  assert.equal(levelEdges.has("md_lvl1::0_0_0"), false, "opening moved door must remove canonical edge");
+  ctrl._applyDoorStateLocal(doorInfo, 0, { playSound: false, deferRefresh: true });
+  assert.equal(levelEdges.has("md_lvl1::0_0_0"), true, "closing moved door while target sector is loaded must restore canonical edge");
+  assert.equal(levelEdges.size, 2);
+
+  // Move token far away to (4500, 4500) -> all 3 sectors unload -> edges must be cleanly removed
+  tok.center = { x: 4500, y: 4500 };
+  ctrl.updateSimAndLightBubbles(false);
+  assert.equal(levelEdges.has("mw_lvl1_0_0_0"), false, "moved wall edge must be removed once last referencing sector unloads");
+  assert.equal(levelEdges.has("md_lvl1::0_0_0"), false, "moved door edge must be removed once last referencing sector unloads");
+});
+
+test("Audit #9 & #12: TokenImpostorLayer blocks unmounted multi-level wall leaks and incompatible special detection modes", async () => {
+  installBaseGlobals();
+  globalThis.game.user = { id: "p1", isGM: false };
+
+  const upperLevel = { id: "upper", elevation: { bottom: 10, top: 20 } };
+  const groundLevel = { id: "ground", elevation: { bottom: 0, top: 10 } };
+  let groundWallBlocked = true;
+
+  globalThis.CONFIG.specialStatusEffects = { INVISIBLE: "invisible", BURROW: "burrow", BLIND: "blind" };
+  globalThis.CONFIG.Canvas.detectionModes = {
+    seeInvisibility: { id: "seeInvisibility", walls: true, type: 0, imprecise: false },
+    feelTremor: { id: "feelTremor", walls: false, type: 2, imprecise: false }
+  };
+  globalThis.CONFIG.Canvas.polygonBackends = {
+    sight: {
+      testCollision(_origin, _dest, cfg) {
+        return cfg.level === groundLevel ? groundWallBlocked : false;
+      }
+    }
+  };
+  globalThis.foundry = { canvas: { perception: { DetectionMode: { DETECTION_TYPES: { SIGHT: 0, SOUND: 1, MOVE: 2 } } } } };
+
+  const observerDoc = {
+    id: "pc1",
+    level: "upper",
+    detectionModes: {
+      basicSight: { enabled: true, range: 60 },
+      seeInvisibility: { enabled: true, range: 60 }
+    },
+    hasStatusEffect: () => false
+  };
+  const vs = {
+    active: true,
+    isBlinded: false,
+    blinded: { blind: false, burrow: false, darkness: false },
+    x: 100, y: 100, elevation: 15,
+    origin: { x: 100, y: 100, elevation: 15 },
+    level: upperLevel,
+    radius: 1200,
+    data: { level: "upper", walls: true, radius: 1200, priority: 0 },
+    los: { contains: () => true, getBounds: () => ({ x: 0, y: 0, width: 2000, height: 2000 }) },
+    object: { document: observerDoc }
+  };
+
+  globalThis.canvas = {
+    level: upperLevel,
+    grid: { size: 100 },
+    dimensions: { size: 100, distance: 5 },
+    scene: {
+      id: "scML",
+      tokenVision: true,
+      levels: new Map([["upper", upperLevel], ["ground", groundLevel]]),
+      testSurfaceCollision: () => false
+    },
+    visibility: {
+      tokenVision: true,
+      // Simulates Foundry v14 falling back to canvas.level ("upper") when object is omitted -> returns true
+      testVisibility: () => true
+    },
+    effects: { visionSources: new Set([vs]), lightSources: new Set() },
+    tokens: { objects: {} }
+  };
+
+  const { TokenImpostorLayer } = await import("../scripts/token-impostors.mjs");
+  const imp = new TokenImpostorLayer({}, { _nativeTokensActive: false });
+  const visCtx = imp._collectVisionCheckers();
+
+  // #9: Unmounted NPC on lower "ground" level behind a ground-level wall must be hidden
+  const lowerNpc = {
+    id: "npc_lower", viewed: true, alpha: 1, isLazyDelta: true, _object: null,
+    _source: { x: 300, y: 100, width: 1, height: 1, elevation: 0, level: "ground", hidden: false }
+  };
+  groundWallBlocked = true;
+  assert.equal(imp._computeTokenAlpha(lowerNpc, visCtx).alpha, 0, "unmounted lower-level NPC behind ground wall must NOT leak");
+
+  // #9b: Adding a second vision source (Token B) on "ground" behind walls (los.contains -> false) must NOT bypass target-level LOS
+  const vsGroundBlocked = {
+    active: true,
+    isBlinded: false,
+    blinded: { blind: false, burrow: false, darkness: false },
+    x: 5000, y: 5000, elevation: 0,
+    origin: { x: 5000, y: 5000, elevation: 0 },
+    level: groundLevel,
+    radius: 600,
+    data: { level: "ground", walls: true, radius: 600, priority: 0 },
+    los: { contains: () => false, getBounds: () => ({ x: 4400, y: 4400, width: 1200, height: 1200 }) },
+    object: { document: { id: "pc2", level: "ground", detectionModes: { basicSight: { enabled: true, range: 60 } }, hasStatusEffect: () => false } }
+  };
+  canvas.effects.visionSources.add(vsGroundBlocked);
+  const visCtxTwo = imp._collectVisionCheckers();
+  assert.equal(imp._computeTokenAlpha(lowerNpc, visCtxTwo).alpha, 0, "blocked ground-level Token B must NOT bypass target-level LOS for upper Token A");
+  canvas.effects.visionSources.delete(vsGroundBlocked);
+
+  groundWallBlocked = false;
+  assert.equal(imp._computeTokenAlpha(lowerNpc, visCtx).alpha, 1, "unmounted lower-level NPC in open courtyard must be visible");
+
+  // #12a: Unmounted BURROWED NPC on same level must NOT be revealed by seeInvisibility (walls: true)
+  const burrowedNpc = {
+    id: "npc_burrow", viewed: true, alpha: 1, isLazyDelta: false, _object: null,
+    _source: { x: 200, y: 100, width: 1, height: 1, elevation: 15, level: "upper", hidden: false },
+    hasStatusEffect: (st) => st === "burrow"
+  };
+  assert.equal(imp._computeTokenAlpha(burrowedNpc, visCtx).alpha, 0, "seeInvisibility must NOT reveal unmounted burrowed NPC");
+
+  // Adding feelTremor (walls: false) within range allows detecting burrowed NPC
+  observerDoc.detectionModes.feelTremor = { enabled: true, range: 60 };
+  assert.equal(imp._computeTokenAlpha(burrowedNpc, visCtx).alpha, 1, "feelTremor within range must allow burrowed NPC");
+  delete observerDoc.detectionModes.feelTremor;
+
+  // #12b: Blinded observer with seeInvisibility must NOT reveal unmounted invisible NPC
+  const invisNpc = {
+    id: "npc_invis", viewed: true, alpha: 1, isLazyDelta: false, _object: null,
+    _source: { x: 200, y: 100, width: 1, height: 1, elevation: 15, level: "upper", hidden: false },
+    hasStatusEffect: (st) => st === "invisible"
+  };
+  vs.blinded.blind = true;
+  assert.equal(imp._computeTokenAlpha(invisNpc, visCtx).alpha, 0, "blinded observer with seeInvisibility must NOT reveal invisible NPC");
+  vs.blinded.blind = false;
+  assert.equal(imp._computeTokenAlpha(invisNpc, visCtx).alpha, 1, "sighted observer with seeInvisibility within range must see invisible NPC");
+});
+
+test("Audit #22: TokenStreamer.onTokenDrawn preserves active-turn and targeted tokens at macro zoom", async () => {
+  installBaseGlobals();
+  globalThis.game.combat = { started: true, combatant: { sceneId: "sc1", tokenId: "tok_turn" } };
+  const { TokenStreamer } = await import("../scripts/token-streamer.mjs");
+  const ts = new TokenStreamer({});
+  ts.enabled = true;
+  ts.sceneId = "sc1";
+  ts._nativeTokensActive = false; // macro/orbital zoom
+  ts._lastVp = { x0: 0, y0: 0, x1: 5000, y1: 5000, scale: 0.05 };
+  ts._lastLodDetail = false;
+  ts.impostors.queueUpsertToken = () => {};
+  ts._queueSyncMicrotask = () => {};
+
+  const makeTok = (id, extra = {}) => ({
+    destroyed: false, isPreview: false, controlled: false, renderable: true,
+    mesh: { destroyed: false, renderable: true },
+    targeted: new Set(),
+    document: { id, parent: { id: "sc1" } },
+    ...extra
+  });
+
+  const turnTok = makeTok("tok_turn");
+  const targetedTok = makeTok("tok_tgt", { targeted: new Set([{ id: "u1" }]) });
+  const plainTok = makeTok("tok_plain");
+
+  ts.onTokenDrawn(turnTok);
+  ts.onTokenDrawn(targetedTok);
+  ts.onTokenDrawn(plainTok);
+  await Promise.resolve();
+
+  assert.equal(turnTok.renderable, true, "active-turn token must remain renderable on macro zoom after draw");
+  assert.equal(turnTok.mesh.renderable, true);
+  assert.equal(targetedTok.renderable, true, "targeted token must remain renderable on macro zoom after draw");
+  assert.equal(targetedTok.mesh.renderable, true);
+  assert.equal(plainTok.renderable, false, "plain uncontrolled token must still be hidden on macro zoom after draw");
+  assert.equal(plainTok.mesh.renderable, false);
+});
+
+test("Round 2 #2 & #4: _passesTargetLevelLOS enforces originLevel surface [0,t] and per-source range/light; senseInvisibility does not leak non-invisible burrowed tokens", async () => {
+  installBaseGlobals();
+  globalThis.game.user = { id: "p1", isGM: false };
+
+  const upperLevel = { id: "upper", elevation: { bottom: 10, top: 20 } };
+  const groundLevel = { id: "ground", elevation: { bottom: 0, top: 10 } };
+  let originSurfaceBlocked = false;
+  let groundWallBlocked = false;
+  let targetInLight = false;
+
+  class MockDetectionModeInvisibility {}
+  globalThis.CONFIG.specialStatusEffects = { INVISIBLE: "invisible", BURROW: "burrow", BLIND: "blind" };
+  globalThis.CONFIG.Canvas.detectionModes = {
+    seeInvisibility: Object.assign(new MockDetectionModeInvisibility(), { id: "seeInvisibility", walls: true, type: 0, imprecise: false }),
+    senseInvisibility: Object.assign(new MockDetectionModeInvisibility(), { id: "senseInvisibility", walls: false, type: 3, imprecise: false }),
+    feelTremor: { id: "feelTremor", walls: false, type: 2, imprecise: false }
+  };
+  globalThis.CONFIG.Canvas.polygonBackends = {
+    sight: {
+      testCollision(_origin, _dest, cfg) {
+        return cfg.level === groundLevel ? groundWallBlocked : false;
+      }
+    }
+  };
+  globalThis.foundry = {
+    canvas: {
+      perception: {
+        DetectionMode: { DETECTION_TYPES: { SIGHT: 0, SOUND: 1, MOVE: 2, OTHER: 3 } },
+        DetectionModeInvisibility: MockDetectionModeInvisibility
+      }
+    }
+  };
+
+  const upperDoc = {
+    id: "pc_upper",
+    level: "upper",
+    detectionModes: {
+      basicSight: { enabled: true, range: 60 },
+      senseInvisibility: { enabled: true, range: 60 }
+    },
+    hasStatusEffect: () => false
+  };
+  const vsUpper = {
+    active: true,
+    isBlinded: false,
+    blinded: { blind: false, burrow: false, darkness: false },
+    x: 100, y: 100, elevation: 15,
+    origin: { x: 100, y: 100, elevation: 15 },
+    level: upperLevel,
+    radius: 1200,
+    lightRadius: Infinity,
+    data: { level: "upper", walls: true, radius: 1200, lightRadius: Infinity, priority: 0 },
+    los: { contains: () => true, getBounds: () => ({ x: 0, y: 0, width: 2000, height: 2000 }) },
+    object: { document: upperDoc }
+  };
+
+  // Second vision source on groundLevel in pitch dark (radius=0) with unobstructed LOS to target
+  const vsGroundDark = {
+    active: true,
+    isBlinded: false,
+    blinded: { blind: false, burrow: false, darkness: false },
+    x: 350, y: 100, elevation: 0,
+    origin: { x: 350, y: 100, elevation: 0 },
+    level: groundLevel,
+    radius: 0,
+    lightRadius: Infinity,
+    data: { level: "ground", walls: true, radius: 0, lightRadius: Infinity, priority: 0 },
+    los: { contains: () => true, getBounds: () => ({ x: 0, y: 0, width: 2000, height: 2000 }) },
+    shape: { contains: () => false },
+    object: { document: { id: "pc_ground", level: "ground", detectionModes: { lightPerception: { enabled: true, range: null } }, hasStatusEffect: () => false } }
+  };
+
+  globalThis.canvas = {
+    level: upperLevel,
+    grid: { size: 100 },
+    dimensions: { size: 100, distance: 5 },
+    scene: {
+      id: "scML2",
+      tokenVision: true,
+      levels: new Map([["upper", upperLevel], ["ground", groundLevel]]),
+      testSurfaceCollision(_o, _d, cfg) {
+        if (cfg.level === upperLevel && cfg.tMin === 0 && cfg.tMax < 1) return originSurfaceBlocked;
+        return false;
+      }
+    },
+    visibility: {
+      tokenVision: true,
+      testVisibility: () => true
+    },
+    effects: {
+      visionSources: new Set([vsUpper]),
+      lightSources: new Set(),
+      testInsideLight: () => targetInLight
+    },
+    tokens: { objects: {} }
+  };
+
+  const { TokenImpostorLayer } = await import("../scripts/token-impostors.mjs");
+  const imp = new TokenImpostorLayer({}, { _nativeTokensActive: false });
+
+  const lowerNpc = {
+    id: "npc_lower2", viewed: true, alpha: 1, isLazyDelta: true, _object: null,
+    _source: { x: 300, y: 100, width: 1, height: 1, elevation: 0, level: "ground", hidden: false }
+  };
+
+  // #2a: originLevel opaque surface slab on [0, t] (0 < t < 1) must block upper observer seeing lowerNpc
+  originSurfaceBlocked = true;
+  groundWallBlocked = false;
+  assert.equal(imp._computeTokenAlpha(lowerNpc, imp._collectVisionCheckers()).alpha, 0, "originLevel surface slab on [0, t] must block multi-level impostor");
+  originSurfaceBlocked = false;
+  assert.equal(imp._computeTokenAlpha(lowerNpc, imp._collectVisionCheckers()).alpha, 1, "removing originLevel surface slab reveals lowerNpc");
+
+  // #2b: upper observer blocked by ground wall + ground observer has radius=0 in dark room (unbounded vs.los=true) -> must stay hidden
+  groundWallBlocked = true;
+  targetInLight = false;
+  canvas.effects.visionSources.add(vsGroundDark);
+  assert.equal(imp._computeTokenAlpha(lowerNpc, imp._collectVisionCheckers()).alpha, 0, "dark ground observer with radius=0 must NOT leak via unbounded vs.los");
+
+  // If ground observer is out of darkvision range in a dark room -> must stay hidden
+  vsGroundDark.radius = 40;
+  vsGroundDark.data.radius = 40;
+  assert.equal(imp._computeTokenAlpha(lowerNpc, imp._collectVisionCheckers()).alpha, 0, "ground observer whose radius does not reach target in darkness must NOT leak");
+
+  // Once a light illuminates target, ground observer's lightPerception sees it through unobstructed ground LOS
+  targetInLight = true;
+  assert.equal(imp._computeTokenAlpha(lowerNpc, imp._collectVisionCheckers()).alpha, 1, "lit target within ground observer lightPerception + LOS must be visible");
+  canvas.effects.visionSources.delete(vsGroundDark);
+
+  // #4: senseInvisibility (walls: false) must NOT reveal a non-invisible burrowed token
+  const burrowedOnlyNpc = {
+    id: "npc_burrow_only", viewed: true, alpha: 1, isLazyDelta: false, _object: null,
+    _source: { x: 200, y: 100, width: 1, height: 1, elevation: 15, level: "upper", hidden: false },
+    hasStatusEffect: (st) => st === "burrow"
+  };
+  assert.equal(imp._computeTokenAlpha(burrowedOnlyNpc, imp._collectVisionCheckers()).alpha, 0, "senseInvisibility must NOT reveal non-invisible burrowed token");
+
+  // Whereas a token that is BOTH invisible AND burrowed IS detected by senseInvisibility (walls: false)
+  const invisBurrowedNpc = {
+    id: "npc_invis_burrow", viewed: true, alpha: 1, isLazyDelta: false, _object: null,
+    _source: { x: 200, y: 100, width: 1, height: 1, elevation: 15, level: "upper", hidden: false },
+    hasStatusEffect: (st) => st === "burrow" || st === "invisible"
+  };
+  assert.equal(imp._computeTokenAlpha(invisBurrowedNpc, imp._collectVisionCheckers()).alpha, 1, "senseInvisibility (walls: false) must detect invisible+burrowed token within range");
+});
+
+test("Round 2 #5: TokenStreamer._pumpDrawQueue keeps active-turn and targeted tokens visible at macro zoom", async () => {
+  installBaseGlobals();
+  const combatants = [
+    { sceneId: "sc1", tokenId: "tok_turn" },
+    { sceneId: "sc1", tokenId: "tok_tgt" },
+    { sceneId: "sc1", tokenId: "tok_plain" }
+  ];
+  globalThis.game.combat = { started: true, combatant: combatants[0], combatants };
+  globalThis.game.combats = { contents: [globalThis.game.combat] };
+  const { TokenStreamer } = await import("../scripts/token-streamer.mjs");
+
+  const makeStreamedDoc = (id, { targeted = false, controlled = false } = {}) => {
+    const obj = {
+      destroyed: false,
+      isPreview: false,
+      controlled,
+      visible: true,
+      renderable: true,
+      drawn: false,
+      mesh: { destroyed: false, renderable: true, visible: true },
+      targeted: targeted ? new Set([{ id: "u1" }]) : new Set(),
+      x: 500, y: 500,
+      document: null,
+      async draw() { this.drawn = true; return this; }
+    };
+    const doc = {
+      id,
+      viewed: true,
+      x: 500, y: 500, width: 1, height: 1,
+      _source: { x: 500, y: 500, width: 1, height: 1 },
+      parent: { id: "sc1" },
+      _object: null,
+      get object() {
+        if (!this._object) this._object = obj;
+        return this._object;
+      }
+    };
+    obj.document = doc;
+    return { doc, obj };
+  };
+
+  const turn = makeStreamedDoc("tok_turn");
+  const tgt = makeStreamedDoc("tok_tgt", { targeted: true });
+  const plain = makeStreamedDoc("tok_plain");
+
+  const objectsContainer = {
+    children: [],
+    addChild(o) { o.parent = this; this.children.push(o); return o; }
+  };
+  globalThis.canvas = {
+    ready: true,
+    grid: { size: 100 },
+    scene: {
+      id: "sc1",
+      tokens: new Map([["tok_turn", turn.doc], ["tok_tgt", tgt.doc], ["tok_plain", plain.doc]])
+    },
+    tokens: {
+      objects: objectsContainer,
+      createObject(doc) { doc._object = doc.object; return doc._object; }
+    },
+    perception: { update() {} }
+  };
+
+  const ts = new TokenStreamer({ isTokenUnderBakedRoof: () => false });
+  ts.enabled = true;
+  ts.sceneId = "sc1";
+  ts._nativeTokensActive = false; // macro zoom
+  ts._lastVp = { x0: 0, y0: 0, x1: 5000, y1: 5000, scale: 0.05 };
+  ts.impostors.setFadeOverride = () => {};
+  ts.impostors.upsertToken = () => {};
+  ts.impostors.flush = () => {};
+  ts._scheduleDrawPump = () => {};
+
+  ts._drawQueue.push(
+    { doc: turn.doc, distSq: 0 },
+    { doc: tgt.doc, distSq: 0 },
+    { doc: plain.doc, distSq: 0 }
+  );
+  ts._queuedIds.add("tok_turn");
+  ts._queuedIds.add("tok_tgt");
+  ts._queuedIds.add("tok_plain");
+
+  while (ts._drawQueue.length > 0) {
+    await ts._pumpDrawQueue();
+  }
+
+  assert.equal(turn.obj.drawn, true);
+  assert.equal(tgt.obj.drawn, true);
+  assert.equal(plain.obj.drawn, true);
+  assert.equal(turn.obj.renderable, true, "active-turn token drawn via _pumpDrawQueue must stay renderable at macro zoom");
+  assert.equal(turn.obj.mesh.renderable, true);
+  assert.equal(tgt.obj.renderable, true, "targeted token drawn via _pumpDrawQueue must stay renderable at macro zoom");
+  assert.equal(tgt.obj.mesh.renderable, true);
+  assert.equal(plain.obj.renderable, false, "inactive non-targeted combatant drawn via _pumpDrawQueue must stay hidden at macro zoom");
+  assert.equal(plain.obj.mesh.renderable, false);
 });

@@ -8,16 +8,6 @@ import { installSheetPerfEngine, refreshSheetPerfSettings } from "./perf-sheets.
 import { installLazyChatEngine, refreshLazyChatSettings } from "./perf-chat.mjs";
 import { installUiPerfEngine, refreshUiPerfSettings } from "./perf-ui.mjs";
 import { installWebpUploadEngine } from "./perf-webp-upload.mjs";
-import {
-  installWorldOptimizerUi,
-  openWorldOptimizer,
-  installAutoUnpackEngine,
-  installActivityTracker,
-  scheduleAutoArchiveCheck,
-  SETTING_AUTO_CONFIG,
-  SETTING_ACTIVITY_MAP,
-  DEFAULT_AUTOMATION_CONFIG
-} from "./world-optimizer.mjs";
 import { MAX_LOS_RADIUS_PX } from "./boundless-lighting.mjs";
 import { MODULE_ID } from "./utils.mjs";
 import { registerWrapper } from "./wrapper.mjs";
@@ -352,18 +342,6 @@ export function registerBoundlessHooks(controller) {
         default: "auto",
         onChange: (value) => controller.applyVramProfile(value)
       });
-      game.settings.register(MODULE_ID, SETTING_AUTO_CONFIG, {
-        scope: "world",
-        config: false,
-        type: Object,
-        default: { ...DEFAULT_AUTOMATION_CONFIG, autoPackTypes: { ...DEFAULT_AUTOMATION_CONFIG.autoPackTypes } }
-      });
-      game.settings.register(MODULE_ID, SETTING_ACTIVITY_MAP, {
-        scope: "world",
-        config: false,
-        type: Object,
-        default: {}
-      });
     }
     syncPerfConfigFromSettings();
     controller.applyVramProfile();
@@ -388,17 +366,12 @@ export function registerBoundlessHooks(controller) {
     installLazyChatEngine();
     installUiPerfEngine();
     installWebpUploadEngine();
-    installWorldOptimizerUi();
-    installAutoUnpackEngine();
-    installActivityTracker();
-    if (controller) controller.openWorldOptimizer = openWorldOptimizer;
   });
 
   Hooks.once("ready", () => {
     const mod = game.modules?.get?.(MODULE_ID);
     if (mod) mod.api = controller;
     controller._ensureSocket();
-    scheduleAutoArchiveCheck();
   });
 
   Hooks.on("canvasReady", (c) => {
@@ -429,11 +402,10 @@ export function registerBoundlessHooks(controller) {
   const isRuntimeReady = () => Boolean(controller.active && !controller._mounting && globalThis.canvas?.ready);
 
   Hooks.on("canvasPan", () => {
-    if (!isRuntimeReady() || controller._restoringCamera) return;
+    if (!isRuntimeReady()) return;
     const now = performance.now();
     controller._lastPanMs = now;
     controller._updateCameraVelocity(now);
-    controller.scheduleCameraSave();
     controller.updatePyramid();
     controller.scheduleViewportLightSync(180, { debounce: true });
     controller.selectionOverlay?.refresh?.(false);
@@ -601,7 +573,7 @@ export function registerBoundlessHooks(controller) {
     controller.tokenStreamer.onTokenCreated(doc);
     controller._depthDirty = true;
     controller._roofTokenOccDirty = true;
-    queueTokenBatchFlush({ bubbles: true, voidFilter: true, voidFilterForce: true });
+    queueTokenBatchFlush({ bubbles: true, voidFilter: true, voidFilterForce: true, chunks: true });
   });
 
   Hooks.on("deleteToken", (doc) => {
@@ -611,7 +583,7 @@ export function registerBoundlessHooks(controller) {
     controller._depthDirty = true;
     controller._roofTokenOccDirty = true;
     const needOcc = !_tokBatchOcclusion && controller.needsOcclusionRefreshNear(doc);
-    queueTokenBatchFlush({ bubbles: true, selection: true, voidFilter: true, occlusion: needOcc });
+    queueTokenBatchFlush({ bubbles: true, selection: true, voidFilter: true, occlusion: needOcc, chunks: true });
   });
 
   Hooks.on("updateActor", (actor, changes) => {
@@ -689,7 +661,6 @@ export function registerBoundlessHooks(controller) {
     }
     controller.lightBatch?.clearPolyCacheDB?.(sid, worldId)?.catch?.(() => {});
     try {
-      localStorage.removeItem(`boundless.camera.${worldId}.${sid}`);
       const fogPrefix = `boundless.fog.v2.${worldId}.${sid}.`;
       const keysToDel = [];
       for (let i = 0; i < localStorage.length; i++) {

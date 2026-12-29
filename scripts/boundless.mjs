@@ -156,13 +156,10 @@ class MegaWorld1000 {
   tileEditsRev = 0;
   _socketRegistered = false;
 
-  // Camera persistence (F5) & zoom bounds
+  // Camera zoom bounds & motion tracking
   _worldMinScale = WORLD_MIN_SCALE;
   _origScaleMin = null;
   _origScaleMax = null;
-  _camSaveTimer = null;
-  _beforeUnloadFn = null;
-  _restoringCamera = false;
   isCameraFlying = false;
   _lastPanMs = 0;
   _camPrevX = null;
@@ -583,16 +580,17 @@ class MegaWorld1000 {
     this._cachedSceneId = null;
   }
 
-  mount(scene) {
+  mount(scene, { clearTextures = false } = {}) {
     if (globalThis.game?.settings?.get?.("core", "noCanvas")) {
       return Promise.resolve();
     }
     const switchingScene = Boolean(this._cachedSceneId && scene?.id !== this._cachedSceneId);
-    this.unmount({ clearTextures: switchingScene });
+    const shouldClear = Boolean(clearTextures || switchingScene);
+    this.unmount({ clearTextures: shouldClear });
     const cfg = scene?.flags?.[MODULE_ID];
     const anyLevelFlag = Boolean(scene?.levels?.some?.(l => l.flags?.[MODULE_ID]?.enabled));
     if (!cfg?.enabled && !anyLevelFlag) {
-      if (switchingScene) this.clearSceneCache();
+      if (shouldClear) this.clearSceneCache();
       return Promise.resolve();
     }
     this._restoreStandardCulling?.();
@@ -673,9 +671,6 @@ class MegaWorld1000 {
     // Allow full seamless zoom-out across giant worlds and deep 2.5x combat zoom-in
     this._recomputeWorldMinScale();
 
-    // Persist camera on F5 / tab close and restore last saved view immediately before tile streaming starts
-    this._beforeUnloadFn = () => this._saveCameraNow();
-    window.addEventListener("beforeunload", this._beforeUnloadFn);
     this.applyVramProfile();
     const glView = canvas.app?.view;
     if (glView && typeof glView.addEventListener === "function") {
@@ -755,7 +750,6 @@ class MegaWorld1000 {
       glView.addEventListener("webglcontextlost", this._webglContextLostFn, false);
       glView.addEventListener("webglcontextrestored", this._webglContextRestoredFn, false);
     }
-    this._restoreCamera(scene);
 
     // Soft lighting/coloration/fog blur does not need 2x HiDPI FBO fill-rate
     // (keep `effects.background.lighting` at full native resolution so lights with contrast/saturation stay sharp).
@@ -1022,9 +1016,6 @@ class MegaWorld1000 {
   unmount({ clearTextures = false } = {}) {
     const wasActive = this.active;
     const prevSceneId = this._mountedSceneId;
-    if (wasActive) {
-      this._saveCameraNow(true, prevSceneId);
-    }
     this.active = false;
     this._mountedSceneId = null;
     this._mounting = false;
@@ -1045,14 +1036,6 @@ class MegaWorld1000 {
     }
     this._lastRoofOccSyncSig = "";
     this.manifest = null;
-    if (this._camSaveTimer !== null) {
-      clearTimeout(this._camSaveTimer);
-      this._camSaveTimer = null;
-    }
-    if (this._beforeUnloadFn) {
-      window.removeEventListener("beforeunload", this._beforeUnloadFn);
-      this._beforeUnloadFn = null;
-    }
     if (this._webglContextLostFn && this._webglContextLostView) {
       this._webglContextLostView.removeEventListener("webglcontextlost", this._webglContextLostFn, false);
     }
@@ -1062,7 +1045,6 @@ class MegaWorld1000 {
     this._webglContextLostFn = null;
     this._webglContextRestoredFn = null;
     this._webglContextLostView = null;
-    this._restoringCamera = false;
     this.isCameraFlying = false;
     this._lastPanMs = 0;
     this._camPrevX = null;
@@ -1096,6 +1078,8 @@ class MegaWorld1000 {
     this.lightEdits.clear();
     this.soundEdits.clear();
     this.tileEdits.clear();
+    this._resolvedTileCache = null;
+    this._resolvedTileCacheRev = -1;
     this._lightRebuildScheduled = false;
     this._chunkRefreshQueued = false;
     this._chunkRefreshNeedPyramid = false;
@@ -1184,6 +1168,7 @@ class MegaWorld1000 {
     this._waitingForRoofsBeforeIndoor = false;
     this._roofMaskBaking = false;
     this._roofMaskGen++;
+    this._bakingRoofMaskUrls?.clear?.();
     this._depthDirty = false;
     this._depthElevSyncNeeded = false;
 
@@ -1256,6 +1241,9 @@ class MegaWorld1000 {
 
     this.levelLayers.clear();
     this.visibleLevelLayers = [];
+    this._orderedLayersSrc = null;
+    this._orderedLayersCache = null;
+    this._orderedLayersViewId = "";
     if (clearTextures) {
       this.clearSceneCache();
     } else {

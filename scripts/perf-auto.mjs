@@ -1122,7 +1122,18 @@ export function disposeStaleSceneVramTextures() {
   const protectedBts = new Set();
   const protectTex = (t) => {
     const bt = t?.baseTexture ?? (t?.realWidth !== undefined ? t : null);
-    if (bt) protectedBts.add(bt);
+    if (!bt || protectedBts.has(bt)) return;
+    protectedBts.add(bt);
+    const layered = bt.__empyreaLayered;
+    if (layered && typeof layered === "object") {
+      if (layered.layerTextures && typeof layered.layerTextures.values === "function") {
+        for (const lt of layered.layerTextures.values()) protectTex(lt);
+      }
+      protectTex(layered.postMaskTex);
+      protectTex(layered.scratchTexture);
+      protectTex(layered.ringTextures?.base);
+      protectTex(layered.ringTextures?.top);
+    }
   };
   const protectUniforms = (u) => {
     if (!u || typeof u !== "object") return;
@@ -1190,17 +1201,21 @@ export function disposeStaleSceneVramTextures() {
   let disposed = 0;
   let bytes = 0;
 
+  const BaseRenderTexture = globalThis.PIXI?.BaseRenderTexture;
   const list = managed.slice();
   for (let i = 0; i < list.length; i++) {
     const bt = list[i];
-    if (!bt || bt.destroyed || bt.isRenderTexture) continue;
-    if (bt._boundlessManaged || protectedBts.has(bt)) continue;
+    if (!bt || bt.destroyed || bt.isRenderTexture || bt.framebuffer) continue;
+    if (BaseRenderTexture && bt instanceof BaseRenderTexture) continue;
+    if (bt._boundlessManaged || bt.__empyreaLayered || bt.__empyreaLayeredAsset || protectedBts.has(bt)) continue;
     const w = bt.realWidth || bt.width || 0;
     const h = bt.realHeight || bt.height || 0;
     if (w * h < 1024 * 1024) continue;
 
-    const rawUrl = bt.resource?.url;
-    if (!rawUrl || typeof rawUrl !== "string") continue;
+    const rawUrl = (typeof bt.resource?.src === "string" && bt.resource.src)
+      || (typeof bt.resource?.url === "string" && bt.resource.url)
+      || "";
+    if (!rawUrl) continue;
     if (/\.(webm|mp4|m4v|ogg|ogv|mov|ktx2|dds|basis)(?:[?#]|$)/i.test(rawUrl)) continue;
     if (bt.resource?.constructor?.name?.includes?.("Compressed")) continue;
 
@@ -1464,6 +1479,7 @@ export function scheduleVisionShaderPrewarm(initialDelayMs = 200) {
     if (!renderer?.shader?.bind || !renderer?.renderTexture?.bind || !renderer?.geometry?.bind || !PIXI_NS?.RenderTexture || !PIXI_NS?.Geometry) {
       return;
     }
+    if (renderer.gl?.isContextLost?.()) return;
 
     const queue = collectUncompiledVisionShaders();
     if (!queue.length) return;
@@ -1479,10 +1495,10 @@ export function scheduleVisionShaderPrewarm(initialDelayMs = 200) {
 
       for (let i = 0; i < queue.length; i++) {
         await waitIdleSlot(800, 24);
-        if (gen !== _shaderPrewarmGen || !globalThis.canvas?.ready || !PERF_CONFIG.perfEnabled) break;
+        if (gen !== _shaderPrewarmGen || !globalThis.canvas?.ready || !PERF_CONFIG.perfEnabled || renderer.gl?.isContextLost?.()) break;
         if (isCanvasBusyForWarmup(null, 800)) {
           await new Promise((r) => setTimeout(r, 400));
-          if (gen !== _shaderPrewarmGen || !globalThis.canvas?.ready || !PERF_CONFIG.perfEnabled) break;
+          if (gen !== _shaderPrewarmGen || !globalThis.canvas?.ready || !PERF_CONFIG.perfEnabled || renderer.gl?.isContextLost?.()) break;
           if (isCanvasBusyForWarmup(null, 800)) continue;
         }
         const { shader } = queue[i];
@@ -1490,6 +1506,8 @@ export function scheduleVisionShaderPrewarm(initialDelayMs = 200) {
         if (!prog || (prog.glPrograms && Object.keys(prog.glPrograms).length > 0)) continue;
         try {
           renderer.renderTexture.bind(rt);
+          try { renderer.texture?.bind?.(null, 0); } catch {}
+          try { if (PIXI_NS.State?.for2d) renderer.state?.set?.(PIXI_NS.State.for2d()); } catch {}
           renderer.shader.bind(shader);
           renderer.geometry.bind(geom, shader);
           renderer.geometry.draw(PIXI_NS.DRAW_MODES?.TRIANGLES ?? 4, 3, 0);

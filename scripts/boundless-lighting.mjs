@@ -449,8 +449,12 @@ export const lightingMethods = {
       let movedWallsByLevelSk = (this._movedWallsCacheSig === movedWallsSig && this._movedWallsCacheMap)
         ? this._movedWallsCacheMap
         : null;
-      if (!movedWallsByLevelSk) {
+      let movedOrigEidsByLevel = (this._movedWallsCacheSig === movedWallsSig && this._movedWallsOrigEidsMap)
+        ? this._movedWallsOrigEidsMap
+        : null;
+      if (!movedWallsByLevelSk || !movedOrigEidsByLevel) {
         movedWallsByLevelSk = new Map();
+        movedOrigEidsByLevel = new Map();
         for (const layer of this.visibleLevelLayers) {
           const lid = layer.level?.id;
           const lvlEdits = lid ? this.wallEdits?.get?.(lid) : null;
@@ -459,6 +463,7 @@ export const lightingMethods = {
           const simGrid = layer.simGrid;
           if (!lvlEdits?.size || !sectors || !simSectorPx || !simGrid) continue;
           const bySk = new Map();
+          const origEids = new Set();
           for (const [wKey, ov] of lvlEdits) {
             if (!ov) continue;
             const parts = wKey.split(":");
@@ -473,20 +478,26 @@ export const lightingMethods = {
             const sy0 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.min(y1, y2) / simSectorPx)));
             const sx1 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.max(x1, x2) / simSectorPx)));
             const sy1 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.max(y1, y2) / simSectorPx)));
+            const canonEid = kind === "w" ? `mw_${lid}_${origSk}_${idx}` : `md_${lid}::${origSk}_${idx}`;
+            let spansOtherSector = false;
             for (let sy = sy0; sy <= sy1; sy++) {
               for (let sx = sx0; sx <= sx1; sx++) {
                 const tSk = `${sx}_${sy}`;
                 if (tSk === origSk) continue;
+                spansOtherSector = true;
                 let list = bySk.get(tSk);
                 if (!list) { list = []; bySk.set(tSk, list); }
-                list.push({ kind, origSk, idx, seg });
+                list.push({ kind, origSk, idx, seg, eid: canonEid });
               }
             }
+            if (spansOtherSector) origEids.add(canonEid);
           }
           if (bySk.size) movedWallsByLevelSk.set(lid, bySk);
+          if (origEids.size) movedOrigEidsByLevel.set(lid, origEids);
         }
         this._movedWallsCacheSig = movedWallsSig;
         this._movedWallsCacheMap = movedWallsByLevelSk;
+        this._movedWallsOrigEidsMap = movedOrigEidsByLevel;
       }
 
       // 2. Physics Wall Edges per Level (`level.edges`): around active tokens (controlled, player-owned,
@@ -617,8 +628,8 @@ export const lightingMethods = {
 
         for (const [fullKey, data] of this.simSectors) {
           if (!neededSim.has(fullKey)) {
-            for (const eid of data.edgeIds) data.level.edges.delete(eid);
             this.simSectors.delete(fullKey);
+            this._deleteSimSectorEdges(data);
             changedSectors.add(fullKey);
             edgesChanged = true;
           }
@@ -630,8 +641,10 @@ export const lightingMethods = {
           const level = layer.level;
           const lid = level.id;
           const movedList = movedWallsByLevelSk.get(lid)?.get(sk);
+          const movedOrigEids = movedOrigEidsByLevel.get(lid);
           if (!sec && !movedList?.length) continue;
           const edgeIds = [];
+          let sharedEdgeIds = null;
 
           if (sec?.w) {
             for (let wi = 0; wi < sec.w.length; wi++) {
@@ -640,7 +653,11 @@ export const lightingMethods = {
               const dKey = seg.door ? `${lid}::${sk}_w${wi}` : null;
               const isOpen = dKey ? (this.getCurrentDoorState(dKey, seg.ds) === 1) : false;
               const eid = `mw_${lid}_${sk}_${wi}`;
-              if (!isOpen) {
+              if (movedOrigEids?.has(eid)) {
+                if (!sharedEdgeIds) sharedEdgeIds = new Set();
+                sharedEdgeIds.add(eid);
+              }
+              if (!isOpen && !level.edges.has(eid)) {
                 const [x1, y1, x2, y2] = seg.c;
                 const threshold = buildEdgeThresholdPx(seg.threshold, pxPerFt);
                 const edge = new EdgeCls({ x: x1, y: y1 }, { x: x2, y: y2 }, {
@@ -662,7 +679,11 @@ export const lightingMethods = {
               const dKey = `${lid}::${sk}_${di}`;
               const eid = `md_${dKey}`;
               const isOpen = seg.door ? (this.getCurrentDoorState(dKey, seg.ds) === 1) : false;
-              if (!isOpen) {
+              if (movedOrigEids?.has(eid)) {
+                if (!sharedEdgeIds) sharedEdgeIds = new Set();
+                sharedEdgeIds.add(eid);
+              }
+              if (!isOpen && !level.edges.has(eid)) {
                 const threshold = buildEdgeThresholdPx(seg.threshold, pxPerFt);
                 const edge = new EdgeCls({ x: x1, y: y1 }, { x: x2, y: y2 }, {
                   id: eid, type: "wall",
@@ -677,13 +698,15 @@ export const lightingMethods = {
 
           if (movedList?.length) {
             for (let mi = 0; mi < movedList.length; mi++) {
-              const { kind, origSk, idx, seg } = movedList[mi];
+              const { kind, origSk, idx, seg, eid: canonEid } = movedList[mi];
               const dKey = seg.door
                 ? (kind === "w" ? `${lid}::${origSk}_w${idx}` : `${lid}::${origSk}_${idx}`)
                 : null;
               const isOpen = dKey ? (this.getCurrentDoorState(dKey, seg.ds) === 1) : false;
-              const eid = `mmv_${lid}_${sk}_${kind}_${origSk}_${idx}`;
-              if (!isOpen) {
+              const eid = canonEid || (kind === "w" ? `mw_${lid}_${origSk}_${idx}` : `md_${lid}::${origSk}_${idx}`);
+              if (!sharedEdgeIds) sharedEdgeIds = new Set();
+              sharedEdgeIds.add(eid);
+              if (!isOpen && !level.edges.has(eid)) {
                 const [x1, y1, x2, y2] = seg.c;
                 const threshold = buildEdgeThresholdPx(seg.threshold, pxPerFt);
                 const edge = new EdgeCls({ x: x1, y: y1 }, { x: x2, y: y2 }, {
@@ -697,7 +720,7 @@ export const lightingMethods = {
             }
           }
 
-          this.simSectors.set(fullKey, { level, edgeIds });
+          this.simSectors.set(fullKey, sharedEdgeIds ? { level, edgeIds, sharedEdgeIds } : { level, edgeIds });
           changedSectors.add(fullKey);
           edgesChanged = true;
         }
@@ -1153,20 +1176,20 @@ export const lightingMethods = {
     const wasOpen = curDs === 1;
     const differsFromBaked = isOpen !== (defaultDs === 1);
 
-    // Collect moved-wall edge keys (mmv_*) when a door was dragged via wallEdits outside its original home sector
-    const movedTargets = [];
+    // Check if the door (or any sector it was dragged into via wallEdits) is currently loaded in simSectors
     const origSk = info.sk ?? `${sx}_${sy}`;
-    if (layer?.simGrid && layer?.simSectorPx && info.kind && Number.isInteger(info.idx)) {
+    let doorInSim = this.simSectors.has(`${levelId}::${origSk}`);
+    if (!doorInSim && layer?.simGrid && layer?.simSectorPx && info.kind && Number.isInteger(info.idx)) {
       const { simGrid, simSectorPx } = layer;
       const msx0 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.min(ptA.x, ptB.x) / simSectorPx)));
       const msy0 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.min(ptA.y, ptB.y) / simSectorPx)));
       const msx1 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.max(ptA.x, ptB.x) / simSectorPx)));
       const msy1 = Math.max(0, Math.min(simGrid - 1, Math.floor(Math.max(ptA.y, ptB.y) / simSectorPx)));
-      for (let ty = msy0; ty <= msy1; ty++) {
+      for (let ty = msy0; ty <= msy1 && !doorInSim; ty++) {
         for (let tx = msx0; tx <= msx1; tx++) {
-          const tSk = `${tx}_${ty}`;
-          if (tSk !== origSk) {
-            movedTargets.push({ tSk, mEid: `mmv_${levelId}_${tSk}_${info.kind}_${origSk}_${info.idx}` });
+          if (this.simSectors.has(`${levelId}::${tx}_${ty}`)) {
+            doorInSim = true;
+            break;
           }
         }
       }
@@ -1174,14 +1197,11 @@ export const lightingMethods = {
 
     if (isOpen) {
       level?.edges?.delete(eid);
-      for (let i = 0; i < movedTargets.length; i++) {
-        level?.edges?.delete(movedTargets[i].mEid);
-      }
-    } else {
+    } else if (doorInSim) {
       const pxPerFt = (canvas.dimensions?.size || 100) / Math.max(0.001, Number(canvas.dimensions?.distance) || 5);
       const threshold = buildEdgeThresholdPx(info.threshold, pxPerFt);
-      const makeDoorEdge = (edgeId) => new EdgeCls(ptA, ptB, {
-        id: edgeId, type: "wall",
+      const edge = new EdgeCls(ptA, ptB, {
+        id: eid, type: "wall",
         move: info.move ?? 20,
         sight: info.sight ?? 20,
         light: info.light ?? 20,
@@ -1190,15 +1210,7 @@ export const lightingMethods = {
         direction: info.dir || 0,
         ...(threshold ? { threshold } : {})
       });
-      if (this.simSectors.has(`${levelId}::${origSk}`)) {
-        level?.edges?.set(eid, makeDoorEdge(eid));
-      }
-      for (let i = 0; i < movedTargets.length; i++) {
-        const { tSk, mEid } = movedTargets[i];
-        if (this.simSectors.has(`${levelId}::${tSk}`)) {
-          level?.edges?.set(mEid, makeDoorEdge(mEid));
-        }
-      }
+      level?.edges?.set(eid, edge);
     }
 
     const prevCloseTimer = this.closingDoorTimers.get(dKey);
@@ -1632,6 +1644,27 @@ export const lightingMethods = {
     });
   },
 
+  _deleteSimSectorEdges(data) {
+    if (!data?.edgeIds?.length || !data.level?.edges) return;
+    let stillShared = null;
+    if (data.sharedEdgeIds?.size && this.simSectors?.size) {
+      for (const other of this.simSectors.values()) {
+        if (other === data || other.level !== data.level || !other.sharedEdgeIds?.size) continue;
+        for (const seid of data.sharedEdgeIds) {
+          if (other.sharedEdgeIds.has(seid)) {
+            if (!stillShared) stillShared = new Set();
+            stillShared.add(seid);
+          }
+        }
+      }
+    }
+    for (let i = 0; i < data.edgeIds.length; i++) {
+      const eid = data.edgeIds[i];
+      if (stillShared?.has(eid)) continue;
+      data.level.edges.delete(eid);
+    }
+  },
+
   _invalidateChunkSimSectors(layer, chunkData = null) {
     const lid = layer?.level?.id;
     if (!lid || !this.simSectors?.size) return;
@@ -1642,8 +1675,8 @@ export const lightingMethods = {
         const fk = `${prefix}${sectorKeys[i]}`;
         const data = this.simSectors.get(fk);
         if (data) {
-          for (const eid of data.edgeIds) data.level?.edges?.delete?.(eid);
           this.simSectors.delete(fk);
+          this._deleteSimSectorEdges(data);
         }
       }
     } else {
@@ -1651,8 +1684,8 @@ export const lightingMethods = {
         if (!fk.startsWith(prefix)) continue;
         const sk = fk.slice(prefix.length);
         if (!layer.spec?.sectors?.[sk]) {
-          for (const eid of data.edgeIds) data.level?.edges?.delete?.(eid);
           this.simSectors.delete(fk);
+          this._deleteSimSectorEdges(data);
         }
       }
     }

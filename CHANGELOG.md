@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.1
+
+- Remove World Optimizer subsystem (UI, world settings, styles, and localization strings) and remove F5 camera position persistence from `localStorage`
+- Fix scene baking, manifest reload, and virtual layer editing reliability: wrap virtual wall and tile edits in `ForcedReplacement` to cleanly clear reset defaults and flags, revert wall placeables/quadtree/sheets and level flags on failed `scene.update`, detect newly added unbaked levels, suppress mid-commit auto-mounts, and flush texture/manifest caches on `manifestRev` updates
+- Fix multi-level lighting, LOS, streaming, and token impostor parity: honor Foundry v14 tile anchor, rotation, scale, and hidden flags in `isLightIndoor`, emit canonical edges for moved virtual walls and doors, block cross-level wall leaks and invalid `senseInvisibility` burrowed visibility in `TokenImpostorLayer`, keep active-turn and targeted tokens visible at macro zoom in `TokenStreamer`, fix `MegaAudioStreamer` sound edits and sparse foreground `fgZ0` visibility, and pin `z=1` tiles across `applyVramProfile` switches
+- Fix vanilla Foundry v14 CPU/GPU parity and module compatibility: protect `BaseRenderTexture` and `empyrea-api` rig/ring textures during stale VRAM cleanup while freeing stale `ImageBitmapResource` textures, compute edge intersections before cloning in `fastIdentifySweepEdges`, invalidate `staticSweepWrapper` on `PointDarknessSource` mutations, key `CanvasVisibility.testVisibility` cache on level and elevation, isolate `PIXI.EventBoundary` drag hitTest skips to `canvas.stage`, sort dirty children in `TokenUiBatcher`, isolate concurrent draws in `SharedVideoTokenPool`, and bypass `TextEditor.enrichHTML` caching for case-insensitive `&reference[...]` links
+
 ## 1.5.0
 
 - Optimize CPU document, combat, and startup pipelines: fast resource-only `Actor#reset` skipping unchanged items (preserving `equipment` with `armor.magicalBonus`, conditional/resource-formula effects, and deep `dnd5e` activity formulas), drag-clone `ActorDelta` synthetic actor reuse with Copy-on-Write protection (eliminating 300-550 ms unlinked drag-start freezes), lazy pre-create `TokenDocument` delta guards with proper `initial -> derived -> final` effect ordering, boot micro-caches during `Game#initializeDocuments` (auto-tearing down before `setup` with `empyrea-api` and `dae` compatibility), and deferred `prepareDerivedData` for unattached world items

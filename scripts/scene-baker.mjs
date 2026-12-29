@@ -44,6 +44,20 @@ const UPLOAD_CONCURRENCY = 4;
 const DOC_CREATE_BATCH_SIZE = 250;
 const UNBAKE_MAX_IMAGE_PX = 8192;
 const VIDEO_EXT_RE = /\.(webm|mp4|m4v|ogv)([?#]|$)/i;
+
+function suppressAutoMountForScene(controller, sceneId) {
+  if (!controller || !sceneId) return;
+  if (!controller._suppressAutoMountCounts) controller._suppressAutoMountCounts = new Map();
+  controller._suppressAutoMountCounts.set(sceneId, (controller._suppressAutoMountCounts.get(sceneId) || 0) + 1);
+}
+
+function releaseAutoMountForScene(controller, sceneId) {
+  const counts = controller?._suppressAutoMountCounts;
+  if (!counts || !sceneId) return;
+  const next = (counts.get(sceneId) || 0) - 1;
+  if (next > 0) counts.set(sceneId, next);
+  else counts.delete(sceneId);
+}
 const INTERACTIVE_TILE_FLAG_MODULES = [
   "multiface-tiles",
   "monks-active-tiles",
@@ -729,7 +743,9 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
   if (!selectedOrigIndices.length) throw new Error("No levels selected for baking.");
 
   // Guard against direct API re-baking of an already-baked scene (which would overwrite the manifest with empty geometry)
-  const sceneHasBoundless = Boolean(sourceScene.flags?.[MODULE_ID]?.enabled || sourceScene.flags?.[MODULE_ID]?.manifestUrl);
+  const sceneCfg = sourceScene.flags?.[MODULE_ID] || {};
+  const sceneHasBoundless = Boolean(sceneCfg.enabled || sceneCfg.manifestUrl);
+  const sceneLevelId = sceneCfg.levelId || null;
   const origMultiLevel = origLevels.length > 1;
   const origDims = typeof sourceScene.getDimensions === "function" ? sourceScene.getDimensions() : null;
   const origSceneBounds = origDims
@@ -743,7 +759,8 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
   const allSelectedAlreadyBaked = selectedOrigIndices.every((idx) => {
     const lvl = origLevels[idx];
     const lFlags = lvl?.flags?.[MODULE_ID];
-    const hasManifest = Boolean(lFlags?.manifestUrl || (sceneHasBoundless && lFlags?.enabled !== false));
+    const coveredByScene = sceneHasBoundless && lFlags?.enabled !== false && (!sceneLevelId || lvl.id === sceneLevelId);
+    const hasManifest = Boolean((lFlags?.manifestUrl && lFlags?.enabled !== false) || coveredByScene);
     const fgSrc = typeof lvl?.foreground === "string" ? lvl.foreground : lvl?.foreground?.src;
     const rawBgSrc = lvl?.background?.src || "";
     const hasBg = Boolean(rawBgSrc && !isVideoPath(rawBgSrc));
@@ -1125,111 +1142,127 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
     };
 
     const levelFlagSnapshots = [];
-    if (isPartialMultiLevel && singleLevelId) {
-      const targetLvl = chosenLevels[0];
-      const prevLvlFlags = targetLvl.flags?.[MODULE_ID] || {};
-      levelFlagSnapshots.push({ lvl: targetLvl, prev: structuredClone(prevLvlFlags) });
-      const lvlPatch = {
-        [`flags.${MODULE_ID}.enabled`]: true,
-        [`flags.${MODULE_ID}.manifestUrl`]: manifestUrl
-      };
-      if ("pyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=pyramidBaseUrl`] = null;
-      if ("foregroundPyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=foregroundPyramidBaseUrl`] = null;
-      await targetLvl.update(lvlPatch);
-
-      if (prevFlags.manifestUrl) scenePatch[`flags.${MODULE_ID}.enabled`] = true;
-      try {
-        await targetScene.update(scenePatch);
-      } catch (flagErr) {
-        for (const snap of levelFlagSnapshots) {
-          try { await snap.lvl.update({ [`flags.${MODULE_ID}`]: snap.prev }); } catch {}
-        }
-        throw flagErr;
-      }
-    } else {
-      try {
-        for (const lvl of chosenLevels) {
-          const prevLvlFlags = lvl.flags?.[MODULE_ID];
-          if (!prevLvlFlags || typeof prevLvlFlags !== "object") continue;
-          const lvlPatch = {};
-          if ("manifestUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=manifestUrl`] = null;
-          if ("pyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=pyramidBaseUrl`] = null;
-          if ("foregroundPyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=foregroundPyramidBaseUrl`] = null;
-          if (prevLvlFlags.enabled === false) lvlPatch[`flags.${MODULE_ID}.-=enabled`] = null;
-          if (Object.keys(lvlPatch).length) {
-            levelFlagSnapshots.push({ lvl, prev: structuredClone(prevLvlFlags) });
-            await lvl.update(lvlPatch);
-          }
-        }
-
-        if (isPartialMultiLevel) {
-          const coveredIds = new Set(Object.keys(mergedLevelSpecs));
-          for (const lvl of targetLevels) {
-            if (coveredIds.has(lvl.id)) continue;
-            const lFlags = lvl.flags?.[MODULE_ID];
-            if (lFlags?.manifestUrl || lFlags?.enabled === false) continue;
-            levelFlagSnapshots.push({ lvl, prev: lFlags ? structuredClone(lFlags) : null });
-            await lvl.update({ [`flags.${MODULE_ID}.enabled`]: false });
-          }
-        }
-
-        scenePatch[`flags.${MODULE_ID}.enabled`] = true;
-        scenePatch[`flags.${MODULE_ID}.manifestUrl`] = manifestUrl;
-        if (singleLevelId) {
-          scenePatch[`flags.${MODULE_ID}.levelId`] = singleLevelId;
-        } else if ("levelId" in prevFlags) {
-          scenePatch[`flags.${MODULE_ID}.-=levelId`] = null;
-        }
-        await targetScene.update(scenePatch);
-      } catch (flagErr) {
-        for (const snap of levelFlagSnapshots) {
-          try {
-            if (snap.prev) await snap.lvl.update({ [`flags.${MODULE_ID}`]: snap.prev });
-            else await snap.lvl.update({ [`flags.-=${MODULE_ID}`]: null });
-          } catch {}
-        }
-        throw flagErr;
-      }
-    }
-
-    // Scene/level now safely points to the uploaded manifest; clean up originals & source backgrounds.
-    if (removeOriginals) {
-      const bakedLevelIdSet = new Set(chosenLevels.map(l => l.id));
-      const unbakedLevelIds = targetLevels.map(l => l.id).filter(lid => !bakedLevelIdSet.has(lid));
-      const pruneOpts = { isPartial: isPartialMultiLevel, bakedLevelIdSet, unbakedLevelIds };
-      // Delete Walls, AmbientLights, and AmbientSounds BEFORE Tiles so cascade-delete hooks
-      // attached to tiles (e.g. Token Attacher / Mass Edit) cannot race with Wall deletion.
-      await pruneOrDeleteLevelDocs(targetScene, "Wall", allWallIdsToDelete, pruneOpts);
-      await pruneOrDeleteLevelDocs(targetScene, "AmbientLight", allLightIdsToDelete, pruneOpts);
-      await pruneOrDeleteLevelDocs(targetScene, "AmbientSound", allSoundIdsToDelete, pruneOpts);
-      await pruneOrDeleteLevelDocs(targetScene, "Tile", allTileIdsToDelete, pruneOpts);
-    }
-
-    if (clearBackground && (levelsToClearBg.length || levelsToClearFg.length)) {
-      const clearMap = new Map();
-      for (const lvl of levelsToClearBg) {
-        clearMap.set(lvl.id, { lvl, bg: true, fg: false });
-      }
-      for (const lvl of levelsToClearFg) {
-        const entry = clearMap.get(lvl.id) || { lvl, bg: false, fg: false };
-        entry.fg = true;
-        clearMap.set(lvl.id, entry);
-      }
-      for (const { lvl, bg, fg } of clearMap.values()) {
-        const patchNull = {};
-        const patchEmpty = {};
-        if (bg) { patchNull["background.src"] = null; patchEmpty["background.src"] = ""; }
-        if (fg) { patchNull["foreground.src"] = null; patchEmpty["foreground.src"] = ""; }
+    const rollbackLevelFlags = async () => {
+      const ForcedDeletion = foundry.data?.operators?.ForcedDeletion;
+      const replaceOp = foundry.data?.operators?.ForcedReplacement?.create;
+      for (const snap of levelFlagSnapshots) {
         try {
-          await lvl.update(patchNull);
-        } catch {
-          try { await lvl.update(patchEmpty); } catch {}
+          if (snap.prev && Object.keys(snap.prev).length) {
+            const val = typeof replaceOp === "function" ? replaceOp(snap.prev) : snap.prev;
+            await snap.lvl.update({ [`flags.${MODULE_ID}`]: val });
+          } else if (typeof ForcedDeletion === "function") {
+            await snap.lvl.update({ [`flags.${MODULE_ID}`]: new ForcedDeletion() });
+          } else {
+            await snap.lvl.update({ [`flags.-=${MODULE_ID}`]: null });
+          }
+        } catch {}
+      }
+    };
+
+    suppressAutoMountForScene(controller, targetScene.id);
+    try {
+      if (isPartialMultiLevel && singleLevelId) {
+        const targetLvl = chosenLevels[0];
+        const rawPrevLvlFlags = targetLvl.flags?.[MODULE_ID];
+        const prevLvlFlags = (rawPrevLvlFlags && typeof rawPrevLvlFlags === "object") ? rawPrevLvlFlags : null;
+        levelFlagSnapshots.push({ lvl: targetLvl, prev: prevLvlFlags ? structuredClone(prevLvlFlags) : null });
+        const lvlPatch = {
+          [`flags.${MODULE_ID}.enabled`]: true,
+          [`flags.${MODULE_ID}.manifestUrl`]: manifestUrl
+        };
+        if (prevLvlFlags && "pyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=pyramidBaseUrl`] = null;
+        if (prevLvlFlags && "foregroundPyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=foregroundPyramidBaseUrl`] = null;
+        await targetLvl.update(lvlPatch);
+
+        if (prevFlags.manifestUrl) scenePatch[`flags.${MODULE_ID}.enabled`] = true;
+        try {
+          await targetScene.update(scenePatch);
+        } catch (flagErr) {
+          await rollbackLevelFlags();
+          throw flagErr;
+        }
+      } else {
+        try {
+          for (const lvl of chosenLevels) {
+            const prevLvlFlags = lvl.flags?.[MODULE_ID];
+            if (!prevLvlFlags || typeof prevLvlFlags !== "object") continue;
+            const lvlPatch = {};
+            if ("manifestUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=manifestUrl`] = null;
+            if ("pyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=pyramidBaseUrl`] = null;
+            if ("foregroundPyramidBaseUrl" in prevLvlFlags) lvlPatch[`flags.${MODULE_ID}.-=foregroundPyramidBaseUrl`] = null;
+            if (prevLvlFlags.enabled === false) lvlPatch[`flags.${MODULE_ID}.-=enabled`] = null;
+            if (Object.keys(lvlPatch).length) {
+              levelFlagSnapshots.push({ lvl, prev: structuredClone(prevLvlFlags) });
+              await lvl.update(lvlPatch);
+            }
+          }
+
+          if (isPartialMultiLevel) {
+            const coveredIds = new Set(Object.keys(mergedLevelSpecs));
+            for (const lvl of targetLevels) {
+              if (coveredIds.has(lvl.id)) continue;
+              const lFlags = lvl.flags?.[MODULE_ID];
+              if (lFlags?.manifestUrl || lFlags?.enabled === false) continue;
+              levelFlagSnapshots.push({ lvl, prev: lFlags ? structuredClone(lFlags) : null });
+              await lvl.update({ [`flags.${MODULE_ID}.enabled`]: false });
+            }
+          }
+
+          scenePatch[`flags.${MODULE_ID}.enabled`] = true;
+          scenePatch[`flags.${MODULE_ID}.manifestUrl`] = manifestUrl;
+          if (singleLevelId) {
+            scenePatch[`flags.${MODULE_ID}.levelId`] = singleLevelId;
+          } else if ("levelId" in prevFlags) {
+            scenePatch[`flags.${MODULE_ID}.-=levelId`] = null;
+          }
+          await targetScene.update(scenePatch);
+        } catch (flagErr) {
+          await rollbackLevelFlags();
+          throw flagErr;
         }
       }
-    }
 
-    if (!createCopy) {
-      await controller.lightBatch?.clearPolyCacheDB?.(targetScene.id, game.world?.id);
+      // Scene/level now safely points to the uploaded manifest; clean up originals & source backgrounds.
+      if (removeOriginals) {
+        const bakedLevelIdSet = new Set(chosenLevels.map(l => l.id));
+        const unbakedLevelIds = targetLevels.map(l => l.id).filter(lid => !bakedLevelIdSet.has(lid));
+        const pruneOpts = { isPartial: isPartialMultiLevel, bakedLevelIdSet, unbakedLevelIds };
+        // Delete Walls, AmbientLights, and AmbientSounds BEFORE Tiles so cascade-delete hooks
+        // attached to tiles (e.g. Token Attacher / Mass Edit) cannot race with Wall deletion.
+        await pruneOrDeleteLevelDocs(targetScene, "Wall", allWallIdsToDelete, pruneOpts);
+        await pruneOrDeleteLevelDocs(targetScene, "AmbientLight", allLightIdsToDelete, pruneOpts);
+        await pruneOrDeleteLevelDocs(targetScene, "AmbientSound", allSoundIdsToDelete, pruneOpts);
+        await pruneOrDeleteLevelDocs(targetScene, "Tile", allTileIdsToDelete, pruneOpts);
+      }
+
+      if (clearBackground && (levelsToClearBg.length || levelsToClearFg.length)) {
+        const clearMap = new Map();
+        for (const lvl of levelsToClearBg) {
+          clearMap.set(lvl.id, { lvl, bg: true, fg: false });
+        }
+        for (const lvl of levelsToClearFg) {
+          const entry = clearMap.get(lvl.id) || { lvl, bg: false, fg: false };
+          entry.fg = true;
+          clearMap.set(lvl.id, entry);
+        }
+        for (const { lvl, bg, fg } of clearMap.values()) {
+          const patchNull = {};
+          const patchEmpty = {};
+          if (bg) { patchNull["background.src"] = null; patchEmpty["background.src"] = ""; }
+          if (fg) { patchNull["foreground.src"] = null; patchEmpty["foreground.src"] = ""; }
+          try {
+            await lvl.update(patchNull);
+          } catch {
+            try { await lvl.update(patchEmpty); } catch {}
+          }
+        }
+      }
+
+      if (!createCopy) {
+        await controller.lightBatch?.clearPolyCacheDB?.(targetScene.id, game.world?.id);
+      }
+    } finally {
+      releaseAutoMountForScene(controller, targetScene.id);
     }
 
     report(100, game.i18n.localize("BOUNDLESS.Baker.StepDone"));
@@ -1238,7 +1271,7 @@ export async function bakeSceneToBoundless(controller, sourceScene, {
     if (createCopy && activateCopy) {
       await targetScene.view();
     } else if (hasCanvas && canvas.scene?.id === targetScene.id) {
-      await controller.mount(targetScene);
+      await controller.mount(targetScene, { clearTextures: true });
     }
 
     return {
@@ -1742,11 +1775,21 @@ export function isSceneBoundlessEditable(scene) {
  */
 export function getUnbakedSceneLevels(scene) {
   if (!scene) return [];
-  const sceneEnabled = Boolean(scene.flags?.[MODULE_ID]?.enabled);
+  const cfg = scene.flags?.[MODULE_ID] || {};
+  const sceneEnabled = Boolean(cfg.enabled);
+  const sceneLevelId = cfg.levelId || null;
   const levels = Array.from(scene.levels || []);
   return levels.filter(l => {
     const lc = l?.flags?.[MODULE_ID];
-    return !(lc?.enabled === true || (sceneEnabled && lc?.enabled !== false));
+    const hasOwnManifest = Boolean(lc?.enabled === true || (lc?.manifestUrl && lc?.enabled !== false));
+    if (hasOwnManifest) return false;
+    const coveredByScene = sceneEnabled && lc?.enabled !== false && (!sceneLevelId || l.id === sceneLevelId);
+    if (!coveredByScene) return true;
+    const bgSrc = l?.background?.src || "";
+    const fgSrc = typeof l?.foreground === "string" ? l.foreground : (l?.foreground?.src || "");
+    const hasRasterBg = Boolean(bgSrc && !isVideoPath(bgSrc));
+    const hasRasterFg = Boolean(fgSrc && !isVideoPath(fgSrc));
+    return hasRasterBg || hasRasterFg;
   });
 }
 
@@ -1990,71 +2033,77 @@ export async function bakeSceneEditsToManifest(controller, scene, {
     }
   };
 
+  suppressAutoMountForScene(controller, scene.id);
   try {
-    for (const w of pendingWrites) {
-      if (!w.levelTargets.length && !w.sceneTarget) continue;
-      await ensureDirectoryRecursive(w.dir);
-      const file = new File([JSON.stringify(w.manifest)], w.filename, { type: "application/json" });
-      const upRes = await uploadFileSilent(w.dir, file);
-      const finalUrl = upRes?.path || `${encodePathSegments(w.dir)}/${encodeURIComponent(w.filename)}`;
-      committedFiles.push(w);
-      for (const origUrl of w.origUrls) controller.manifestCache?.delete?.(origUrl);
-      controller.manifestCache?.delete?.(finalUrl);
-      const cleanFinal = String(finalUrl || "").split("?")[0].replace(/^\/+/, "");
-      const sameUrl = (orig) => String(orig || "").split("?")[0].replace(/^\/+/, "") === cleanFinal;
-      for (const lt of w.levelTargets) {
-        if (lt.lvl?.id) committedLevelIds.push(lt.lvl.id);
-        if (lt.redirected || !sameUrl(lt.origUrl)) {
-          await lt.lvl.update?.({ [`flags.${MODULE_ID}.manifestUrl`]: finalUrl });
+    try {
+      for (const w of pendingWrites) {
+        if (!w.levelTargets.length && !w.sceneTarget) continue;
+        await ensureDirectoryRecursive(w.dir);
+        const file = new File([JSON.stringify(w.manifest)], w.filename, { type: "application/json" });
+        const upRes = await uploadFileSilent(w.dir, file);
+        const finalUrl = upRes?.path || `${encodePathSegments(w.dir)}/${encodeURIComponent(w.filename)}`;
+        committedFiles.push(w);
+        for (const origUrl of w.origUrls) controller.manifestCache?.delete?.(origUrl);
+        controller.manifestCache?.delete?.(finalUrl);
+        const cleanFinal = String(finalUrl || "").split("?")[0].replace(/^\/+/, "");
+        const sameUrl = (orig) => String(orig || "").split("?")[0].replace(/^\/+/, "") === cleanFinal;
+        for (const lt of w.levelTargets) {
+          if (lt.lvl?.id) committedLevelIds.push(lt.lvl.id);
+          if (lt.redirected || !sameUrl(lt.origUrl)) {
+            await lt.lvl.update?.({ [`flags.${MODULE_ID}.manifestUrl`]: finalUrl });
+          }
+        }
+        if (w.sceneTarget) {
+          if (w.sceneTarget.levelIds?.length) committedLevelIds.push(...w.sceneTarget.levelIds);
+          if (w.sceneTarget.redirected || !sameUrl(w.sceneTarget.origUrl)) {
+            scenePatch[`flags.${MODULE_ID}.manifestUrl`] = finalUrl;
+          }
         }
       }
-      if (w.sceneTarget) {
-        if (w.sceneTarget.levelIds?.length) committedLevelIds.push(...w.sceneTarget.levelIds);
-        if (w.sceneTarget.redirected || !sameUrl(w.sceneTarget.origUrl)) {
-          scenePatch[`flags.${MODULE_ID}.manifestUrl`] = finalUrl;
+    } catch (err) {
+      if (committedLevelIds.length) {
+        const recoveryPatch = { ...scenePatch, ...buildLevelEditClearPatch(prevFlags, committedLevelIds) };
+        if (Object.keys(recoveryPatch).length) {
+          try { await scene.update(recoveryPatch); } catch { await rollbackFiles(); }
         }
+      } else if (committedFiles.length) {
+        await rollbackFiles();
       }
+      throw err;
     }
-  } catch (err) {
-    if (committedLevelIds.length) {
-      const recoveryPatch = { ...scenePatch, ...buildLevelEditClearPatch(prevFlags, committedLevelIds) };
-      if (Object.keys(recoveryPatch).length) {
-        try { await scene.update(recoveryPatch); } catch { await rollbackFiles(); }
+
+    // Stage 3: Atomically clear stale index-based edits & bump manifestRev BEFORE removing absorbed native docs
+    report(85, game.i18n.localize("BOUNDLESS.Baker.StepUpdatingScene"));
+    Object.assign(scenePatch, buildLevelEditClearPatch(prevFlags, editedLevelIds));
+    scenePatch[`flags.${MODULE_ID}.manifestRev`] = Math.max(Date.now(), (Number(prevFlags.manifestRev) || 0) + 1);
+    try {
+      if (Object.keys(scenePatch).length) {
+        await scene.update(scenePatch);
       }
-    } else if (committedFiles.length) {
+    } catch (err) {
       await rollbackFiles();
+      throw err;
     }
-    throw err;
-  }
 
-  // Stage 3: Atomically clear stale index-based edits & bump manifestRev BEFORE removing absorbed native docs
-  report(85, game.i18n.localize("BOUNDLESS.Baker.StepUpdatingScene"));
-  Object.assign(scenePatch, buildLevelEditClearPatch(prevFlags, editedLevelIds));
-  scenePatch[`flags.${MODULE_ID}.manifestRev`] = Math.max(Date.now(), (Number(prevFlags.manifestRev) || 0) + 1);
-  try {
-    if (Object.keys(scenePatch).length) {
-      await scene.update(scenePatch);
+    // Stage 4: Remove or prune absorbed native documents (edits are already cleared so indices cannot corrupt)
+    if (absorbNative) {
+      const editedLevelIdSet = new Set(editedLevelIds);
+      const unbakedLevelIds = allLevels.map(l => l.id).filter(lid => !editedLevelIdSet.has(lid));
+      const pruneOpts = { isPartial: unbakedLevelIds.length > 0, bakedLevelIdSet: editedLevelIdSet, unbakedLevelIds };
+      // Delete Walls, AmbientLights, and AmbientSounds BEFORE Tiles to avoid cascade-delete races.
+      await pruneOrDeleteLevelDocs(scene, "Wall", nativeWallIdsToDelete, pruneOpts);
+      await pruneOrDeleteLevelDocs(scene, "AmbientLight", nativeLightIdsToDelete, pruneOpts);
+      await pruneOrDeleteLevelDocs(scene, "AmbientSound", nativeSoundIdsToDelete, pruneOpts);
+      await pruneOrDeleteLevelDocs(scene, "Tile", nativeTileIdsToDelete, pruneOpts);
     }
-  } catch (err) {
-    await rollbackFiles();
-    throw err;
+
+    await controller.lightBatch?.clearPolyCacheDB?.(scene.id, game.world?.id);
+  } finally {
+    releaseAutoMountForScene(controller, scene.id);
   }
 
-  // Stage 4: Remove or prune absorbed native documents (edits are already cleared so indices cannot corrupt)
-  if (absorbNative) {
-    const editedLevelIdSet = new Set(editedLevelIds);
-    const unbakedLevelIds = allLevels.map(l => l.id).filter(lid => !editedLevelIdSet.has(lid));
-    const pruneOpts = { isPartial: unbakedLevelIds.length > 0, bakedLevelIdSet: editedLevelIdSet, unbakedLevelIds };
-    // Delete Walls, AmbientLights, and AmbientSounds BEFORE Tiles to avoid cascade-delete races.
-    await pruneOrDeleteLevelDocs(scene, "Wall", nativeWallIdsToDelete, pruneOpts);
-    await pruneOrDeleteLevelDocs(scene, "AmbientLight", nativeLightIdsToDelete, pruneOpts);
-    await pruneOrDeleteLevelDocs(scene, "AmbientSound", nativeSoundIdsToDelete, pruneOpts);
-    await pruneOrDeleteLevelDocs(scene, "Tile", nativeTileIdsToDelete, pruneOpts);
-  }
-
-  await controller.lightBatch?.clearPolyCacheDB?.(scene.id, game.world?.id);
   if (globalThis.canvas?.ready && !game.settings?.get?.("core", "noCanvas") && canvas.scene?.id === scene.id) {
-    await controller.mount(scene);
+    await controller.mount(scene, { clearTextures: true });
   }
 
   report(100, game.i18n.localize("BOUNDLESS.Baker.StepDone"));
@@ -2405,20 +2454,7 @@ export async function unbakeSceneFromBoundless(controller, scene, {
       }
     }
 
-    const suppressForScene = (sceneId) => {
-      if (!controller || !sceneId) return;
-      if (!controller._suppressAutoMountCounts) controller._suppressAutoMountCounts = new Map();
-      controller._suppressAutoMountCounts.set(sceneId, (controller._suppressAutoMountCounts.get(sceneId) || 0) + 1);
-    };
-    const releaseForScene = (sceneId) => {
-      const counts = controller?._suppressAutoMountCounts;
-      if (!counts || !sceneId) return;
-      const next = (counts.get(sceneId) || 0) - 1;
-      if (next > 0) counts.set(sceneId, next);
-      else counts.delete(sceneId);
-    };
-
-    suppressForScene(targetScene.id);
+    suppressAutoMountForScene(controller, targetScene.id);
     try {
       if (targetScene.flags?.[MODULE_ID]) {
         if (!createCopy) {
@@ -2441,7 +2477,7 @@ export async function unbakeSceneFromBoundless(controller, scene, {
         await lvl.update(patch);
       }
     } finally {
-      releaseForScene(targetScene.id);
+      releaseAutoMountForScene(controller, targetScene.id);
     }
 
     if (!createCopy) {

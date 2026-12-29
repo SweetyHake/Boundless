@@ -461,14 +461,14 @@ export const editsMethods = {
     ))) {
       if (hasManifestRev) {
         const sceneUrl = scene?.flags?.[MODULE_ID]?.manifestUrl;
-        if (sceneUrl) this.manifestCache?.delete?.(sceneUrl);
+        if (sceneUrl) this.manifestCache?.delete?.(String(sceneUrl));
         for (const l of scene?.levels || []) {
           const lu = l?.flags?.[MODULE_ID]?.manifestUrl;
-          if (lu) this.manifestCache?.delete?.(lu);
+          if (lu) this.manifestCache?.delete?.(String(lu));
         }
         this.lightBatch?.clearPolyCacheDB?.(scene.id, game.world?.id)?.catch?.(() => {});
       }
-      this.mount(scene);
+      this.mount(scene, { clearTextures: hasManifestRev });
       return;
     }
 

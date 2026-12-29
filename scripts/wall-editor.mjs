@@ -1074,7 +1074,9 @@ export class VirtualWallEditor {
         }
       }
 
-      flagUpdate[`flags.${MODULE_ID}.wallEdits.${entry.levelId}.${entry.wKey}`] = nextState;
+      const replaceOp = foundry.data?.operators?.ForcedReplacement?.create;
+      flagUpdate[`flags.${MODULE_ID}.wallEdits.${entry.levelId}.${entry.wKey}`] =
+        typeof replaceOp === "function" ? replaceOp(nextState) : nextState;
       this.controller.setVirtualWallEditLocal(entry.levelId, entry.wKey, nextState);
       entry.editsRev = this.controller.wallEditsRev || 0;
 
@@ -1178,7 +1180,8 @@ export class VirtualWallEditor {
         await scene.update(flagUpdate);
       } catch (err) {
         for (const { entry, prevSource, prevMeta } of editedWallSnapshots) {
-          try { entry.doc.updateSource(prevSource); } catch {}
+          let revertDiff = null;
+          try { revertDiff = entry.doc.updateSource(prevSource); } catch {}
           if (entry.dKey && this.mountedByDoorKey.get(entry.dKey) === entry) {
             this.mountedByDoorKey.delete(entry.dKey);
           }
@@ -1189,6 +1192,24 @@ export class VirtualWallEditor {
           entry.dKey = prevMeta.dKey;
           entry.editsRev = prevMeta.editsRev;
           if (prevMeta.dKey) this.mountedByDoorKey.set(prevMeta.dKey, entry);
+          if (entry.wall && !entry.wall.destroyed) {
+            if (revertDiff && !foundry.utils.isEmpty(revertDiff)) {
+              try { entry.wall._onUpdate(revertDiff, { sound: false }, game.user?.id); } catch {}
+            }
+            entry.wall.renderFlags?.set?.({ refresh: true });
+            entry.wall.applyRenderFlags?.();
+            this._syncDoorMeshesElevation(entry.wall, entry.levelId);
+            if (!this.active) entry.wall.visible = false;
+            if (entry.wall.doorControl && !entry.wall.doorControl.destroyed) {
+              const viewedLvlId = canvas?.level?.id;
+              const onViewedLevel = !viewedLvlId || !entry.levelId || entry.levelId === viewedLvlId;
+              entry.wall.doorControl.visible = onViewedLevel && (this._showDoorControls !== false) && entry.wall.doorControl.isVisible;
+            }
+            entry.wall._updateQuadtree?.();
+          }
+          if (revertDiff && !foundry.utils.isEmpty(revertDiff)) {
+            this._syncOpenWallSheet(entry, revertDiff, { syncDoorControl: ("door" in revertDiff) || ("ds" in revertDiff) });
+          }
         }
         this.controller._loadWallEdits(scene);
         this.controller.doorStates?.clear?.();

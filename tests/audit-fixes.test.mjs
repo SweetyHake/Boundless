@@ -1154,3 +1154,529 @@ test("installLazyTokenLayerPatch viewedDocuments WRAPPER calls wrapped() synchro
   assert.equal(wrappedCalled, true, "libWrapper WRAPPER must call wrapped() synchronously before returning generator");
   assert.deepEqual([...iter], docs, "returned iterator must yield all documents when lazy draw is inactive");
 });
+
+test("disposeStaleSceneVramTextures protects BaseRenderTexture & empyrea-api rig/ring layers while freeing stale ImageBitmapResource", async () => {
+  installBaseGlobals();
+  const { disposeStaleSceneVramTextures } = await import("../scripts/perf-auto.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevCleanup = PERF_CONFIG.perfVramCleanup;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfVramCleanup = true;
+
+  class FakeBaseRenderTexture {}
+  globalThis.PIXI = { BaseRenderTexture: FakeBaseRenderTexture, utils: { TextureCache: {} } };
+
+  const disposedNames = [];
+  const mkBt = (name, extra = {}) => ({
+    realWidth: 1024,
+    realHeight: 1024,
+    destroyed: false,
+    mipmap: false,
+    dispose() { disposedNames.push(name); },
+    ...extra
+  });
+
+  const rigLayerBt = mkBt("rigLayer", { resource: { url: "https://ai.empyrea.fun/tokens/tk1/rig/torso.webp" } });
+  const ringTopBt = mkBt("ringTop", { __empyreaLayeredAsset: true, resource: { url: "https://ai.empyrea.fun/tokens/studio/assets/rings/ring.webp" } });
+  const layeredInst = {
+    layerTextures: new Map([["torso", { baseTexture: rigLayerBt }]]),
+    postMaskTex: null,
+    scratchTexture: null,
+    ringTextures: { base: null, top: { baseTexture: ringTopBt } }
+  };
+  const rtBt = Object.assign(new FakeBaseRenderTexture(), mkBt("renderTex", {
+    framebuffer: {},
+    __empyreaLayered: layeredInst,
+    resource: { url: "https://ai.empyrea.fun/tokens/tk1/subject.webm" }
+  }));
+  const fbBt = mkBt("fbOnly", { framebuffer: {}, resource: { url: "maps/old_rt.webp" } });
+  const staleBitmapBt = mkBt("staleBitmap", { resource: { url: null, src: "maps/previous_scene_map.webp" } });
+  const activeBitmapBt = mkBt("activeBitmap", { resource: { url: null, src: "maps/current_scene_map.webp" } });
+
+  globalThis.canvas = {
+    ready: true,
+    scene: {
+      id: "scVram",
+      flags: {},
+      background: { src: "maps/current_scene_map.webp" },
+      foreground: null,
+      tiles: [],
+      tokens: [],
+      notes: [],
+      drawings: [],
+      levels: []
+    },
+    tokens: { placeables: [{ mesh: { texture: { baseTexture: rtBt } } }] },
+    tiles: { placeables: [] },
+    drawings: { placeables: [] },
+    regions: { placeables: [] },
+    app: {
+      renderer: {
+        texture: {
+          managedTextures: [rtBt, fbBt, rigLayerBt, ringTopBt, staleBitmapBt, activeBitmapBt]
+        }
+      }
+    }
+  };
+
+  try {
+    const res = disposeStaleSceneVramTextures();
+    assert.deepEqual(disposedNames, ["staleBitmap"], "only stale non-empyrea scene texture should be disposed");
+    assert.equal(res.disposed, 1);
+  } finally {
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfVramCleanup = prevCleanup;
+  }
+});
+
+test("fix #3: VirtualLayerEditors and VirtualWallEditor wrap edit payloads in ForcedReplacement so omitted defaults/flags are removed", async () => {
+  installBaseGlobals();
+  class FakeForcedReplacement {
+    constructor(value) { this.value = value; }
+    static create(value) { return new FakeForcedReplacement(value); }
+  }
+  globalThis.foundry.data = { operators: { ForcedReplacement: FakeForcedReplacement } };
+
+  const { VirtualLayerEditors } = await import("../scripts/layer-editors.mjs");
+  const { VirtualWallEditor } = await import("../scripts/wall-editor.mjs");
+  const { editsMethods } = await import("../scripts/boundless-edits.mjs");
+
+  const tileStore = { "t:0": { src: "floor.webp", x: 100, y: 100, w: 200, h: 200, scaleX: -1, fit: "cover", flags: { modA: { k: 1 } } } };
+  const wallStore = { "0_0:w:0": { c: [0, 0, 100, 0], move: 20, sight: 20, light: 20, sound: 20, flags: { modA: { k: 1 } } } };
+
+  const applyRecursiveLikeFoundry = (store, key, val) => {
+    if (val instanceof FakeForcedReplacement) {
+      store[key] = structuredClone(val.value);
+    } else if (val && typeof val === "object" && store[key] && typeof store[key] === "object") {
+      Object.assign(store[key], structuredClone(val));
+    } else {
+      store[key] = val;
+    }
+  };
+
+  const scene = {
+    id: "scForceReplace",
+    flags: { boundless: { tileEdits: { lvl1: tileStore }, wallEdits: { lvl1: wallStore } } },
+    async update(patch) {
+      for (const [k, v] of Object.entries(patch)) {
+        if (k.startsWith("flags.boundless.tileEdits.lvl1.")) {
+          applyRecursiveLikeFoundry(tileStore, k.slice("flags.boundless.tileEdits.lvl1.".length), v);
+        } else if (k.startsWith("flags.boundless.wallEdits.lvl1.")) {
+          applyRecursiveLikeFoundry(wallStore, k.slice("flags.boundless.wallEdits.lvl1.".length), v);
+        }
+      }
+    }
+  };
+  globalThis.canvas = { ready: true, scene, level: { id: "lvl1" } };
+
+  const ctrl = {
+    ...editsMethods,
+    active: true,
+    tileEdits: new Map(),
+    tileEditsRev: 0,
+    wallEdits: new Map(),
+    wallEditsRev: 0,
+    doorStates: new Map(),
+    openDoors: new Map(),
+    setVirtualTileEditLocal() { this.tileEditsRev++; },
+    applyVirtualTileChangesLocal() {},
+    setVirtualWallEditLocal() { this.wallEditsRev++; },
+    applyVirtualWallChangesLocal() {}
+  };
+
+  // 1. Tile resets scaleX back to 1, fit back to "fill", and clears third-party flags
+  const editors = new VirtualLayerEditors(ctrl);
+  const tileDoc = {
+    id: "mt_0",
+    x: 100, y: 100, width: 200, height: 200, rotation: 0, elevation: 0, sort: 0, alpha: 1, hidden: false,
+    texture: { src: "floor.webp", tint: "#ffffff", alphaThreshold: 0.75, anchorX: 0.5, anchorY: 0.5, scaleX: -1, scaleY: 1, fit: "cover" },
+    occlusion: { modes: [], alpha: 0.2 },
+    restrictions: { light: false, weather: false },
+    flags: { modA: { k: 1 } },
+    _source: { x: 100, y: 100, width: 200, height: 200 },
+    updateSource(p) {
+      if (p.texture) Object.assign(this.texture, p.texture);
+      if ("flags" in p) this.flags = p.flags;
+      return p;
+    }
+  };
+  const tileEntry = { id: "mt_0", key: "t:0", levelId: "lvl1", editsRev: 0, sig: "", doc: tileDoc, placeable: null };
+  editors._tile.byId.set("mt_0", tileEntry);
+  editors._tile.byKey.set("t:0", tileEntry);
+
+  await editors._tile.commitUpdates([{ _id: "mt_0", texture: { scaleX: 1, fit: "fill" }, flags: {} }]);
+  assert.equal("scaleX" in tileStore["t:0"], false, "resetting tile scaleX=1 must remove stale scaleX=-1 from tileEdits");
+  assert.equal("fit" in tileStore["t:0"], false, "resetting tile fit='fill' must remove stale fit='cover' from tileEdits");
+  assert.equal("flags" in tileStore["t:0"], false, "clearing tile third-party flags must remove stale flags from tileEdits");
+
+  // 2. Wall clears third-party flags
+  const wallEditor = new VirtualWallEditor(ctrl);
+  const wallDoc = {
+    id: "mw_fr",
+    c: [0, 0, 100, 0], move: 20, sight: 20, light: 20, sound: 20, dir: 0, door: 0, ds: 0, doorSound: "",
+    flags: { modA: { k: 1 } },
+    _source: { c: [0, 0, 100, 0], flags: { modA: { k: 1 } } },
+    updateSource(p) { Object.assign(this, p); return p; }
+  };
+  const wallEntry = {
+    id: "mw_fr", wKey: "0_0:w:0", dKey: null, levelId: "lvl1", kind: "w", sk: "0_0", idx: 0,
+    isDoor: false, defaultDs: 0, liveDs: 0, sig: "", editsRev: 0, doc: wallDoc, wall: null
+  };
+  wallEditor.mountedById.set("mw_fr", wallEntry);
+  wallEditor.mountedByKey.set("lvl1::0_0:w:0", wallEntry);
+
+  await wallEditor._commitVirtualUpdates([{ _id: "mw_fr", flags: {} }]);
+  assert.equal("flags" in wallStore["0_0:w:0"], false, "clearing wall third-party flags must remove stale flags from wallEdits");
+});
+
+test("fix #13: VirtualWallEditor rollback visually reverts wall placeable, quadtree, and open sheet on scene.update failure", async () => {
+  installBaseGlobals();
+  const { VirtualWallEditor } = await import("../scripts/wall-editor.mjs");
+  const { editsMethods } = await import("../scripts/boundless-edits.mjs");
+
+  const scene = {
+    id: "scWallVisRb",
+    flags: { boundless: { wallEdits: {}, doorStates: {} } },
+    async update() { throw new Error("reject_wall_edit"); }
+  };
+  globalThis.canvas = { ready: true, scene, level: { id: "lvl1" } };
+
+  const ctrl = {
+    ...editsMethods,
+    active: true,
+    wallEdits: new Map(),
+    wallEditsRev: 0,
+    doorStates: new Map(),
+    openDoors: new Map(),
+    _loadWallEdits() {},
+    _restoreDoorStates() {},
+    setVirtualWallEditLocal() { this.wallEditsRev++; },
+    applyVirtualWallChangesLocal() {}
+  };
+
+  const editor = new VirtualWallEditor(ctrl);
+  editor.active = true;
+
+  const sheetRenders = [];
+  const previewPatches = [];
+  const fakeSheet = {
+    rendered: true,
+    _preview: {},
+    _previewChanges(p) { previewPatches.push(structuredClone(p)); },
+    render(flag) { sheetRenders.push(flag); }
+  };
+
+  const doc = {
+    id: "mw_vis",
+    c: [0, 0, 100, 0],
+    move: 20, sight: 20, light: 20, sound: 20, dir: 0, door: 0, ds: 0, doorSound: "",
+    _sheet: fakeSheet,
+    _source: { c: [0, 0, 100, 0], door: 0, ds: 0 },
+    updateSource(p) {
+      const diff = {};
+      for (const [k, v] of Object.entries(p)) {
+        if (JSON.stringify(this[k]) !== JSON.stringify(v)) {
+          this[k] = structuredClone(v);
+          diff[k] = structuredClone(v);
+        }
+      }
+      return diff;
+    }
+  };
+
+  const onUpdateCalls = [];
+  let applyFlagsCount = 0;
+  let quadtreeCount = 0;
+  const fakeWall = {
+    destroyed: false,
+    visible: true,
+    renderFlags: { set() {} },
+    _onUpdate(diff) { onUpdateCalls.push(structuredClone(diff)); },
+    applyRenderFlags() { applyFlagsCount++; },
+    _updateQuadtree() { quadtreeCount++; }
+  };
+
+  const entry = {
+    id: "mw_vis", mKey: "lvl1::0_0:w:0", wKey: "0_0:w:0", dKey: null, levelId: "lvl1", kind: "w", sk: "0_0", idx: 0,
+    isDoor: false, defaultDs: 0, liveDs: 0, sig: "orig_sig", editsRev: 0, doc, wall: fakeWall
+  };
+  editor.mountedById.set("mw_vis", entry);
+  editor.mountedByKey.set("lvl1::0_0:w:0", entry);
+
+  await assert.rejects(editor._commitVirtualUpdates([{ _id: "mw_vis", c: [0, 0, 500, 0] }]), /reject_wall_edit/);
+  assert.deepEqual(doc.c, [0, 0, 100, 0]);
+  assert.equal(onUpdateCalls.length, 2, "wall._onUpdate must run for optimistic edit AND rollback revert");
+  assert.deepEqual(onUpdateCalls[1].c, [0, 0, 100, 0], "rollback wall._onUpdate must restore original coordinates");
+  assert.equal(applyFlagsCount, 2, "applyRenderFlags must run again on rollback");
+  assert.equal(quadtreeCount, 2, "_updateQuadtree must run again on rollback");
+  assert.equal(previewPatches.length, 2, "open WallConfig preview must also revert on rollback");
+  assert.deepEqual(previewPatches[1].c, [0, 0, 100, 0]);
+});
+
+test("fix #14: bakeSceneToBoundless rolls back level flags with ForcedDeletion/ForcedReplacement on scene.update failure", async () => {
+  installBaseGlobals();
+  class FakeForcedDeletion {}
+  class FakeForcedReplacement {
+    constructor(value) { this.value = value; }
+    static create(value) { return new FakeForcedReplacement(value); }
+  }
+  globalThis.foundry.data = { operators: { ForcedDeletion: FakeForcedDeletion, ForcedReplacement: FakeForcedReplacement } };
+  globalThis.foundry.applications = {
+    apps: {
+      FilePicker: {
+        implementation: {
+          async browse() { return { dirs: [], files: [] }; },
+          async createDirectory() {},
+          async upload(_src, dir, file) { return { path: `${dir}/${file.name}` }; }
+        }
+      }
+    }
+  };
+  globalThis.File = class FakeFile {
+    constructor(parts, name) { this._text = parts.join(""); this.name = name; }
+    async text() { return this._text; }
+  };
+
+  const applyLevelUpdate = (lvl, patch) => {
+    for (const [k, v] of Object.entries(patch)) {
+      if (k === "flags.boundless") {
+        if (v instanceof FakeForcedDeletion) {
+          delete lvl.flags.boundless;
+        } else if (v instanceof FakeForcedReplacement) {
+          lvl.flags.boundless = structuredClone(v.value);
+        } else if (v && typeof v === "object") {
+          lvl.flags.boundless = { ...(lvl.flags.boundless || {}), ...structuredClone(v) };
+        }
+      } else if (k === "flags.-=boundless") {
+        delete lvl.flags.boundless;
+      } else if (k.startsWith("flags.boundless.")) {
+        const sub = k.slice("flags.boundless.".length);
+        lvl.flags.boundless ??= {};
+        if (sub.startsWith("-=")) delete lvl.flags.boundless[sub.slice(2)];
+        else lvl.flags.boundless[sub] = v;
+      }
+    }
+  };
+
+  const { bakeSceneToBoundless } = await import("../scripts/scene-baker.mjs");
+  const ctrl = {
+    manifestCache: new Map(),
+    collectLevelSpatialData() {
+      return { simGrid: 4, simSectorPx: 1000, sectors: {}, tiles: [], wallIdsToDelete: [], lightIdsToDelete: [], soundIdsToDelete: [], tileIdsToDelete: [] };
+    }
+  };
+
+  // Case A: previously unbaked level (no flags.boundless) must have flags.boundless deleted completely on scene.update failure
+  const lvlEmpty = {
+    id: "lvl2",
+    name: "Floor 2",
+    elevation: { base: 10 },
+    background: { src: "" },
+    foreground: { src: "" },
+    flags: {},
+    async update(patch) { applyLevelUpdate(this, patch); }
+  };
+  const lvl1 = {
+    id: "lvl1",
+    name: "Floor 1",
+    elevation: { base: 0 },
+    background: { src: "" },
+    foreground: { src: "" },
+    flags: { boundless: { enabled: true, manifestUrl: "worlds/w/l1.json" } },
+    async update(patch) { applyLevelUpdate(this, patch); }
+  };
+  const sceneA = {
+    id: "scPartA",
+    name: "PartialA",
+    width: 4000,
+    height: 4000,
+    flags: {},
+    levels: [lvl1, lvlEmpty],
+    tiles: [], walls: [], lights: [], sounds: [],
+    async update() { throw new Error("scene_patch_boom"); }
+  };
+  await assert.rejects(bakeSceneToBoundless(ctrl, sceneA, { levelIds: ["lvl2"] }), /scene_patch_boom/);
+  assert.equal("boundless" in lvlEmpty.flags, false, "unbaked level must not retain flags.boundless after failed partial bake rollback");
+
+  // Case B: level previously having { enabled: false } must revert without keeping orphaned manifestUrl
+  const lvlDisabled = {
+    id: "lvl3",
+    name: "Floor 3",
+    elevation: { base: 20 },
+    background: { src: "" },
+    foreground: { src: "" },
+    flags: { boundless: { enabled: false } },
+    async update(patch) { applyLevelUpdate(this, patch); }
+  };
+  const sceneB = {
+    id: "scPartB",
+    name: "PartialB",
+    width: 4000,
+    height: 4000,
+    flags: { boundless: { enabled: true, manifestUrl: "worlds/w/main.json" } },
+    levels: [lvl1, lvlDisabled],
+    tiles: [], walls: [], lights: [], sounds: [],
+    async update() { throw new Error("scene_patch_boom_b"); }
+  };
+  await assert.rejects(bakeSceneToBoundless(ctrl, sceneB, { levelIds: ["lvl3"] }), /scene_patch_boom_b/);
+  assert.deepEqual(lvlDisabled.flags.boundless, { enabled: false }, "level rollback must strip newly added manifestUrl via ForcedReplacement");
+});
+
+test("Round 2 fix #6: getUnbakedSceneLevels and bakeSceneToBoundless detect newly added levels on already-optimized scenes", async () => {
+  installBaseGlobals();
+  globalThis.foundry.applications = {
+    apps: {
+      FilePicker: {
+        implementation: {
+          async browse() { return { dirs: [], files: [] }; },
+          async createDirectory() {},
+          async upload(_src, dir, file) { return { path: `${dir}/${file.name}` }; }
+        }
+      }
+    }
+  };
+  globalThis.File = class FakeFile {
+    constructor(parts, name) { this._text = parts.join(""); this.name = name; }
+    async text() { return this._text; }
+  };
+
+  const { getUnbakedSceneLevels, bakeSceneToBoundless } = await import("../scripts/scene-baker.mjs");
+
+  // 1. Single-level baked scene (scene.flags.boundless.levelId = "lvl0") + newly added empty level "lvl1"
+  const lvl0 = { id: "lvl0", name: "Ground", elevation: { base: 0 }, background: { src: null }, foreground: { src: null }, flags: {}, async update() {} };
+  const lvl1 = { id: "lvl1", name: "Roof", elevation: { base: 10 }, background: { src: null }, foreground: { src: null }, flags: {}, async update() {} };
+  const singleBakedScene = {
+    id: "scInc1",
+    name: "IncSingle",
+    width: 4000,
+    height: 4000,
+    flags: { boundless: { enabled: true, manifestUrl: "worlds/w/pyramid_manifest.json", levelId: "lvl0" } },
+    levels: [lvl0, lvl1],
+    tiles: [], walls: [], lights: [], sounds: [],
+    async update() {}
+  };
+  assert.deepEqual(getUnbakedSceneLevels(singleBakedScene).map(l => l.id), ["lvl1"], "new level outside scene.flags.boundless.levelId must be detected as unbaked");
+
+  // Direct bake of lvl1 (even without raster bg/fg) must NOT throw "Scene is already baked for Boundless"
+  const ctrl = {
+    manifestCache: new Map(),
+    collectLevelSpatialData() {
+      return { simGrid: 4, simSectorPx: 1000, sectors: {}, tiles: [], wallIdsToDelete: [], lightIdsToDelete: [], soundIdsToDelete: [], tileIdsToDelete: [] };
+    }
+  };
+  const bakeRes = await bakeSceneToBoundless(ctrl, singleBakedScene, { levelIds: ["lvl1"] });
+  assert.equal(bakeRes.levelsBaked, 1);
+
+  // Re-baking lvl0 itself must still be rejected by allSelectedAlreadyBaked
+  await assert.rejects(bakeSceneToBoundless(ctrl, singleBakedScene, { levelIds: ["lvl0"] }), /already baked/i);
+
+  // 2. Multi-level baked scene (no levelId) + newly added level with raster background or foreground (video ignored)
+  const multiScene = {
+    id: "scInc2",
+    flags: { boundless: { enabled: true, manifestUrl: "worlds/w/pyramid_manifest.json" } },
+    levels: [
+      { id: "m0", background: { src: null }, foreground: { src: null }, flags: {} },
+      { id: "m1", background: { src: "maps/water.webm" }, foreground: { src: null }, flags: {} },
+      { id: "m2", background: { src: "maps/new_floor.webp" }, foreground: { src: null }, flags: {} },
+      { id: "m3", background: { src: null }, foreground: { src: "maps/new_roof.png" }, flags: {} }
+    ]
+  };
+  assert.deepEqual(getUnbakedSceneLevels(multiScene).map(l => l.id), ["m2", "m3"], "new levels with raster bg/fg must be unbaked while cleared/video levels stay baked");
+});
+
+test("Round 2 fix #7: bakeSceneToBoundless and bakeSceneEditsToManifest suppress mid-commit auto-mounts and finish with one mount({ clearTextures: true })", async () => {
+  installBaseGlobals();
+  globalThis.foundry.applications = {
+    apps: {
+      FilePicker: {
+        implementation: {
+          async browse() { return { dirs: [], files: [] }; },
+          async createDirectory() {},
+          async upload(_src, dir, file) { return { path: `${dir}/${file.name}` }; }
+        }
+      }
+    }
+  };
+  globalThis.File = class FakeFile {
+    constructor(parts, name) { this._text = parts.join(""); this.name = name; }
+    async text() { return this._text; }
+  };
+
+  const { bakeSceneToBoundless, bakeSceneEditsToManifest } = await import("../scripts/scene-baker.mjs");
+
+  const mountCalls = [];
+  const suppressedDuringOps = [];
+  const ctrl = {
+    manifestCache: new Map(),
+    _suppressAutoMountCounts: new Map(),
+    lightBatch: { async clearPolyCacheDB() {} },
+    collectLevelSpatialData() {
+      return { simGrid: 4, simSectorPx: 1000, sectors: {}, tiles: [], wallIdsToDelete: [], lightIdsToDelete: [], soundIdsToDelete: [], tileIdsToDelete: [] };
+    },
+    async mount(sc, opts) { mountCalls.push({ sceneId: sc.id, opts }); }
+  };
+
+  const recordSuppress = (label, sceneId) => {
+    suppressedDuringOps.push([label, (ctrl._suppressAutoMountCounts.get(sceneId) || 0) > 0]);
+  };
+
+  // 1. bakeSceneToBoundless suppresses during lvl.update & scene.update, releases, then mounts once with { clearTextures: true }
+  const scene1 = {
+    id: "scSup1",
+    name: "Sup1",
+    width: 4000,
+    height: 4000,
+    flags: {},
+    levels: [{
+      id: "l1",
+      name: "Floor 1",
+      elevation: { base: 0 },
+      background: { src: "" },
+      foreground: { src: "" },
+      flags: { boundless: { enabled: false } },
+      async update() { recordSuppress("bake:lvl.update", "scSup1"); }
+    }],
+    tiles: [], walls: [], lights: [], sounds: [],
+    async update() { recordSuppress("bake:scene.update", "scSup1"); }
+  };
+  globalThis.canvas = { ready: true, scene: scene1 };
+  globalThis.game.settings = { get: () => false };
+
+  await bakeSceneToBoundless(ctrl, scene1);
+  assert.deepEqual(suppressedDuringOps, [["bake:lvl.update", true], ["bake:scene.update", true]]);
+  assert.equal(ctrl._suppressAutoMountCounts.get("scSup1") || 0, 0, "suppress counter must be released after bakeSceneToBoundless");
+  assert.deepEqual(mountCalls, [{ sceneId: "scSup1", opts: { clearTextures: true } }]);
+
+  // 2. bakeSceneEditsToManifest suppresses during redirected lvl.update & scene.update, releases, then mounts once with { clearTextures: true }
+  mountCalls.length = 0;
+  suppressedDuringOps.length = 0;
+  const manifestJson = { format: "boundless-pyramid-v1", worldPx: 4000, simGrid: 4, simSectorPx: 1000, sectors: {}, tiles: [] };
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, status: 200, async json() { return structuredClone(manifestJson); } });
+  try {
+    const scene2 = {
+      id: "scSup2",
+      name: "Sup2",
+      width: 4000,
+      height: 4000,
+      flags: { boundless: { enabled: true, wallEdits: { l2: {} } } },
+      levels: [{
+        id: "l2",
+        name: "Floor 2",
+        elevation: { base: 0 },
+        flags: { boundless: { enabled: true, manifestUrl: "modules/readonly-pack/m.json" } },
+        async update() { recordSuppress("edits:lvl.update", "scSup2"); }
+      }],
+      tiles: [], walls: [], lights: [], sounds: [],
+      async update() { recordSuppress("edits:scene.update", "scSup2"); }
+    };
+    globalThis.canvas = { ready: true, scene: scene2 };
+    await bakeSceneEditsToManifest(ctrl, scene2, { absorbNative: false });
+    assert.deepEqual(suppressedDuringOps, [["edits:lvl.update", true], ["edits:scene.update", true]]);
+    assert.equal(ctrl._suppressAutoMountCounts.get("scSup2") || 0, 0, "suppress counter must be released after bakeSceneEditsToManifest");
+    assert.deepEqual(mountCalls, [{ sceneId: "scSup2", opts: { clearTextures: true } }]);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});

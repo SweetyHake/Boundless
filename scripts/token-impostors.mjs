@@ -306,34 +306,72 @@ function isOwnedByCurrentUserSafe(doc) {
   return hasTokenPermissionLazy(doc, game.user, "OWNER");
 }
 
-function isTokenInvisibleSafe(doc) {
-  if (!doc) return false;
+function getTokenHiddenStatusesSafe(doc) {
+  let invisible = false;
+  let burrowed = false;
+  if (!doc) return { invisible, burrowed };
   const invStatus = globalThis.CONFIG?.specialStatusEffects?.INVISIBLE || "invisible";
   const burrowStatus = globalThis.CONFIG?.specialStatusEffects?.BURROW || "burrow";
   if (!doc.isLazyDelta) {
     try {
-      if (
-        doc.hasStatusEffect?.(invStatus) ||
-        doc.hasStatusEffect?.(burrowStatus) ||
-        doc.actor?.statuses?.has?.(invStatus) ||
-        doc.actor?.statuses?.has?.(burrowStatus)
-      ) return true;
+      invisible = Boolean(doc.hasStatusEffect?.(invStatus) || doc.actor?.statuses?.has?.(invStatus));
+      burrowed = Boolean(doc.hasStatusEffect?.(burrowStatus) || doc.actor?.statuses?.has?.(burrowStatus));
     } catch {}
   } else {
     const baseStatuses = doc.baseActor?.statuses;
-    if (baseStatuses?.has?.(invStatus) || baseStatuses?.has?.(burrowStatus)) return true;
+    if (baseStatuses?.has?.(invStatus)) invisible = true;
+    if (baseStatuses?.has?.(burrowStatus)) burrowed = true;
     const deltaEffects = doc._source?.delta?.effects;
-    if (Array.isArray(deltaEffects)) {
+    if (Array.isArray(deltaEffects) && (!invisible || !burrowed)) {
       for (let i = 0; i < deltaEffects.length; i++) {
         const ef = deltaEffects[i];
         if (!ef || ef.disabled) continue;
-        if (Array.isArray(ef.statuses) && (ef.statuses.includes(invStatus) || ef.statuses.includes(burrowStatus))) {
-          return true;
+        const sts = ef.statuses;
+        if (Array.isArray(sts)) {
+          if (sts.includes(invStatus)) invisible = true;
+          if (sts.includes(burrowStatus)) burrowed = true;
+        } else if (sts?.has) {
+          if (sts.has(invStatus)) invisible = true;
+          if (sts.has(burrowStatus)) burrowed = true;
         }
       }
     }
   }
-  return false;
+  return { invisible, burrowed };
+}
+
+function getMultiLevelIntermediateT(origin, originLevel, destination, destinationLevel) {
+  if (!originLevel || !destinationLevel || originLevel === destinationLevel) return 1;
+  const oBottom = originLevel.elevation?.bottom ?? -Infinity;
+  const oTop = originLevel.elevation?.top ?? Infinity;
+  const dBottom = destinationLevel.elevation?.bottom ?? -Infinity;
+  const dTop = destinationLevel.elevation?.top ?? Infinity;
+  const oElev = Number.isFinite(origin?.elevation) ? origin.elevation : 0;
+  const dElev = Number.isFinite(destination?.elevation) ? destination.elevation : 0;
+  const delta = dElev - oElev;
+  let to0, to1, td0, td1;
+  if (delta !== 0) {
+    to0 = (oBottom - oElev) / delta;
+    to1 = (oTop - oElev) / delta;
+    if (to0 > to1) [to0, to1] = [to1, to0];
+    td0 = (dBottom - oElev) / delta;
+    td1 = (dTop - oElev) / delta;
+    if (td0 > td1) [td0, td1] = [td1, td0];
+  } else {
+    to0 = oBottom <= oElev ? -Infinity : Infinity;
+    to1 = oTop >= oElev ? Infinity : -Infinity;
+    td0 = dBottom <= oElev ? -Infinity : Infinity;
+    td1 = dTop >= oElev ? Infinity : -Infinity;
+  }
+  if (td0 > 1 || td1 < 0) return 1;
+  if (to0 > 1 || to1 < 0) return 0;
+  to1 = Math.min(to1, 1);
+  td1 = Math.min(td1, 1);
+  if (to1 > td1) return 1;
+  to0 = Math.max(to0, 0);
+  td0 = Math.max(td0, 0);
+  if (to0 > td0) return 0;
+  return Math.max(to1, td0);
 }
 
 /**
@@ -1473,24 +1511,24 @@ export class TokenImpostorLayer {
       if (!visCtx.isGM && !owned) {
         if (!visCtx.hasActiveVision) return res;
         const unmounted = !obj || obj.destroyed;
-        const isInvis = isTokenInvisibleSafe(doc);
-        if (isInvis) {
+        const { invisible: isInvis, burrowed: isBurrowed } = getTokenHiddenStatusesSafe(doc);
+        if (isInvis || isBurrowed) {
           // Vanilla DetectionMode#_canDetect only filters INVISIBLE/BURROW when `target instanceof Token`.
-          // For unmounted NPCs (`obj == null`), verify range against actual special detection modes rather
-          // than letting `testVisibility` fall through to 60-120ft basicSight!
+          // For unmounted NPCs (`obj == null`), verify range & compatibility against actual special detection modes
+          // rather than letting `testVisibility` fall through to 60-120ft basicSight!
           if (unmounted) {
-            if (!this._passesSpecialDetectionRange(cx, cy, w, h, lid)) return res;
+            if (!this._passesSpecialDetectionRange(cx, cy, w, h, lid, { invisible: isInvis, burrowed: isBurrowed })) return res;
           } else if (!this._hasSpecialDetectionMode(lid)) {
             return res;
           }
         } else if (unmounted && this._isUnmountedStealthedForVision5e(doc)) {
           // Under vision-5e, unmounted hidden/stealthed/burrowed NPCs cannot run Token-based detection rules;
           // keep impostor hidden until mounted or within a special detection mode range.
-          if (!this._passesSpecialDetectionRange(cx, cy, w, h, lid)) return res;
+          if (!this._passesSpecialDetectionRange(cx, cy, w, h, lid, { invisible: true, burrowed: false })) return res;
         }
-        if (!this._passesVisionCheck(cx, cy, elev, w, h, visCtx.visionBoxes, obj)) return res;
+        if (!this._passesVisionCheck(cx, cy, elev, w, h, visCtx.visionBoxes, obj, lid)) return res;
       } else if (visCtx.isGM && visCtx.hasActiveVision && !obj?.controlled) {
-        if (!this._passesVisionCheck(cx, cy, elev, w, h, visCtx.visionBoxes, obj)) return res;
+        if (!this._passesVisionCheck(cx, cy, elev, w, h, visCtx.visionBoxes, obj, lid)) return res;
       }
     }
 
@@ -1543,13 +1581,17 @@ export class TokenImpostorLayer {
     return false;
   }
 
-  _passesSpecialDetectionRange(cx, cy, w, h, levelId = null) {
+  _passesSpecialDetectionRange(cx, cy, w, h, levelId = null, { burrowed = false, invisible = !burrowed } = {}) {
     const sources = canvas?.effects?.visionSources;
     if (!sources || (!sources.size && !sources.length)) return false;
     const dim = canvas?.dimensions;
     const pxPerFt = (dim && Number(dim.distance) > 0) ? (dim.size / dim.distance) : 20;
     const pad = Math.max(w || 100, h || 100) * 0.5;
     const cfgModes = globalThis.CONFIG?.Canvas?.detectionModes;
+    const blindStatus = globalThis.CONFIG?.specialStatusEffects?.BLIND || "blind";
+    const burrowStatus = globalThis.CONFIG?.specialStatusEffects?.BURROW || "burrow";
+    const sightType = globalThis.foundry?.canvas?.perception?.DetectionMode?.DETECTION_TYPES?.SIGHT ?? 0;
+    const InvisModeCls = globalThis.foundry?.canvas?.perception?.DetectionModeInvisibility;
     for (const vs of sources) {
       if (!vs?.active) continue;
       if (levelId) {
@@ -1559,8 +1601,12 @@ export class TokenImpostorLayer {
           ?? vs.object?.document?.level;
         if (vsLid && vsLid !== levelId) continue;
       }
-      const modes = vs?.object?.document?.detectionModes;
+      const srcDoc = vs?.object?.document;
+      const modes = srcDoc?.detectionModes;
       if (!modes) continue;
+      const srcBlind = Boolean(vs.blinded?.blind || srcDoc?.hasStatusEffect?.(blindStatus));
+      const srcBurrow = Boolean(vs.blinded?.burrow || srcDoc?.hasStatusEffect?.(burrowStatus));
+      const srcDarkBlinded = Boolean(vs.blinded?.darkness);
       const entries = Array.isArray(modes) ? modes : Object.entries(modes);
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
@@ -1568,7 +1614,20 @@ export class TokenImpostorLayer {
         const m = Array.isArray(entry) ? entry[1] : entry;
         if (!m?.enabled) continue;
         if (!id || id === "basicSight" || id === "lightPerception" || id === "hearing") continue;
-        if (cfgModes?.[id]?.imprecise === true) continue;
+        const modeDef = cfgModes?.[id];
+        if (modeDef?.imprecise === true) continue;
+        const isInvisMode = Boolean(
+          (typeof InvisModeCls === "function" && modeDef instanceof InvisModeCls) ||
+          id === "seeInvisibility" ||
+          id === "senseInvisibility"
+        );
+        if (isInvisMode && !invisible) continue;
+        const ignoresWalls = modeDef ? modeDef.walls === false : (id === "feelTremor" || id === "senseAll" || id === "senseInvisibility");
+        const isSightMode = modeDef ? (modeDef.type === sightType) : (id === "seeInvisibility" || id === "seeAll");
+        // Match Foundry v14 DetectionMode#_canDetect rules
+        if (!ignoresWalls && (srcDarkBlinded || srcBurrow)) continue;
+        if (isSightMode && srcBlind) continue;
+        if (burrowed && !ignoresWalls) continue;
         if (m.range === null || m.range === Infinity) return true;
         const rangeFt = Number(m.range);
         if (!(rangeFt > 0)) continue;
@@ -1612,7 +1671,133 @@ export class TokenImpostorLayer {
     return false;
   }
 
-  _passesVisionCheck(cx, cy, elev, w, h, visionBoxes, obj = null) {
+  _passesTargetLevelLOS(cx, cy, elev, tolerance, targetLevelId) {
+    const targetLevel = canvas?.scene?.levels?.get?.(targetLevelId);
+    if (!targetLevel) return true;
+    const sources = canvas?.effects?.visionSources;
+    if (!sources) return true;
+    const testSurface = typeof canvas.scene?.testSurfaceCollision === "function"
+      ? canvas.scene.testSurfaceCollision.bind(canvas.scene)
+      : null;
+    const sightBackend = globalThis.CONFIG?.Canvas?.polygonBackends?.sight;
+    const testWall = typeof sightBackend?.testCollision === "function"
+      ? sightBackend.testCollision.bind(sightBackend)
+      : null;
+    if (!testSurface && !testWall) return true;
+    const offsets = tolerance > 0
+      ? [[0, 0], [-tolerance, -tolerance], [-tolerance, tolerance], [tolerance, tolerance], [tolerance, -tolerance]]
+      : [[0, 0]];
+    const dim = canvas?.dimensions;
+    const pxPerFt = (dim && Number(dim.distance) > 0) ? (dim.size / dim.distance) : 20;
+    const testInsideLight = typeof canvas?.effects?.testInsideLight === "function"
+      ? canvas.effects.testInsideLight.bind(canvas.effects)
+      : null;
+    const globalLightActive = Boolean(canvas?.environment?.globalLightSource?.active);
+    const lightSources = canvas?.effects?.lightSources;
+    if (lightSources) {
+      for (const ls of lightSources) {
+        if (!ls?.active || !ls.data?.vision) continue;
+        const lsLevel = ls.level ?? canvas.scene.levels.get(ls.data?.level);
+        if (lsLevel && lsLevel !== targetLevel) continue;
+        if (typeof ls.testPoint === "function") {
+          for (let oi = 0; oi < offsets.length; oi++) {
+            const dest = { x: cx + offsets[oi][0], y: cy + offsets[oi][1], elevation: elev };
+            if (ls.testPoint(dest)) return true;
+          }
+        }
+      }
+    }
+    let checkedAny = false;
+    for (const vs of sources) {
+      if (!vs?.active || vs.isBlinded || (vs.data?.walls !== false && vs.blinded?.darkness)) continue;
+      checkedAny = true;
+      const originLevel = vs.level ?? canvas.scene.levels.get(vs.data?.level) ?? canvas.level;
+      const origin = vs.origin ?? { x: vs.x ?? 0, y: vs.y ?? 0, elevation: vs.elevation ?? 0 };
+      const useWalls = vs.data?.walls !== false;
+      const sightR = Number(vs.radius ?? vs.data?.radius ?? 0);
+      let lightR = vs.lightRadius ?? vs.data?.lightRadius;
+      if (lightR == null) {
+        const modes = vs.object?.document?.detectionModes;
+        const lp = Array.isArray(modes) ? modes.find((m) => m?.id === "lightPerception") : modes?.lightPerception;
+        if (lp && lp.enabled !== false) {
+          lightR = lp.range === null ? Infinity : (Number(lp.range) || 0) * pxPerFt;
+        } else {
+          lightR = 0;
+        }
+      }
+      lightR = Number(lightR) || 0;
+      const makeWallCfg = (tMin, tMax, level) => ({
+        type: "sight",
+        mode: "any",
+        tMin,
+        tMax,
+        level,
+        source: vs,
+        priority: vs.priority ?? vs.data?.priority ?? 0,
+        useThreshold: true,
+        externalRadius: vs.data?.externalRadius ?? 0,
+        edgeTypes: { wall: useWalls }
+      });
+      for (let oi = 0; oi < offsets.length; oi++) {
+        const dest = { x: cx + offsets[oi][0], y: cy + offsets[oi][1], elevation: elev };
+        const dx = dest.x - origin.x;
+        const dy = dest.y - origin.y;
+        const distSq = dx * dx + dy * dy;
+        let inSight = false;
+        if (sightR > 0) {
+          if (originLevel === targetLevel && vs.shape?.contains && vs.shape !== vs.los) {
+            inSight = Boolean(vs.shape.contains(dest.x, dest.y));
+          } else {
+            inSight = sightR === Infinity || distSq <= sightR * sightR;
+          }
+        }
+        let inLight = false;
+        if (!inSight && lightR > 0) {
+          const hasLightRange = (originLevel === targetLevel && vs.light?.contains)
+            ? Boolean(vs.light.contains(dest.x, dest.y))
+            : (lightR === Infinity || distSq <= lightR * lightR);
+          if (hasLightRange) {
+            inLight = testInsideLight ? Boolean(testInsideLight(dest)) : globalLightActive;
+          }
+        }
+        if (!inSight && !inLight) continue;
+
+        if (originLevel === targetLevel) {
+          if (vs.los?.contains) {
+            if (!vs.los.contains(dest.x, dest.y)) continue;
+          } else if (testWall && testWall(origin, dest, makeWallCfg(0, 1, targetLevel))) {
+            continue;
+          }
+          if (testSurface && testSurface(origin, dest, { type: "sight", mode: "any", tMin: 0, tMax: 1, level: targetLevel })) {
+            continue;
+          }
+          return true;
+        }
+        const t = getMultiLevelIntermediateT(origin, originLevel, dest, targetLevel);
+        if (vs.los?.contains) {
+          const ix = origin.x + (dest.x - origin.x) * t;
+          const iy = origin.y + (dest.y - origin.y) * t;
+          if (!vs.los.contains(ix, iy)) continue;
+        } else if (testWall && testWall(origin, dest, makeWallCfg(0, t, originLevel))) {
+          continue;
+        }
+        if (testSurface && testSurface(origin, dest, { type: "sight", mode: "any", tMin: 0, tMax: t, level: originLevel })) {
+          continue;
+        }
+        if (t >= 1) return true;
+        if (testSurface && testSurface(origin, dest, { type: "sight", mode: "any", tMin: t, tMax: 1, level: targetLevel })) {
+          continue;
+        }
+        if (testWall && testWall(origin, dest, makeWallCfg(t, 1, targetLevel))) {
+          continue;
+        }
+        return true;
+      }
+    }
+    return !checkedAny;
+  }
+
+  _passesVisionCheck(cx, cy, elev, w, h, visionBoxes, obj = null, levelId = null) {
     const pad = Math.max(w || 100, h || 100, 100);
     let inAnyBox = false;
     for (let i = 0; i < visionBoxes.length; i++) {
@@ -1644,8 +1829,15 @@ export class TokenImpostorLayer {
     if (typeof tv !== "function") return true;
     try {
       const tolerance = Math.max(2, Math.min(w || 100, h || 100) * 0.35);
-      const opts = (obj && !obj.destroyed) ? { tolerance, object: obj } : { tolerance };
-      return Boolean(tv.call(canvas.visibility, { x: cx, y: cy, elevation: elev }, opts));
+      const hasLiveObj = Boolean(obj && !obj.destroyed);
+      const opts = hasLiveObj ? { tolerance, object: obj } : { tolerance };
+      if (!tv.call(canvas.visibility, { x: cx, y: cy, elevation: elev }, opts)) return false;
+      // When obj is unmounted on another visible level, Foundry's testVisibility falls back to canvas.level
+      // and skips walls/surfaces on the token's actual level — enforce target-level LOS explicitly.
+      if (!hasLiveObj && levelId && canvas?.level?.id && levelId !== canvas.level.id) {
+        return this._passesTargetLevelLOS(cx, cy, elev, tolerance, levelId);
+      }
+      return true;
     } catch {
       return false;
     }

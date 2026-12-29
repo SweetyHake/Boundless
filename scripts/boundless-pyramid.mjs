@@ -18,8 +18,6 @@ import {
 export const MAX_GPU_UPLOAD_BYTES_PER_FRAME = 16 * 1024 * 1024; // ~16 MB/frame fresh WebGL texture upload cap to avoid mipmap stalls
 export const CROSSFADE_MS = 160;       // Smooth invisible LOD blend duration
 export const WORLD_MIN_SCALE = 0.008;        // Seamless full-world zoom-out
-export const CAMERA_STORAGE_PREFIX = "boundless.camera";
-export const CAMERA_SAVE_DEBOUNCE_MS = 250;
 export const NOOP_TRANSFORM = () => {};
 export const EMPTY_ARRAY = Object.freeze([]);
 export const COMPACT_MAP_MAX_SPAN = 16384;
@@ -144,15 +142,27 @@ export const pyramidMethods = {
         layer.lastPyramidKey = "";
       }
     }
+    let residentChanged = false;
     if (this.tilesByKey) {
       for (const e of this.tilesByKey.values()) {
-        if (e.isResident && e.z !== this._getCompactResidentZ(e.layer)) {
+        const targetResZ = (e.channel || "bg") === "bg" ? this._getCompactResidentZ(e.layer) : 0;
+        if (e.isResident && e.z !== targetResZ) {
           e.isResident = false;
-          this.texMgr.pinned?.delete?.(e.src);
+          if (e.z > 1) this.texMgr.pinned?.delete?.(e.src);
+          residentChanged = true;
+        } else if (!e.isResident && targetResZ > 0 && e.z === targetResZ) {
+          e.isResident = true;
+          this.texMgr.pin?.(e.src);
+          residentChanged = true;
         }
       }
     }
-    if (this.active && this.texMgr.needsPrune()) {
+    if (this.active && !this._mounting) {
+      if (residentChanged) this._tilesDirty = true;
+      this.updatePyramid();
+      this._scheduleCompactResidentPrewarm(this._mountGen);
+      if (this.texMgr.needsPrune()) this._pruneNeeded = true;
+    } else if (this.active && this.texMgr.needsPrune()) {
       this._pruneNeeded = true;
     }
     return resolved;
@@ -252,39 +262,6 @@ export const pyramidMethods = {
     return this.isCameraFlying || (this._lastPanMs > 0 && (performance.now() - this._lastPanMs) < 160);
   },
 
-  _getCameraStorageKey(scene = canvas.scene) {
-    const sid = typeof scene === "string" ? scene : scene?.id;
-    if (!sid) return null;
-    const worldId = game.world?.id || "world";
-    return `${CAMERA_STORAGE_PREFIX}.${worldId}.${sid}`;
-  },
-
-  _saveCameraNow(force = false, sceneOrId = null) {
-    if (!this.active || this._restoringCamera || (!force && !canvas?.ready) || !canvas?.stage?.pivot || !canvas.stage.scale) return;
-    const key = this._getCameraStorageKey(sceneOrId || this._mountedSceneId || canvas.scene);
-    if (!key) return;
-    const x = canvas.stage.pivot.x;
-    const y = canvas.stage.pivot.y;
-    const scale = canvas.stage.scale.x;
-    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(scale) || scale <= 0) return;
-    try {
-      localStorage.setItem(key, JSON.stringify({
-        x: Math.round(x),
-        y: Math.round(y),
-        scale: Number(scale.toFixed(5))
-      }));
-    } catch {}
-  },
-
-  scheduleCameraSave() {
-    if (!this.active || this._restoringCamera || this.isCameraFlying) return;
-    if (this._camSaveTimer !== null) clearTimeout(this._camSaveTimer);
-    this._camSaveTimer = setTimeout(() => {
-      this._camSaveTimer = null;
-      this._saveCameraNow();
-    }, CAMERA_SAVE_DEBOUNCE_MS);
-  },
-
   setCameraFlying(flying) {
     const next = Boolean(flying);
     if (this.isCameraFlying === next) return;
@@ -293,7 +270,6 @@ export const pyramidMethods = {
       this.syncZoomLimits({ animate: false });
       this.updatePyramid();
       this.scheduleViewportLightSync();
-      this._saveCameraNow();
     }
   },
 
@@ -376,36 +352,6 @@ export const pyramidMethods = {
       }
     };
     requestAnimationFrame(pump);
-  },
-
-  _restoreCamera(scene) {
-    const key = this._getCameraStorageKey(scene);
-    if (!key) return false;
-    try {
-      let raw = localStorage.getItem(key);
-      if (!raw && canvas.level?.id) {
-        const legacyKey = `${key}.${canvas.level.id}`;
-        raw = localStorage.getItem(legacyKey);
-        if (raw) {
-          localStorage.setItem(key, raw);
-          localStorage.removeItem(legacyKey);
-        }
-      }
-      if (!raw) return false;
-      const saved = JSON.parse(raw);
-      if (!Number.isFinite(saved?.x) || !Number.isFinite(saved?.y) || !Number.isFinite(saved?.scale) || saved.scale <= 0) {
-        return false;
-      }
-      this._restoringCamera = true;
-      try {
-        canvas.pan({ x: saved.x, y: saved.y, scale: saved.scale });
-      } finally {
-        this._restoringCamera = false;
-      }
-      return true;
-    } catch {
-      return false;
-    }
   },
 
   syncZoomLimits() {
@@ -1132,6 +1078,9 @@ export const pyramidMethods = {
         if (tSpec?.src) inUse.add(tSpec.src);
       }
     }
+    if (this._bakingRoofMaskUrls?.size) {
+      for (const src of this._bakingRoofMaskUrls) inUse.add(src);
+    }
     return inUse;
   },
 
@@ -1459,18 +1408,18 @@ export const pyramidMethods = {
         // For sparse foreground pyramids, once targetZ > 0 and all visible desired fg tiles are ready
         // (even 0 tiles in an empty open-field area), hide the coarse z=0 fallback so walls never double-render.
         let allVisDesiredFgReady = Boolean(layer.foregroundTileSet && (stFg ? stFg.visDesiredReady : layer.lastForegroundTargetZ > 0));
-        let hasAnyVisHigherFg = false;
-        for (const [, tile] of this.tilesByKey) {
-          if (tile.levelId !== lid || tile.channel !== "fg" || tile.z <= 0) continue;
-          if (tile.ready && !tile.awaitingSwap && tile.mesh?.visible && tile.alpha >= 0.9) {
-            hasAnyVisHigherFg = true;
-          }
-          if (!stFg && allVisDesiredFgReady && tile.desired && tile.z === layer.lastForegroundTargetZ && (!tile.ready || tile.awaitingSwap)) {
-            allVisDesiredFgReady = false;
+        if (!stFg && allVisDesiredFgReady) {
+          for (const [, tile] of this.tilesByKey) {
+            if (tile.levelId !== lid || tile.channel !== "fg" || tile.z <= 0) continue;
+            if (visVp && (tile.x0 + tile.sizePx < visVp.x0 || tile.x0 > visVp.x1 || tile.y0 + tile.sizePx < visVp.y0 || tile.y0 > visVp.y1)) continue;
+            if (tile.desired && tile.z === layer.lastForegroundTargetZ && (!tile.ready || tile.awaitingSwap)) {
+              allVisDesiredFgReady = false;
+              break;
+            }
           }
         }
         const fgCovered = Boolean(
-          layer.lastForegroundTargetZ > 0 && (allVisDesiredFgReady || hasAnyVisHigherFg)
+          layer.lastForegroundTargetZ > 0 && allVisDesiredFgReady
         ) || this._isViewportCoveredByHigherTiles(layer, visVp, "fg");
         if (fgZ0?.mesh) {
           const shouldShowFgBase = !fgCovered;

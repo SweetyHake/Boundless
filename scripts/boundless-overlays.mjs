@@ -354,6 +354,8 @@ export const overlayMethods = {
 
     const gen = ++this._roofMaskGen;
     this._roofMaskBaking = true;
+    const bakingUrls = this._bakingRoofMaskUrls ?? (this._bakingRoofMaskUrls = new Set());
+    bakingUrls.clear();
     let rt = null;
     let container = null;
     try {
@@ -366,11 +368,13 @@ export const overlayMethods = {
 
       if (roofMaskUrl) {
         // Prebaked single-file roof alpha mask supplied by exporter (0 per-house texture loads!)
+        bakingUrls.add(roofMaskUrl);
         maskTex = await this.texMgr.load(roofMaskUrl, { mipmap: false, isPinned: false });
         if (!this.active || this._roofMaskGen !== gen || canvas.scene?.id !== sceneId || canvas.level?.id !== mountedLevelId || renderer.gl?.isContextLost?.()) {
           return;
         }
         if (!isTextureUsable(maskTex)) {
+          bakingUrls.delete(roofMaskUrl);
           maskTex = null;
           if (!roofUrls.size) return;
         }
@@ -378,6 +382,7 @@ export const overlayMethods = {
       if (!maskTex && roofUrls.size > 0 && roofUrls.size <= MAX_SPRITE_MASK_URLS) {
         // Small reusable template roof set (<= 24 shared textures): load into LRU cache without permanently pinning VRAM across levels
         const urlList = Array.from(roofUrls);
+        for (let i = 0; i < urlList.length; i++) bakingUrls.add(urlList[i]);
         const loaded = await Promise.all(urlList.map(url => this.texMgr.load(url, { mipmap: true, isPinned: false, maxDim: 2048 })));
         if (!this.active || this._roofMaskGen !== gen || canvas.scene?.id !== sceneId || canvas.level?.id !== mountedLevelId || renderer.gl?.isContextLost?.()) {
           return;
@@ -416,9 +421,11 @@ export const overlayMethods = {
           if (!this.active || this._roofMaskGen !== gen || canvas.scene?.id !== sceneId || canvas.level?.id !== mountedLevelId || renderer.gl?.isContextLost?.()) {
             return;
           }
-          try { renderer.texture.bind(bt); } catch {}
+          if (!bt.destroyed) {
+            try { renderer.texture.bind(bt); } catch {}
+          }
         }
-      } else if (maskTex && renderer?.texture?.bind && typeof globalThis.requestAnimationFrame === "function") {
+      } else if (isTextureUsable(maskTex) && renderer?.texture?.bind && typeof globalThis.requestAnimationFrame === "function") {
         // Yield out of Worker.onmessage microtask and upload the 2048x2048 mask texture on its own frame
         // so level switches do not stack GPU upload + RenderTexture bake into a 120ms LoAF.
         const bt = maskTex.baseTexture;
@@ -427,7 +434,9 @@ export const overlayMethods = {
           if (!this.active || this._roofMaskGen !== gen || canvas.scene?.id !== sceneId || canvas.level?.id !== mountedLevelId || renderer.gl?.isContextLost?.()) {
             return;
           }
-          try { renderer.texture.bind(bt); } catch {}
+          if (!bt.destroyed) {
+            try { renderer.texture.bind(bt); } catch {}
+          }
         }
       }
 
@@ -438,6 +447,9 @@ export const overlayMethods = {
           return;
         }
       }
+
+      const maskTexUsable = isTextureUsable(maskTex);
+      if (!maskTexUsable && !texByUrl && !roofUrls.size) return;
 
       rt = PIXI.RenderTexture.create({
         width: maskSize,
@@ -476,7 +488,7 @@ export const overlayMethods = {
         }
       };
 
-      if (maskTex) {
+      if (maskTexUsable) {
         const sp = new PIXI.Sprite(maskTex);
         sp.width = maskSize;
         sp.height = maskSize;
@@ -553,7 +565,10 @@ export const overlayMethods = {
       }
       console.warn(`${MODULE_ID} | Failed baking roof mask:`, err);
     } finally {
-      if (this._roofMaskGen === gen) this._roofMaskBaking = false;
+      if (this._roofMaskGen === gen) {
+        this._roofMaskBaking = false;
+        this._bakingRoofMaskUrls?.clear?.();
+      }
     }
   },
 

@@ -1040,7 +1040,14 @@ export class TokenStreamer {
             );
           }
 
-          if ((!this._nativeTokensActive || offscreenAfterDraw) && !obj.controlled) {
+          const activeCombat = game.combat?.started ? game.combat : null;
+          const isActiveTurn = Boolean(
+            obj.turnMarker?.visible ||
+            (activeCombat && activeCombat.combatant?.sceneId === this.sceneId && activeCombat.combatant?.tokenId === doc.id)
+          );
+          const keepMacroVisible = Boolean(obj.controlled || isActiveTurn || (obj.targeted?.size > 0));
+
+          if ((!this._nativeTokensActive || offscreenAfterDraw) && !keepMacroVisible) {
             obj.renderable = false;
             if (obj.mesh && !obj.mesh.destroyed) obj.mesh.renderable = false;
             setTokenJumpShadowRenderable(obj, false);
@@ -1318,7 +1325,13 @@ export class TokenStreamer {
     const finish = () => {
       if (!this.enabled || gen !== this._gen || tok.destroyed || doc.parent?.id !== this.sceneId) return;
       if (this.isTokenDrawing(tok)) return;
-      if (!this._nativeTokensActive && !tok.controlled) {
+      const activeCombat = game.combat?.started ? game.combat : null;
+      const isActiveTurn = Boolean(
+        tok.turnMarker?.visible ||
+        (activeCombat && activeCombat.combatant?.sceneId === this.sceneId && activeCombat.combatant?.tokenId === doc.id)
+      );
+      const keepMacroVisible = Boolean(tok.controlled || isActiveTurn || (tok.targeted?.size > 0));
+      if (!this._nativeTokensActive && !keepMacroVisible) {
         tok.renderable = false;
         if (tok.mesh && !tok.mesh.destroyed) tok.mesh.renderable = false;
         setTokenJumpShadowRenderable(tok, false);
@@ -1438,27 +1451,37 @@ export class TokenStreamer {
         // Prevent double-click / target leaks through fog of war or invisible/burrowed status without materializing lazy ActorDelta
         const inv = globalThis.CONFIG?.specialStatusEffects?.INVISIBLE || "invisible";
         const bur = globalThis.CONFIG?.specialStatusEffects?.BURROW || "burrow";
-        let isHiddenStatus = false;
+        let isInvisStatus = false;
+        let isBurrowStatus = false;
         if (doc.isLazyDelta) {
           const baseSt = doc.baseActor?.statuses;
-          if (baseSt?.has?.(inv) || baseSt?.has?.(bur)) isHiddenStatus = true;
+          if (baseSt?.has?.(inv)) isInvisStatus = true;
+          if (baseSt?.has?.(bur)) isBurrowStatus = true;
           const dEff = doc._source?.delta?.effects;
-          if (!isHiddenStatus && Array.isArray(dEff)) {
+          if ((!isInvisStatus || !isBurrowStatus) && Array.isArray(dEff)) {
             for (let ei = 0; ei < dEff.length; ei++) {
               const ef = dEff[ei];
               if (!ef || ef.disabled) continue;
               const sts = ef.statuses;
-              if (Array.isArray(sts) ? (sts.includes(inv) || sts.includes(bur)) : (sts?.has?.(inv) || sts?.has?.(bur))) {
-                isHiddenStatus = true;
-                break;
+              if (Array.isArray(sts)) {
+                if (sts.includes(inv)) isInvisStatus = true;
+                if (sts.includes(bur)) isBurrowStatus = true;
+              } else if (sts?.has) {
+                if (sts.has(inv)) isInvisStatus = true;
+                if (sts.has(bur)) isBurrowStatus = true;
               }
             }
           }
-        } else if (doc.hasStatusEffect?.(inv) || doc.hasStatusEffect?.(bur)) {
-          isHiddenStatus = true;
+        } else {
+          isInvisStatus = Boolean(doc.hasStatusEffect?.(inv));
+          isBurrowStatus = Boolean(doc.hasStatusEffect?.(bur));
         }
-        if ((isHiddenStatus || this.impostors?._isUnmountedStealthedForVision5e?.(doc))
-            && !this.impostors?._passesSpecialDetectionRange?.(b.cx, b.cy, b.w, b.h, lid)) {
+        const isV5Stealthed = !isInvisStatus && !isBurrowStatus && Boolean(this.impostors?._isUnmountedStealthedForVision5e?.(doc));
+        if ((isInvisStatus || isBurrowStatus || isV5Stealthed)
+            && !this.impostors?._passesSpecialDetectionRange?.(b.cx, b.cy, b.w, b.h, lid, {
+              invisible: isInvisStatus || isV5Stealthed,
+              burrowed: isBurrowStatus
+            })) {
           return false;
         }
         if (canvas?.visibility?.tokenVision && typeof canvas.visibility.testVisibility === "function") {

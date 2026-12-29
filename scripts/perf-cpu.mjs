@@ -966,7 +966,7 @@ function clearDragPending() {
 let _flushingDragDest = false;
 let _activeMoveDestRef = null;
 let _moveCalledDest = false;
-let _inDragMapPointerMove = false;
+let _dragMoveBoundary = null;
 
 function flushDragDestination(forceSync = false, overrideEvent = null) {
   if (forceSync) {
@@ -1000,7 +1000,7 @@ function flushDragDestination(forceSync = false, overrideEvent = null) {
   _dragRecalcMs = performance.now() - t0;
 }
 
-function patchDragAndMovement() {
+export function patchDragAndMovement() {
   // Track native `_onDragLeftMove` calls via a non-conflicting WRAPPER so we:
   //  1. Coalesce ONLY core pointer-move `_updateDragDestination(event.interactionData.destination, ...)`,
   //     never throttling programmatic calls (e.g. Showstopper drag-attack `plan.center`).
@@ -1117,24 +1117,29 @@ function patchDragAndMovement() {
   // Skip full PIXI scene-tree hitTest during 500-1000Hz pointermove storms while actively dragging a token
   // (MouseInteractionManager receives globalpointermove on stage; pointerdown/pointerup/drop stay untouched).
   wrapPathMethod("PIXI.EventBoundary.prototype.mapPointerMove", function (wrapped, from) {
+    const stage = globalThis.canvas?.stage;
     if (
       PERF_CONFIG.perfEnabled &&
       PERF_CONFIG.perfDragCoalesce &&
+      stage &&
+      this?.rootTarget === stage &&
       globalThis.canvas?.tokens?._draggedToken
     ) {
-      _inDragMapPointerMove = true;
+      const prevBoundary = _dragMoveBoundary;
+      _dragMoveBoundary = this;
       try {
         return wrapped(from);
       } finally {
-        _inDragMapPointerMove = false;
+        _dragMoveBoundary = prevBoundary;
       }
     }
     return wrapped(from);
   }, { key: "cpu:dragMapPointerMoveTrack", type: "WRAPPER", perfMode: "FAST" });
 
   wrapPathMethod("PIXI.EventBoundary.prototype.hitTest", function (wrapped, x, y) {
-    if (_inDragMapPointerMove && globalThis.canvas?.stage) {
-      return globalThis.canvas.stage;
+    const stage = globalThis.canvas?.stage;
+    if (_dragMoveBoundary === this && stage && this?.rootTarget === stage) {
+      return stage;
     }
     return wrapped(x, y);
   }, { key: "cpu:dragSkipHitTest", type: "MIXED", perfMode: "FAST" });
@@ -1264,7 +1269,7 @@ export function patchGeometryAndEnrichCaches() {
     if (o.rolls !== false && content.includes("[[")) return wrapObserved(wrapped(content, options));
     // Never cache custom enrichers (`&Reference`, `@Check`, `@Damage`, `@Save`, `@Heal`, `@Lookup`, `@MidiTokenName`, etc.)
     // Only `@UUID[...]` and `@Compendium[...]` links are safe to cache across actor/token updates.
-    if (o.custom !== false && (content.includes("[[") || content.includes("&Reference") || /(?:^|[^\w])@(?!UUID\b|Compendium\b)[A-Za-z]/.test(content))) {
+    if (o.custom !== false && (content.includes("[[") || /&reference\[/i.test(content) || /(?:^|[^\w])@(?!UUID\b|Compendium\b)[A-Za-z]/.test(content))) {
       return wrapObserved(wrapped(content, options));
     }
     if (o.embeds !== false && content.includes("@Embed[")) return wrapObserved(wrapped(content, options));
@@ -2560,7 +2565,10 @@ export function patchCellVisibilityAndSweeps() {
     if (arr.length !== 1) return wrapped(points, options);
     const p = arr[0];
     if (!Number.isFinite(p?.x) || !Number.isFinite(p?.y)) return wrapped(points, options);
-    const key = `${p.x.toFixed(1)},${p.y.toFixed(1)},${(p.elevation ?? 0).toFixed(1)}|t${options.tolerance ?? 2}|v${_perceptionVer}`;
+    const level = globalThis.canvas?.level;
+    const elev = p.elevation ?? level?.elevation?.base ?? 0;
+    if (!Number.isFinite(elev)) return wrapped(points, options);
+    const key = `${p.x.toFixed(1)},${p.y.toFixed(1)},${elev.toFixed(1)}|l${level?.id ?? ""}|t${options?.tolerance ?? 2}|v${_perceptionVer}`;
     const hit = _cellVisCache.get(key);
     if (hit !== undefined) {
       perfStats.cellVisHits++;
@@ -2652,7 +2660,11 @@ export function patchCellVisibilityAndSweeps() {
     const stateSig = makeLightStateSig(curRadius);
     const verSig = `${_geometryVer}|${_edgeVer}|${stateSig}`;
     if (!options?.reset && this.shape && dataSame && !hasSurfRegs) {
-      if (this.__blSweepVer === verSig) {
+      if (
+        this.__blSweepVer === verSig &&
+        this.__blSweepGlobalVer === _globalGeomVer &&
+        this.__blSweepSpatialVer === _spatialGeomVer
+      ) {
         perfStats.sweepSkipped++;
         return this;
       }
@@ -4135,6 +4147,7 @@ export function fastIdentifySweepEdges(poly, edgeProto = null, nativeGetEdges = 
 
   if (canDirectScan) {
     poly.scene.initializeEdges();
+    if (levelEdges.size) levelEdges.identifyIntersections();
     const useInner = Boolean(poly.useInnerBounds);
     const bbL = bb.left;
     const bbR = bb.right;
@@ -4156,7 +4169,6 @@ export function fastIdentifySweepEdges(poly, edgeProto = null, nativeGetEdges = 
         edges.add(fastCloneEdgeForSweep(edge, edgeProto));
       }
     }
-    if (edges.size) levelEdges.identifyIntersections();
     perfStats.fastSweepEdgesRuns++;
     return true;
   }
@@ -4932,6 +4944,7 @@ export function patchDragCloneSyntheticActorReuse() {
       if (prop === "token") return previewTokenDoc;
       if (prop === "parent") return deltaDoc;
       if (prop === "isToken") return true;
+      if (prop === "constructor") return Reflect.get(target, prop, target);
       const val = Reflect.get(target, prop, target);
       return typeof val === "function" ? val.bind(target) : val;
     }

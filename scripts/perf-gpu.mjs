@@ -979,7 +979,7 @@ export function isMainScreenRender(renderer) {
 let _tokenBatcherHandle = null;
 let _tokenBatcherObjects = null;
 
-function detachTokenUiBatcher() {
+export function detachTokenUiBatcher() {
   if (_tokenBatcherHandle) {
     _tokenBatcherHandle.unregister();
     _tokenBatcherHandle = null;
@@ -987,7 +987,7 @@ function detachTokenUiBatcher() {
   _tokenBatcherObjects = null;
 }
 
-function attachTokenUiBatcher() {
+export function attachTokenUiBatcher() {
   const objects = globalThis.canvas?.tokens?.objects;
   if (!objects) return;
   if (_tokenBatcherObjects === objects && _tokenBatcherHandle?.isActive?.()) return;
@@ -1016,6 +1016,7 @@ function attachTokenUiBatcher() {
     for (let i = 0; i < count; i++) {
       const tok = kids[i];
       if (!tok || tok.destroyed || !tok.visible || !tok.renderable || tok.worldAlpha <= 0) continue;
+      if (tok.sortableChildren && tok.sortDirty) tok.sortChildren();
 
       let hasCustom = false;
       let hasCustomOrderSensitive = false;
@@ -2009,6 +2010,8 @@ const _videoPoolByElement = new WeakMap();
 /** @type {Set<object>} */
 const _videoPoolDrawingTokens = new Set();
 /** @type {Set<object>} */
+const _videoPoolClaimedTokens = new Set();
+/** @type {Set<object>} */
 const _videoPoolDrawingTiles = new Set();
 let _videoPoolPatched = false;
 let _videoPoolPruneTimer = null;
@@ -2095,16 +2098,28 @@ function findDrawingTokenForVideoSource(source) {
   for (const tile of _videoPoolDrawingTiles) {
     if (getCachedTextureVideoSource(tile?.document?.texture?.src) === source) return null;
   }
+  let firstMatch = null;
+  let unclaimedMatch = null;
+  let expectedSync = null;
   for (const tok of _videoPoolDrawingTokens) {
     if (!tok || tok.destroyed || tok.isPreview || tok._original) continue;
     if (mrActive && tok.document?.ring?.enabled) continue;
     const src = tok.document?.texture?.src;
     const ringSrc = (!mrActive && tok.document?.ring?.enabled) ? tok.document?.ring?.subject?.texture : null;
     if (getCachedTextureVideoSource(src) === source || (ringSrc && getCachedTextureVideoSource(ringSrc) === source)) {
-      return tok;
+      const tokSync = tok.document?.getFlag?.("core", "randomizeVideo") === false;
+      if (expectedSync === null) {
+        expectedSync = tokSync;
+      } else if (tokSync !== expectedSync) {
+        return null;
+      }
+      if (!firstMatch) firstMatch = tok;
+      if (!unclaimedMatch && !_videoPoolClaimedTokens.has(tok)) unclaimedMatch = tok;
     }
   }
-  return null;
+  const chosen = unclaimedMatch ?? firstMatch;
+  if (chosen) _videoPoolClaimedTokens.add(chosen);
+  return chosen;
 }
 
 function countLivePoolHolders(entry) {
@@ -2351,6 +2366,7 @@ export function patchSharedVideoTokenPool() {
         throw err;
       } finally {
         _videoPoolDrawingTokens.delete(this);
+        _videoPoolClaimedTokens.delete(this);
         if (this.destroyed) scheduleSharedVideoPoolPrune(200);
       }
     },
@@ -2390,6 +2406,10 @@ export function patchSharedVideoTokenPool() {
       const playing = options?.playing !== false;
       const loop = options?.loop !== false;
       if (!playing) {
+        if (!entry.destroyed && countLivePoolHolders(entry) > 1) {
+          scheduleSharedVideoPoolPrune();
+          return;
+        }
         return wrapped(video, options);
       }
       if (entry.started && loop) {
@@ -2443,6 +2463,7 @@ export function patchSharedVideoTokenPool() {
 export function _resetVideoPoolForTests() {
   pruneSharedVideoPool(true);
   _videoPoolDrawingTokens.clear();
+  _videoPoolClaimedTokens.clear();
   _videoPoolDrawingTiles.clear();
   _videoPoolPatched = false;
 }
