@@ -11,10 +11,22 @@ import { flushAllDeferredTokenVisibilitySync } from "./perf-cpu.mjs";
  *  3. Quiet idle pre-warming of sibling level backgrounds on multi-level v14 scenes.
  */
 
+const CULL_TILES = 1 << 0;
+const CULL_DRAWINGS = 1 << 1;
+const CULL_TOKENS = 1 << 2;
+const CULL_LIGHTS = 1 << 3;
+const CULL_SOUNDS = 1 << 4;
+const CULL_NOTES = 1 << 5;
+const CULL_DOORS = 1 << 6;
+const CULL_WALLS = 1 << 7;
+const CULL_LIGHT_MESHES = 1 << 8;
+const CULL_ALL = (1 << 9) - 1;
+
 let _autoInstalled = false;
 let _controllerRef = null;
 let _cullTimer = null;
 let _cullRaf = null;
+let _pendingCullMask = 0;
 let _lightCullRaf = null;
 let _vramTimer = null;
 let _prewarmTimer = null;
@@ -483,7 +495,7 @@ export function markStandardDepthMaskDirty() {
   return true;
 }
 
-export function updateStandardSceneCulling() {
+export function updateStandardSceneCulling(layerMask = CULL_ALL) {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) {
     restoreAllStandardCulling();
     return;
@@ -491,305 +503,340 @@ export function updateStandardSceneCulling() {
   if (!isStandardSceneActive()) return;
   _hasStandardCulling = true;
 
+  const mask = (typeof layerMask === "number" && layerMask > 0) ? layerMask : CULL_ALL;
   const c = globalThis.canvas;
-  const pivot = c.stage?.pivot;
-  const scale = Number(c.stage?.scale?.x) || 1;
-  if (pivot && Number.isFinite(pivot.x) && Number.isFinite(pivot.y)) {
-    _lastCullCam = { x: pivot.x, y: pivot.y, scale };
+  if (mask === CULL_ALL) {
+    const pivot = c.stage?.pivot;
+    const scale = Number(c.stage?.scale?.x) || 1;
+    if (pivot && Number.isFinite(pivot.x) && Number.isFinite(pivot.y)) {
+      _lastCullCam = { x: pivot.x, y: pivot.y, scale };
+    }
   }
   const vp = computeExpandedViewport(c.stage, c.app?.renderer?.screen, 0.45, 420);
   if (!vp) return;
 
-  let culledTiles = 0;
-  let culledAuxSprites = 0;
-  let culledDrawings = 0;
-  let culledTokenMeshes = 0;
-  let culledLights = 0;
-  let culledSounds = 0;
+  let culledTiles = perfStats.autoCulledTiles;
+  let culledAuxSprites = perfStats.autoCulledAuxSprites;
+  let culledDrawings = perfStats.autoCulledDrawings;
+  let culledTokenMeshes = perfStats.autoCulledTokenMeshes;
+  let culledLights = perfStats.autoCulledLights;
+  let culledSounds = perfStats.autoCulledSounds;
+  let culledDoors = perfStats.autoCulledDoors;
+  let culledLightMeshes = perfStats.autoCulledLightMeshes;
 
-  // Tiles: only engage when scene has >= 12 tiles
-  const tiles = c.tiles?.placeables ?? [];
-  let tileInViewById = null;
   let tileDepthDirty = false;
-  const isDepthTile = (tile) => Boolean(
-    tile?.document?.restrictions?.light ||
-    tile?.document?.restrictions?.weather ||
-    hasTileOcclusion(tile?.document)
-  );
-  // empyrea-api roofFogReveal reads `!tile.mesh.renderable` as roof occlusion; keep occluded roof meshes
-  // unculled while empyrea-api is active so off-screen roofs are never carved out of FoW/vision.
-  const empyreaApiActive = Boolean(globalThis.game?.modules?.get?.("empyrea-api")?.active);
-  if (tiles.length >= 12) {
-    tileInViewById = new Map();
-    for (let i = 0; i < tiles.length; i++) {
-      const t = tiles[i];
-      const mesh = t.mesh;
-      if (!mesh || mesh.destroyed) continue;
-      const wasMeshCulled = Boolean(mesh._blStdCulled);
-      if (
-        t.controlled ||
-        t.hover ||
-        t.isPreview ||
-        (empyreaApiActive && isEmpyreaRoofTile(t.document)) ||
-        hasLivingMapTileAnimation(t.document)
-      ) {
-        restoreStdCull(mesh);
-        restoreStdCull(t);
-        if (wasMeshCulled && isDepthTile(t)) tileDepthDirty = true;
-        if (t.id) tileInViewById.set(t.id, true);
-        continue;
+  if (mask & CULL_TILES) {
+    culledTiles = 0;
+    culledAuxSprites = 0;
+    // Tiles: only engage when scene has >= 12 tiles
+    const tiles = c.tiles?.placeables ?? [];
+    let tileInViewById = null;
+    const isDepthTile = (tile) => Boolean(
+      tile?.document?.restrictions?.light ||
+      tile?.document?.restrictions?.weather ||
+      hasTileOcclusion(tile?.document)
+    );
+    // empyrea-api roofFogReveal reads `!tile.mesh.renderable` as roof occlusion; keep occluded roof meshes
+    // unculled while empyrea-api is active so off-screen roofs are never carved out of FoW/vision.
+    const empyreaApiActive = Boolean(globalThis.game?.modules?.get?.("empyrea-api")?.active);
+    if (tiles.length >= 12) {
+      tileInViewById = new Map();
+      for (let i = 0; i < tiles.length; i++) {
+        const t = tiles[i];
+        const mesh = t.mesh;
+        if (!mesh || mesh.destroyed) continue;
+        const wasMeshCulled = Boolean(mesh._blStdCulled);
+        if (
+          t.controlled ||
+          t.hover ||
+          t.isPreview ||
+          (empyreaApiActive && isEmpyreaRoofTile(t.document)) ||
+          hasLivingMapTileAnimation(t.document)
+        ) {
+          restoreStdCull(mesh);
+          restoreStdCull(t);
+          if (wasMeshCulled && isDepthTile(t)) tileDepthDirty = true;
+          if (t.id) tileInViewById.set(t.id, true);
+          continue;
+        }
+        const cb = mesh.canvasBounds;
+        let inView;
+        if (cb && Number.isFinite(cb.x) && Number.isFinite(cb.y) && cb.width > 0 && cb.height > 0) {
+          inView = rectsIntersect(cb.x, cb.y, cb.x + cb.width, cb.y + cb.height, vp);
+        } else {
+          const doc = t.document;
+          const rawW = Number(doc.width) || 0;
+          const rawH = Number(doc.height) || 0;
+          const absW = Math.abs(rawW);
+          const absH = Math.abs(rawH);
+          const scaleX = Math.max(1, Math.abs(Number(doc.texture?.scaleX) || 1));
+          const scaleY = Math.max(1, Math.abs(Number(doc.texture?.scaleY) || 1));
+          const x0 = rawW >= 0 ? (doc.x ?? 0) : (doc.x ?? 0) + rawW;
+          const y0 = rawH >= 0 ? (doc.y ?? 0) : (doc.y ?? 0) + rawH;
+          const cx = x0 + absW * 0.5;
+          const cy = y0 + absH * 0.5;
+          const halfW = absW * scaleX * 0.5;
+          const halfH = absH * scaleY * 0.5;
+          const diagPad = doc.rotation ? Math.max(halfW, halfH) : 0;
+          inView = rectsIntersect(cx - halfW - diagPad, cy - halfH - diagPad, cx + halfW + diagPad, cy + halfH + diagPad, vp);
+        }
+        if (t.id) tileInViewById.set(t.id, inView);
+        if (applyStdCull(mesh, inView)) culledTiles++;
+        else if (wasMeshCulled && inView && isDepthTile(t)) tileDepthDirty = true;
+        applyStdCull(t, inView);
       }
-      const cb = mesh.canvasBounds;
-      let inView;
-      if (cb && Number.isFinite(cb.x) && Number.isFinite(cb.y) && cb.width > 0 && cb.height > 0) {
-        inView = rectsIntersect(cb.x, cb.y, cb.x + cb.width, cb.y + cb.height, vp);
-      } else {
-        const doc = t.document;
-        const rawW = Number(doc.width) || 0;
-        const rawH = Number(doc.height) || 0;
-        const absW = Math.abs(rawW);
-        const absH = Math.abs(rawH);
-        const scaleX = Math.max(1, Math.abs(Number(doc.texture?.scaleX) || 1));
-        const scaleY = Math.max(1, Math.abs(Number(doc.texture?.scaleY) || 1));
-        const x0 = rawW >= 0 ? (doc.x ?? 0) : (doc.x ?? 0) + rawW;
-        const y0 = rawH >= 0 ? (doc.y ?? 0) : (doc.y ?? 0) + rawH;
-        const cx = x0 + absW * 0.5;
-        const cy = y0 + absH * 0.5;
-        const halfW = absW * scaleX * 0.5;
-        const halfH = absH * scaleY * 0.5;
-        const diagPad = doc.rotation ? Math.max(halfW, halfH) : 0;
-        inView = rectsIntersect(cx - halfW - diagPad, cy - halfH - diagPad, cx + halfW + diagPad, cy + halfH + diagPad, vp);
+    } else {
+      for (let i = 0; i < tiles.length; i++) {
+        const wasMeshCulled = Boolean(tiles[i]?.mesh?._blStdCulled);
+        restoreStdCull(tiles[i].mesh);
+        restoreStdCull(tiles[i]);
+        if (wasMeshCulled && isDepthTile(tiles[i])) tileDepthDirty = true;
       }
-      if (t.id) tileInViewById.set(t.id, inView);
-      if (applyStdCull(mesh, inView)) culledTiles++;
-      else if (wasMeshCulled && inView && isDepthTile(t)) tileDepthDirty = true;
-      applyStdCull(t, inView);
     }
-  } else {
-    for (let i = 0; i < tiles.length; i++) {
-      const wasMeshCulled = Boolean(tiles[i]?.mesh?._blStdCulled);
-      restoreStdCull(tiles[i].mesh);
-      restoreStdCull(tiles[i]);
-      if (wasMeshCulled && isDepthTile(tiles[i])) tileDepthDirty = true;
-    }
-  }
 
-  // Sync culling for Empyrea parallax auxiliary shadow/under sprites attached directly to PrimaryCanvasGroup
-  const primaryChildren = c.primary?.children;
-  if (primaryChildren?.length) {
-    for (let i = 0; i < primaryChildren.length; i++) {
-      const ch = primaryChildren[i];
-      const name = ch?.name;
-      if (typeof name !== "string" || !name.startsWith("empyrea-parallax-")) continue;
-      if (!tileInViewById) {
-        restoreStdCull(ch);
-        continue;
+    // Sync culling for Empyrea parallax auxiliary shadow/under sprites attached directly to PrimaryCanvasGroup
+    const primaryChildren = c.primary?.children;
+    if (primaryChildren?.length) {
+      for (let i = 0; i < primaryChildren.length; i++) {
+        const ch = primaryChildren[i];
+        const name = ch?.name;
+        if (typeof name !== "string" || !name.startsWith("empyrea-parallax-")) continue;
+        if (!tileInViewById) {
+          restoreStdCull(ch);
+          continue;
+        }
+        const sep = name.indexOf(":");
+        if (sep === -1) continue;
+        const tid = name.slice(sep + 1);
+        const inView = tileInViewById.get(tid);
+        if (inView === undefined) continue;
+        if (applyStdCull(ch, inView)) culledAuxSprites++;
       }
-      const sep = name.indexOf(":");
-      if (sep === -1) continue;
-      const tid = name.slice(sep + 1);
-      const inView = tileInViewById.get(tid);
-      if (inView === undefined) continue;
-      if (applyStdCull(ch, inView)) culledAuxSprites++;
     }
   }
 
   // Drawings in PrimaryCanvasGroup: engage when scene has >= 4 drawings
-  const drawings = c.drawings?.placeables ?? [];
-  if (drawings.length >= 4) {
-    for (let i = 0; i < drawings.length; i++) {
-      const d = drawings[i];
-      const shape = d?.shape;
-      if (!shape || shape.destroyed) continue;
-      if (d.controlled || d.hover || d.isPreview) {
-        restoreStdCull(shape);
-        continue;
+  if (mask & CULL_DRAWINGS) {
+    culledDrawings = 0;
+    const drawings = c.drawings?.placeables ?? [];
+    if (drawings.length >= 4) {
+      for (let i = 0; i < drawings.length; i++) {
+        const d = drawings[i];
+        const shape = d?.shape;
+        if (!shape || shape.destroyed) continue;
+        if (d.controlled || d.hover || d.isPreview) {
+          restoreStdCull(shape);
+          continue;
+        }
+        const b = shape.canvasBounds ?? d.bounds;
+        let inView;
+        if (b && Number.isFinite(b.x) && Number.isFinite(b.y) && b.width > 0 && b.height > 0) {
+          inView = rectsIntersect(b.x, b.y, b.x + b.width, b.y + b.height, vp);
+        } else {
+          const doc = d.document;
+          const dx = Number(doc?.x ?? d.x ?? 0);
+          const dy = Number(doc?.y ?? d.y ?? 0);
+          const dw = Math.abs(Number(doc?.shape?.width ?? d.w ?? 100) || 100);
+          const dh = Math.abs(Number(doc?.shape?.height ?? d.h ?? 100) || 100);
+          const diagPad = doc?.rotation ? Math.max(dw, dh) * 0.5 : 0;
+          inView = rectsIntersect(dx - diagPad, dy - diagPad, dx + dw + diagPad, dy + dh + diagPad, vp);
+        }
+        if (applyStdCull(shape, inView)) culledDrawings++;
       }
-      const b = shape.canvasBounds ?? d.bounds;
-      let inView;
-      if (b && Number.isFinite(b.x) && Number.isFinite(b.y) && b.width > 0 && b.height > 0) {
-        inView = rectsIntersect(b.x, b.y, b.x + b.width, b.y + b.height, vp);
-      } else {
-        const doc = d.document;
-        const dx = Number(doc?.x ?? d.x ?? 0);
-        const dy = Number(doc?.y ?? d.y ?? 0);
-        const dw = Math.abs(Number(doc?.shape?.width ?? d.w ?? 100) || 100);
-        const dh = Math.abs(Number(doc?.shape?.height ?? d.h ?? 100) || 100);
-        const diagPad = doc?.rotation ? Math.max(dw, dh) * 0.5 : 0;
-        inView = rectsIntersect(dx - diagPad, dy - diagPad, dx + dw + diagPad, dy + dh + diagPad, vp);
-      }
-      if (applyStdCull(shape, inView)) culledDrawings++;
+    } else {
+      for (let i = 0; i < drawings.length; i++) restoreStdCull(drawings[i]?.shape);
     }
-  } else {
-    for (let i = 0; i < drawings.length; i++) restoreStdCull(drawings[i]?.shape);
   }
 
   // Off-screen Token primary meshes & Token containers (highlightObjects never needs off-screen tokens)
-  const tokens = c.tokens?.placeables ?? [];
-  let shouldCullTokens = tokens.length >= 4;
-  if (!shouldCullTokens) {
-    for (let i = 0; i < tokens.length; i++) {
-      if (tokens[i]?.mesh?.filters?.length) { shouldCullTokens = true; break; }
-    }
-  }
-  if (shouldCullTokens) {
-    for (let i = 0; i < tokens.length; i++) {
-      const tok = tokens[i];
-      const mesh = tok?.mesh;
-      if (!mesh || mesh.destroyed) continue;
-      if (
-        tok.controlled ||
-        tok.hover ||
-        tok.isPreview ||
-        tok.movementAnimationPromise ||
-        (tok.animationContexts?.size > 0) ||
-        (tok.targeted?.size > 0)
-      ) {
-        restoreTokenStdCull(tok);
-        continue;
+  if (mask & CULL_TOKENS) {
+    culledTokenMeshes = 0;
+    const tokens = c.tokens?.placeables ?? [];
+    let shouldCullTokens = tokens.length >= 4;
+    if (!shouldCullTokens) {
+      for (let i = 0; i < tokens.length; i++) {
+        if (tokens[i]?.mesh?.filters?.length) { shouldCullTokens = true; break; }
       }
-      const w = Number(tok.w ?? tok.bounds?.width ?? 100) || 100;
-      const h = Number(tok.h ?? tok.bounds?.height ?? 100) || 100;
-      const x0 = Number(tok.bounds?.x ?? tok.x ?? tok.document?.x ?? 0);
-      const y0 = Number(tok.bounds?.y ?? tok.y ?? tok.document?.y ?? 0);
-      // Generous pad for 2x Dynamic Token Ring pop-out scale & shader padding
-      const pad = Math.max(w, h) * 0.85;
-      const inView = rectsIntersect(x0 - pad, y0 - pad, x0 + w + pad, y0 + h + pad, vp);
-      if (applyTokenStdCull(tok, inView)) culledTokenMeshes++;
     }
-  } else {
-    for (let i = 0; i < tokens.length; i++) {
-      restoreTokenStdCull(tokens[i]);
+    if (shouldCullTokens) {
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i];
+        const mesh = tok?.mesh;
+        if (!mesh || mesh.destroyed) continue;
+        if (
+          tok.controlled ||
+          tok.hover ||
+          tok.isPreview ||
+          tok.movementAnimationPromise ||
+          (tok.animationContexts?.size > 0) ||
+          (tok.targeted?.size > 0)
+        ) {
+          restoreTokenStdCull(tok);
+          continue;
+        }
+        const w = Number(tok.w ?? tok.bounds?.width ?? 100) || 100;
+        const h = Number(tok.h ?? tok.bounds?.height ?? 100) || 100;
+        const x0 = Number(tok.bounds?.x ?? tok.x ?? tok.document?.x ?? 0);
+        const y0 = Number(tok.bounds?.y ?? tok.y ?? tok.document?.y ?? 0);
+        // Scale-aware pad for oversized boss art (scaleX/Y > 2.7x), Dynamic Token Ring pop-outs & shader padding
+        const sx = Math.abs(Number(tok.document?.texture?.scaleX) || 1);
+        const sy = Math.abs(Number(tok.document?.texture?.scaleY) || 1);
+        const ringScale = Math.abs(Number(tok.document?.ring?.subject?.scale ?? tok.ring?.subject?.scale) || 1);
+        const maxScale = Math.max(1, sx, sy, ringScale);
+        const pad = Math.max(w, h) * Math.max(0.85, (maxScale - 1) * 0.6 + 0.5);
+        const inView = rectsIntersect(x0 - pad, y0 - pad, x0 + w + pad, y0 + h + pad, vp);
+        if (applyTokenStdCull(tok, inView)) culledTokenMeshes++;
+      }
+    } else {
+      for (let i = 0; i < tokens.length; i++) {
+        restoreTokenStdCull(tokens[i]);
+      }
     }
   }
 
   // Light control icons (only iterate when lighting layer is active or highlighted)
-  const lights = c.lighting?.placeables ?? [];
-  const lightsVisible = Boolean(c.lighting?.active || c.lighting?.highlightObjects) && c.lighting?.objects?.visible !== false && c.lighting?.visible !== false;
-  if (lightsVisible && lights.length >= 20) {
-    for (let i = 0; i < lights.length; i++) {
-      const al = lights[i];
-      const icon = al.controls ?? al.controlIcon;
-      if (!icon || icon.destroyed) continue;
-      if (al.controlled || al.hover || al.isPreview) {
-        restoreStdCull(icon);
-        continue;
+  if (mask & CULL_LIGHTS) {
+    culledLights = 0;
+    const lights = c.lighting?.placeables ?? [];
+    const lightsVisible = Boolean(c.lighting?.active || c.lighting?.highlightObjects) && c.lighting?.objects?.visible !== false && c.lighting?.visible !== false;
+    if (lightsVisible && lights.length >= 20) {
+      for (let i = 0; i < lights.length; i++) {
+        const al = lights[i];
+        const icon = al.controls ?? al.controlIcon;
+        if (!icon || icon.destroyed) continue;
+        if (al.controlled || al.hover || al.isPreview) {
+          restoreStdCull(icon);
+          continue;
+        }
+        const x = al.document?.x ?? 0;
+        const y = al.document?.y ?? 0;
+        const r = al.radius || 0;
+        const inView = (x + r >= vp.minX) && (x - r <= vp.maxX) && (y + r >= vp.minY) && (y - r <= vp.maxY);
+        if (applyStdCull(icon, inView)) culledLights++;
       }
-      const x = al.document?.x ?? 0;
-      const y = al.document?.y ?? 0;
-      const r = al.radius || 0;
-      const inView = (x + r >= vp.minX) && (x - r <= vp.maxX) && (y + r >= vp.minY) && (y - r <= vp.maxY);
-      if (applyStdCull(icon, inView)) culledLights++;
+    } else if (lightsVisible) {
+      for (let i = 0; i < lights.length; i++) restoreStdCull(lights[i].controls ?? lights[i].controlIcon);
     }
-  } else if (lightsVisible) {
-    for (let i = 0; i < lights.length; i++) restoreStdCull(lights[i].controls ?? lights[i].controlIcon);
   }
 
   // Sound control icons (only iterate when sounds layer is active or highlighted)
-  const sounds = c.sounds?.placeables ?? [];
-  const soundsVisible = Boolean(c.sounds?.active || c.sounds?.highlightObjects) && c.sounds?.objects?.visible !== false && c.sounds?.visible !== false;
-  if (soundsVisible && sounds.length >= 20) {
-    for (let i = 0; i < sounds.length; i++) {
-      const as = sounds[i];
-      const icon = as.controls ?? as.controlIcon;
-      if (!icon || icon.destroyed) continue;
-      if (as.controlled || as.hover || as.isPreview) {
-        restoreStdCull(icon);
-        continue;
+  if (mask & CULL_SOUNDS) {
+    culledSounds = 0;
+    const sounds = c.sounds?.placeables ?? [];
+    const soundsVisible = Boolean(c.sounds?.active || c.sounds?.highlightObjects) && c.sounds?.objects?.visible !== false && c.sounds?.visible !== false;
+    if (soundsVisible && sounds.length >= 20) {
+      for (let i = 0; i < sounds.length; i++) {
+        const as = sounds[i];
+        const icon = as.controls ?? as.controlIcon;
+        if (!icon || icon.destroyed) continue;
+        if (as.controlled || as.hover || as.isPreview) {
+          restoreStdCull(icon);
+          continue;
+        }
+        const x = as.document?.x ?? 0;
+        const y = as.document?.y ?? 0;
+        const r = as.radius || 0;
+        const inView = (x + r >= vp.minX) && (x - r <= vp.maxX) && (y + r >= vp.minY) && (y - r <= vp.maxY);
+        if (applyStdCull(icon, inView)) culledSounds++;
       }
-      const x = as.document?.x ?? 0;
-      const y = as.document?.y ?? 0;
-      const r = as.radius || 0;
-      const inView = (x + r >= vp.minX) && (x - r <= vp.maxX) && (y + r >= vp.minY) && (y - r <= vp.maxY);
-      if (applyStdCull(icon, inView)) culledSounds++;
+    } else if (soundsVisible) {
+      for (let i = 0; i < sounds.length; i++) restoreStdCull(sounds[i].controls ?? sounds[i].controlIcon);
     }
-  } else if (soundsVisible) {
-    for (let i = 0; i < sounds.length; i++) restoreStdCull(sounds[i].controls ?? sounds[i].controlIcon);
   }
 
   // Note containers & control icons (cull whole Note + skip hidden NotesLayer objects subtree)
-  const notes = c.notes?.placeables ?? [];
-  const notesToggleOn = Boolean(globalThis.game?.settings?.get?.("core", "notesDisplayToggle"));
-  const notesVisible = Boolean(c.notes?.active || c.notes?.highlightObjects || notesToggleOn) && c.notes?.visible !== false && c.notes?.objects?.visible !== false;
-  if (!notesVisible && notes.length >= 8) {
-    applyStdCull(c.notes?.objects, false);
-  } else {
-    restoreStdCull(c.notes?.objects);
-    if (notesVisible && notes.length >= 8) {
-      for (let i = 0; i < notes.length; i++) {
-        const n = notes[i];
-        const icon = n.controlIcon ?? n.controls;
-        if (n.controlled || n.hover || n.isPreview) {
-          restoreStdCull(icon);
-          restoreStdCull(n);
-          continue;
+  if (mask & CULL_NOTES) {
+    const notes = c.notes?.placeables ?? [];
+    const notesToggleOn = Boolean(globalThis.game?.settings?.get?.("core", "notesDisplayToggle"));
+    const notesVisible = Boolean(c.notes?.active || c.notes?.highlightObjects || notesToggleOn) && c.notes?.visible !== false && c.notes?.objects?.visible !== false;
+    if (!notesVisible && notes.length >= 8) {
+      applyStdCull(c.notes?.objects, false);
+    } else {
+      restoreStdCull(c.notes?.objects);
+      if (notesVisible && notes.length >= 8) {
+        for (let i = 0; i < notes.length; i++) {
+          const n = notes[i];
+          const icon = n.controlIcon ?? n.controls;
+          if (n.controlled || n.hover || n.isPreview) {
+            restoreStdCull(icon);
+            restoreStdCull(n);
+            continue;
+          }
+          const x = n.document?.x ?? 0;
+          const y = n.document?.y ?? 0;
+          const inView = x >= vp.minX && x <= vp.maxX && y >= vp.minY && y <= vp.maxY;
+          if (icon && !icon.destroyed) applyStdCull(icon, inView);
+          applyStdCull(n, inView);
         }
-        const x = n.document?.x ?? 0;
-        const y = n.document?.y ?? 0;
-        const inView = x >= vp.minX && x <= vp.maxX && y >= vp.minY && y <= vp.maxY;
-        if (icon && !icon.destroyed) applyStdCull(icon, inView);
-        applyStdCull(n, inView);
-      }
-    } else if (notesVisible) {
-      for (let i = 0; i < notes.length; i++) {
-        restoreStdCull(notes[i].controlIcon ?? notes[i].controls);
-        restoreStdCull(notes[i]);
+      } else if (notesVisible) {
+        for (let i = 0; i < notes.length; i++) {
+          restoreStdCull(notes[i].controlIcon ?? notes[i].controls);
+          restoreStdCull(notes[i]);
+        }
       }
     }
   }
 
   // DoorControl icons
-  let culledDoors = 0;
-  const doors = c.controls?.doors?.children ?? [];
-  if (doors.length >= 12) {
-    for (let i = 0; i < doors.length; i++) {
-      const d = doors[i];
-      if (!d || d.destroyed) continue;
-      const wasCulled = Boolean(d._blStdCulled);
-      const inView = d.x >= vp.minX && d.x <= vp.maxX && d.y >= vp.minY && d.y <= vp.maxY;
-      if (applyStdCull(d, inView)) culledDoors++;
-      else if (wasCulled) {
-        try { d.visible = d.isVisible; } catch {}
+  if (mask & CULL_DOORS) {
+    culledDoors = 0;
+    const doors = c.controls?.doors?.children ?? [];
+    if (doors.length >= 12) {
+      for (let i = 0; i < doors.length; i++) {
+        const d = doors[i];
+        if (!d || d.destroyed) continue;
+        const wasCulled = Boolean(d._blStdCulled);
+        const inView = d.x >= vp.minX && d.x <= vp.maxX && d.y >= vp.minY && d.y <= vp.maxY;
+        if (applyStdCull(d, inView)) culledDoors++;
+        else if (wasCulled) {
+          try { d.visible = d.isVisible; } catch {}
+        }
       }
-    }
-  } else {
-    for (let i = 0; i < doors.length; i++) {
-      const d = doors[i];
-      const wasCulled = Boolean(d?._blStdCulled);
-      restoreStdCull(d);
-      if (wasCulled && d && !d.destroyed) {
-        try { d.visible = d.isVisible; } catch {}
+    } else {
+      for (let i = 0; i < doors.length; i++) {
+        const d = doors[i];
+        const wasCulled = Boolean(d?._blStdCulled);
+        restoreStdCull(d);
+        if (wasCulled && d && !d.destroyed) {
+          try { d.visible = d.isVisible; } catch {}
+        }
       }
     }
   }
 
   // WallsLayer frustum culling (only when WallsLayer is actually active/highlighted; skips 2000+ walls on token pan)
-  const walls = c.walls?.placeables ?? [];
-  const wallsVisible = Boolean(c.walls?.active || c.walls?.highlightObjects) && c.walls?.objects?.visible !== false && c.walls?.visible !== false;
-  if (wallsVisible && walls.length >= 60) {
-    // Margin must exceed shouldRunPanStandardCulling's 140px pan threshold at all zooms to prevent wall edge pop-in.
-    const wallVp = computeExpandedViewport(c.stage, c.app?.renderer?.screen, 0.15, 220) ?? vp;
-    for (let i = 0; i < walls.length; i++) {
-      const w = walls[i];
-      if (!w || w.destroyed) continue;
-      if (w.controlled || w.hover || w.isPreview) {
-        restoreStdCull(w);
-        continue;
+  if (mask & CULL_WALLS) {
+    const walls = c.walls?.placeables ?? [];
+    const wallsVisible = Boolean(c.walls?.active || c.walls?.highlightObjects) && c.walls?.objects?.visible !== false && c.walls?.visible !== false;
+    if (wallsVisible && walls.length >= 60) {
+      // Margin must exceed shouldRunPanStandardCulling's 140px pan threshold at all zooms to prevent wall edge pop-in.
+      const wallVp = computeExpandedViewport(c.stage, c.app?.renderer?.screen, 0.15, 220) ?? vp;
+      for (let i = 0; i < walls.length; i++) {
+        const w = walls[i];
+        if (!w || w.destroyed) continue;
+        if (w.controlled || w.hover || w.isPreview) {
+          restoreStdCull(w);
+          continue;
+        }
+        const coords = w.document?.c;
+        if (!coords || coords.length < 4) continue;
+        const minX = coords[0] < coords[2] ? coords[0] : coords[2];
+        const maxX = coords[0] > coords[2] ? coords[0] : coords[2];
+        const minY = coords[1] < coords[3] ? coords[1] : coords[3];
+        const maxY = coords[1] > coords[3] ? coords[1] : coords[3];
+        applyStdCull(w, rectsIntersect(minX, minY, maxX, maxY, wallVp));
       }
-      const coords = w.document?.c;
-      if (!coords || coords.length < 4) continue;
-      const minX = coords[0] < coords[2] ? coords[0] : coords[2];
-      const maxX = coords[0] > coords[2] ? coords[0] : coords[2];
-      const minY = coords[1] < coords[3] ? coords[1] : coords[3];
-      const maxY = coords[1] > coords[3] ? coords[1] : coords[3];
-      applyStdCull(w, rectsIntersect(minX, minY, maxX, maxY, wallVp));
+    } else if (wallsVisible) {
+      for (let i = 0; i < walls.length; i++) restoreStdCull(walls[i]);
     }
-  } else if (wallsVisible) {
-    for (let i = 0; i < walls.length; i++) restoreStdCull(walls[i]);
   }
 
-  const culledLightMeshes = updateStandardLightMeshCulling();
-  syncStandardDepthMaskOnDemand();
+  if (mask & CULL_LIGHT_MESHES) {
+    culledLightMeshes = updateStandardLightMeshCulling();
+  }
+  if (mask & (CULL_TILES | CULL_WALLS)) {
+    syncStandardDepthMaskOnDemand();
+  }
   if (tileDepthDirty) markStandardDepthMaskDirty();
 
   perfStats.autoCulledTiles = culledTiles;
@@ -976,6 +1023,25 @@ export function patchCulledUpdateTransform() {
     );
     if (h) installed++;
   }
+  const psmHandle = wrapPathMethod(
+    "foundry.canvas.primary.PrimarySpriteMesh.prototype.updateTransform",
+    function (wrapped) {
+      if (
+        this._blStdCulled &&
+        (!this.children || this.children.length === 0) &&
+        !this._hoverFadeState?.fading &&
+        !this._hoverFadeState?.hovered &&
+        PERF_CONFIG.perfEnabled &&
+        PERF_CONFIG.perfAutoCulling
+      ) {
+        perfStats.autoCulledTransformsSkipped++;
+        return;
+      }
+      return wrapped();
+    },
+    { type: "MIXED", key: "auto:skipCulledPrimarySpriteTransform", perfMode: "FAST" }
+  );
+  if (psmHandle) installed++;
   if (installed > 0) {
     _culledTransformPatched = true;
     return true;
@@ -1015,21 +1081,26 @@ function scheduleStandardCullingOnPan() {
   }, 140);
 }
 
-function scheduleStandardCulling(immediateFrame = false) {
+function scheduleStandardCulling(immediateFrame = false, layerMask = CULL_ALL) {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfAutoCulling) return;
+  _pendingCullMask |= (typeof layerMask === "number" && layerMask > 0) ? layerMask : CULL_ALL;
   if (immediateFrame && typeof globalThis.requestAnimationFrame === "function") {
     if (_cullTimer) { clearTimeout(_cullTimer); _cullTimer = null; }
     if (_cullRaf !== null) return;
     _cullRaf = globalThis.requestAnimationFrame(() => {
       _cullRaf = null;
-      updateStandardSceneCulling();
+      const runMask = _pendingCullMask || CULL_ALL;
+      _pendingCullMask = 0;
+      updateStandardSceneCulling(runMask);
     });
     return;
   }
   if (_cullTimer || _cullRaf !== null) return;
   _cullTimer = setTimeout(() => {
     _cullTimer = null;
-    updateStandardSceneCulling();
+    const runMask = _pendingCullMask || CULL_ALL;
+    _pendingCullMask = 0;
+    updateStandardSceneCulling(runMask);
   }, 16);
 }
 
@@ -1104,6 +1175,8 @@ export function collectSceneActiveAssetUrls(scene) {
     add(tok.turnMarker?.src);
   }
   for (const d of scene.drawings ?? []) add(d.texture);
+  const templates = scene._source ? scene._source.templates : scene.templates;
+  for (const tpl of templates ?? []) add(tpl?.texture);
   for (const reg of scene.regions ?? []) add(reg.texture?.src ?? reg.texture);
   for (const n of scene.notes ?? []) add(n.texture?.src);
   add(globalThis.CONFIG?.Combat?.settings?.turnMarker?.src);
@@ -1306,17 +1379,41 @@ function scheduleStandardLevelPrewarm() {
 
   const profile = _controllerRef?.texMgr?.effectiveProfile ?? _controllerRef?.texMgr?.vramProfile ?? _controllerRef?.vramProfile;
   if (profile === "low") return;
+  const maxBytes = (profile === "balanced" || profile === "medium") ? 512 * 1024 * 1024 : 1536 * 1024 * 1024;
 
   const scene = globalThis.canvas?.scene;
   const levels = scene?.levels ? Array.from(scene.levels) : [];
   if (levels.length <= 1 || levels.length > 8) return;
 
   const activeLevelId = globalThis.canvas?.level?.id;
+  const siblingLevelIds = new Set();
+  const seenUrls = new Set();
   const urls = [];
+  const pushUrl = (src) => {
+    if (typeof src !== "string" || !src || seenUrls.has(src)) return;
+    if (/\.(webm|mp4|m4v|ogv|ogg|mov)(?:[?#]|$)/i.test(src)) return;
+    seenUrls.add(src);
+    urls.push(src);
+  };
   for (const lvl of levels) {
-    if (lvl.id === activeLevelId) continue;
-    const src = lvl.background?.src;
-    if (src && !/\.(webm|mp4|m4v|ogv|ogg|mov)(?:[?#]|$)/i.test(src)) urls.push(src);
+    if (!lvl || lvl.id === activeLevelId) continue;
+    siblingLevelIds.add(lvl.id);
+    pushUrl(lvl.background?.src);
+    pushUrl(lvl.foreground?.src ?? lvl.foreground);
+  }
+  for (const tile of scene.tiles ?? []) {
+    if (!tile || tile.hidden) continue;
+    const tLevels = tile.levels;
+    let onSibling = false;
+    if (tLevels && typeof tLevels.has === "function" && tLevels.size > 0) {
+      if (activeLevelId && tLevels.has(activeLevelId)) continue;
+      for (const lid of siblingLevelIds) {
+        if (tLevels.has(lid)) { onSibling = true; break; }
+      }
+    } else if (tile.level && tile.level !== activeLevelId && siblingLevelIds.has(tile.level)) {
+      onSibling = true;
+    }
+    if (onSibling) pushUrl(tile.texture?.src);
   }
   if (!urls.length) return;
 
@@ -1324,11 +1421,30 @@ function scheduleStandardLevelPrewarm() {
     _prewarmTimer = null;
     const loadTex = globalThis.foundry?.canvas?.loadTexture;
     if (typeof loadTex !== "function") return;
+    let accBytes = 0;
+    for (const bt of _pinnedSceneBaseTextures) {
+      if (!bt || bt.destroyed) continue;
+      const bw = bt.realWidth || bt.width || 0;
+      const bh = bt.realHeight || bt.height || 0;
+      accBytes += bw * bh * 4 * (bt.mipmap ? 1.33 : 1);
+    }
     for (const src of urls) {
       if (gen !== _prewarmGen || !isStandardSceneActive() || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfIdleLevelPrewarm) {
         return;
       }
-      if (globalThis.PIXI?.utils?.TextureCache?.[src]) continue;
+      if (accBytes >= maxBytes) return;
+      const cached = globalThis.PIXI?.utils?.TextureCache?.[src];
+      const cachedBt = cached?.baseTexture;
+      if (cachedBt && !cachedBt.destroyed && cachedBt._glTextures && Object.keys(cachedBt._glTextures).length > 0) {
+        if (!_pinnedSceneBaseTextures.has(cachedBt)) {
+          const cw = cachedBt.realWidth || cachedBt.width || 0;
+          const ch = cachedBt.realHeight || cachedBt.height || 0;
+          accBytes += cw * ch * 4 * (cachedBt.mipmap ? 1.33 : 1);
+          _pinnedSceneBaseTextures.add(cachedBt);
+          ensurePinnedTextureKeepAlive();
+        }
+        continue;
+      }
       await new Promise((resolve) => {
         if (typeof globalThis.requestIdleCallback === "function") {
           globalThis.requestIdleCallback(() => resolve(), { timeout: 1200 });
@@ -1337,9 +1453,33 @@ function scheduleStandardLevelPrewarm() {
         }
       });
       if (gen !== _prewarmGen || !isStandardSceneActive()) return;
+      if (isCanvasBusyForWarmup(null, 800)) {
+        await new Promise((r) => setTimeout(r, 400));
+        if (gen !== _prewarmGen || !isStandardSceneActive()) return;
+        if (isCanvasBusyForWarmup(null, 800)) continue;
+      }
       try {
-        await loadTex(src);
+        const tex = cached && !cached.destroyed ? cached : await loadTex(src);
+        if (gen !== _prewarmGen || !isStandardSceneActive()) return;
         perfStats.standardLevelsPrewarmed++;
+        const bt = tex?.baseTexture;
+        if (bt && !bt.destroyed && bt.valid) {
+          const bw = bt.realWidth || bt.width || 0;
+          const bh = bt.realHeight || bt.height || 0;
+          const estBytes = bw * bh * 4 * (bt.mipmap ? 1.33 : 1);
+          if (accBytes + estBytes <= maxBytes) {
+            accBytes += estBytes;
+            const renderer = globalThis.canvas?.app?.renderer;
+            const texSys = renderer?.texture;
+            if (texSys && typeof texSys.bind === "function" && (!bt._glTextures || Object.keys(bt._glTextures).length === 0)) {
+              texSys.bind(bt);
+              if (typeof renderer?.textureGC?.count === "number") bt.touched = renderer.textureGC.count;
+              perfStats.tileTexturesPrewarmed++;
+            }
+            _pinnedSceneBaseTextures.add(bt);
+            ensurePinnedTextureKeepAlive();
+          }
+        }
       } catch {}
     }
   }, 2200);
@@ -1355,6 +1495,7 @@ export function cancelAutoPerfTimers() {
     globalThis.cancelAnimationFrame(_cullRaf);
     _cullRaf = null;
   }
+  _pendingCullMask = 0;
   if (_lightCullRaf !== null && typeof globalThis.cancelAnimationFrame === "function") {
     globalThis.cancelAnimationFrame(_lightCullRaf);
     _lightCullRaf = null;
@@ -2530,14 +2671,17 @@ export function installAutoPerfEngine(controller) {
     scheduleStandardCulling(true);
   });
 
+  // CanvasDepthMask in Foundry v14 only renders depth-bearing PrimaryOccludableObjects (tiles/roofs, doors, regions),
+  // never tokens, sight, visibility, or lights — keep it dirty strictly on geometry/tile/region/scene/level mutations.
+  Hooks.on("createToken", (obj) => {
+    if (obj?.object?.mesh) restoreStdCull(obj.object.mesh);
+  });
+
   for (const h of [
-    "refreshToken", "createToken", "deleteToken",
-    "visibilityRefresh", "sightRefresh",
     "createRegion", "updateRegion", "deleteRegion",
     "updateScene", "updateLevel"
   ]) {
-    Hooks.on(h, (obj) => {
-      if (h === "createToken" && obj?.object?.mesh) restoreStdCull(obj.object.mesh);
+    Hooks.on(h, () => {
       if (h === "updateScene" || h === "updateLevel") syncStandardDepthMaskOnDemand();
       markStandardDepthMaskDirty();
     });
@@ -2550,25 +2694,46 @@ export function installAutoPerfEngine(controller) {
     }
   });
 
-  for (const h of [
-    "drawTile", "refreshTile", "createTile", "updateTile", "deleteTile",
-    "createDrawing", "updateDrawing", "deleteDrawing", "controlDrawing",
-    "createAmbientLight", "updateAmbientLight", "deleteAmbientLight",
-    "createAmbientSound", "updateAmbientSound", "deleteAmbientSound",
-    "createNote", "updateNote", "deleteNote",
-    "createWall", "updateWall", "deleteWall",
-    "controlTile",
-    "controlAmbientLight",
-    "controlAmbientSound",
-    "controlNote",
-    "controlWall",
-    "highlightObjects",
-    "activateWallsLayer", "activateLightingLayer", "activateSoundsLayer", "activateNotesLayer", "activateTilesLayer", "activateDrawingsLayer"
-  ]) {
+  const hookLayerMask = [
+    ["drawTile", CULL_TILES, true],
+    ["refreshTile", CULL_TILES, true],
+    ["createTile", CULL_TILES, true],
+    ["updateTile", CULL_TILES, true],
+    ["deleteTile", CULL_TILES, true],
+    ["controlTile", CULL_TILES, false],
+    ["activateTilesLayer", CULL_TILES, false],
+    ["createDrawing", CULL_DRAWINGS, false],
+    ["updateDrawing", CULL_DRAWINGS, false],
+    ["deleteDrawing", CULL_DRAWINGS, false],
+    ["controlDrawing", CULL_DRAWINGS, false],
+    ["activateDrawingsLayer", CULL_DRAWINGS, false],
+    ["createAmbientLight", CULL_LIGHTS | CULL_LIGHT_MESHES, false],
+    ["updateAmbientLight", CULL_LIGHTS | CULL_LIGHT_MESHES, false],
+    ["deleteAmbientLight", CULL_LIGHTS | CULL_LIGHT_MESHES, false],
+    ["controlAmbientLight", CULL_LIGHTS, false],
+    ["activateLightingLayer", CULL_LIGHTS, false],
+    ["createAmbientSound", CULL_SOUNDS, false],
+    ["updateAmbientSound", CULL_SOUNDS, false],
+    ["deleteAmbientSound", CULL_SOUNDS, false],
+    ["controlAmbientSound", CULL_SOUNDS, false],
+    ["activateSoundsLayer", CULL_SOUNDS, false],
+    ["createNote", CULL_NOTES, false],
+    ["updateNote", CULL_NOTES, false],
+    ["deleteNote", CULL_NOTES, false],
+    ["controlNote", CULL_NOTES, false],
+    ["activateNotesLayer", CULL_NOTES, false],
+    ["createWall", CULL_WALLS | CULL_DOORS, true],
+    ["updateWall", CULL_WALLS | CULL_DOORS, true],
+    ["deleteWall", CULL_WALLS | CULL_DOORS, true],
+    ["controlWall", CULL_WALLS, false],
+    ["activateWallsLayer", CULL_WALLS, false],
+    ["highlightObjects", CULL_ALL, false]
+  ];
+  for (const [h, mask, affectsDepth] of hookLayerMask) {
     Hooks.on(h, () => {
       if (isStandardSceneActive()) {
-        markStandardDepthMaskDirty();
-        scheduleStandardCulling(true);
+        if (affectsDepth) markStandardDepthMaskDirty();
+        scheduleStandardCulling(true, mask);
       }
     });
   }
@@ -2589,13 +2754,12 @@ export function installAutoPerfEngine(controller) {
 
   Hooks.on("updateSetting", (setting) => {
     if (setting?.key === "core.notesDisplayToggle" && isStandardSceneActive()) {
-      scheduleStandardCulling(true);
+      scheduleStandardCulling(true, CULL_NOTES);
     }
   });
 
   Hooks.on("lightingRefresh", () => {
     if (isStandardSceneActive()) {
-      markStandardDepthMaskDirty();
       scheduleLightMeshCulling();
     }
   });
@@ -2603,7 +2767,6 @@ export function installAutoPerfEngine(controller) {
   Hooks.on("updateToken", (doc, changes) => {
     markCanvasActivityForWarmup();
     if (!isStandardSceneActive()) return;
-    markStandardDepthMaskDirty();
     if (changes && ("x" in changes || "y" in changes || "width" in changes || "height" in changes || "level" in changes || "hidden" in changes)) {
       restoreTokenStdCull(doc?.object);
       // Avoid running full-scene 2000-wall culling every 16ms during batch token movement animations;
@@ -2616,11 +2779,11 @@ export function installAutoPerfEngine(controller) {
         }
       }
       if (!hasTokenAnim) {
-        scheduleStandardCulling(false);
+        scheduleStandardCulling(false, CULL_TOKENS);
       } else if (!_panCullTrailingTimer) {
         _panCullTrailingTimer = setTimeout(() => {
           _panCullTrailingTimer = null;
-          if (isStandardSceneActive()) scheduleStandardCulling(false);
+          if (isStandardSceneActive()) scheduleStandardCulling(false, CULL_TOKENS);
         }, 180);
       }
     }

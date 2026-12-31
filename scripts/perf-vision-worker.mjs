@@ -26,6 +26,7 @@ const TRAJECTORY_MATCH_DIST_PX = 8;
 let _worker = null;
 let _workerFailed = false;
 let _workerInstalled = false;
+let _deleteTokenHookBound = false;
 let _reqSeq = 1;
 let _syncedSig = "";
 let _applyingTokenId = null;
@@ -53,6 +54,7 @@ function getTokenSlot(tokenId) {
       lightTrajectory: [],
       inFlightLive: false,
       pendingLive: null,
+      pendingLiveTimer: null,
       lastLiveDispatchMs: 0,
       lastFinishedMs: 0,
       lastPrefetchKey: ""
@@ -60,6 +62,68 @@ function getTokenSlot(tokenId) {
     _tokenSlots.set(tokenId, slot);
   }
   return slot;
+}
+
+function clearPendingLiveTimer(slot) {
+  if (slot?.pendingLiveTimer != null) {
+    clearTimeout(slot.pendingLiveTimer);
+    slot.pendingLiveTimer = null;
+  }
+}
+
+function schedulePendingLiveDispatch(slot, now = performance.now()) {
+  if (!slot?.pendingLive || slot.inFlightLive) return;
+  if (slot.lastFinishedMs > slot.lastLiveDispatchMs) {
+    slot.pendingLive = null;
+    clearPendingLiveTimer(slot);
+    return;
+  }
+  const elapsed = now - slot.lastLiveDispatchMs;
+  if (elapsed >= LIVE_MIN_DISPATCH_MS) {
+    const next = slot.pendingLive;
+    slot.pendingLive = null;
+    clearPendingLiveTimer(slot);
+    if (next.items) {
+      dispatchWorkerBatch(next.tokenId, "live", next.scene, next.level, next.geomVer, next.items);
+    } else {
+      dispatchWorkerCompute(next.tokenId, "live", next.scene, next.level, next.geomVer, next.origin, next.config, next.sig);
+    }
+  } else if (slot.pendingLiveTimer == null) {
+    const delayMs = Math.max(1, Math.ceil(LIVE_MIN_DISPATCH_MS - elapsed));
+    slot.pendingLiveTimer = setTimeout(() => {
+      slot.pendingLiveTimer = null;
+      if (!slot.pendingLive || slot.inFlightLive || slot.lastFinishedMs > slot.lastLiveDispatchMs) {
+        if (slot.lastFinishedMs > slot.lastLiveDispatchMs) slot.pendingLive = null;
+        return;
+      }
+      const next = slot.pendingLive;
+      slot.pendingLive = null;
+      if (next.items) {
+        dispatchWorkerBatch(next.tokenId, "live", next.scene, next.level, next.geomVer, next.items);
+      } else {
+        dispatchWorkerCompute(next.tokenId, "live", next.scene, next.level, next.geomVer, next.origin, next.config, next.sig);
+      }
+    }, delayMs);
+  }
+}
+
+export function removeVisionWorkerTokenSlot(tokenId) {
+  if (!tokenId) return;
+  const slot = _tokenSlots.get(tokenId);
+  if (slot) {
+    clearPendingLiveTimer(slot);
+    _tokenSlots.delete(tokenId);
+  }
+}
+
+function getEffectiveSightElevation(token, vis, scene) {
+  if (getActiveWallHeightProvider(scene) === "wh" && Number.isFinite(token?.losHeight)) {
+    return token.losHeight;
+  }
+  if (Number.isFinite(vis?.elevation)) return vis.elevation;
+  const voElev = token?.document?.getVisionOrigin?.()?.elevation;
+  if (Number.isFinite(voElev)) return voElev;
+  return Number.isFinite(token?.document?.elevation) ? token.document.elevation : 0;
 }
 
 function pushRingEntry(arr, entry, maxLen = TRAJECTORY_CACHE_MAX) {
@@ -375,6 +439,7 @@ function ensureWorker() {
 
 function terminateWorker() {
   clearActiveWorkerApply();
+  for (const slot of _tokenSlots.values()) clearPendingLiveTimer(slot);
   _tokenSlots.clear();
   _syncedSig = "";
   if (_worker) {
@@ -451,18 +516,9 @@ function handleWorkerMessage(event) {
     }
   }
 
-  // Only re-dispatch coalesced live position if the cadence window has elapsed and animation is still active
+  // Re-dispatch coalesced live position once the cadence window elapses (rescheduling fast <8ms replies instead of dropping them)
   if (msg.slot === "live" && slot.pendingLive) {
-    const next = slot.pendingLive;
-    slot.pendingLive = null;
-    const now = performance.now();
-    if (slot.lastFinishedMs <= slot.lastLiveDispatchMs && (now - slot.lastLiveDispatchMs) >= LIVE_MIN_DISPATCH_MS) {
-      if (next.items) {
-        dispatchWorkerBatch(next.tokenId, "live", next.scene, next.level, next.geomVer, next.items);
-      } else {
-        dispatchWorkerCompute(next.tokenId, "live", next.scene, next.level, next.geomVer, next.origin, next.config, next.sig);
-      }
-    }
+    schedulePendingLiveDispatch(slot, performance.now());
   }
 }
 
@@ -478,8 +534,11 @@ function dispatchWorkerBatch(tokenId, slotName, scene, level, geomVer, items) {
     const now = performance.now();
     if ((now - slot.lastLiveDispatchMs) < LIVE_MIN_DISPATCH_MS) {
       slot.pendingLive = { tokenId, scene, level, geomVer, items };
+      schedulePendingLiveDispatch(slot, now);
       return true;
     }
+    clearPendingLiveTimer(slot);
+    slot.pendingLive = null;
     slot.inFlightLive = true;
     slot.lastLiveDispatchMs = now;
   }
@@ -508,8 +567,11 @@ function dispatchWorkerCompute(tokenId, slotName, scene, level, geomVer, origin,
     const now = performance.now();
     if ((now - slot.lastLiveDispatchMs) < LIVE_MIN_DISPATCH_MS) {
       slot.pendingLive = { tokenId, scene, level, geomVer, origin, config, sig };
+      schedulePendingLiveDispatch(slot, now);
       return true;
     }
+    clearPendingLiveTimer(slot);
+    slot.pendingLive = null;
     slot.inFlightLive = true;
     slot.lastLiveDispatchMs = now;
   }
@@ -571,9 +633,7 @@ export function coordinateAnimatedVisionWithWorker(token, animCtx, geomVer) {
     return "sync";
   }
 
-  const elev = Number.isFinite(vis.elevation)
-    ? vis.elevation
-    : (Number.isFinite(token.document?.elevation) ? token.document.elevation : 0);
+  const elev = getEffectiveSightElevation(token, vis, scene);
   const config = {
     type: "sight",
     priority: vis.data.priority ?? 0,
@@ -791,6 +851,7 @@ export function coordinateAnimatedVisionWithWorker(token, animCtx, geomVer) {
   // near thin/one-way walls or door corners always matches vanilla ClockwiseSweepPolygon.
   if (isEnd) {
     slot.pendingLive = null;
+    clearPendingLiveTimer(slot);
     slot.lastFinishedMs = performance.now();
     if (slot.live) slot.live.applied = true;
     const exactSight = matchesEntry(slot.prefetch, 0.5)
@@ -941,12 +1002,15 @@ function findMatchingWorkerResult(poly) {
   const sceneId = poly.scene?.id;
   const levelId = poly.level?.id;
   if (hasShowstopperVerticalSightDoor(poly.scene, poly.level)) return null;
+  const effectiveElev = (isSight && getActiveWallHeightProvider(poly.scene) === "wh" && Number.isFinite(tok.losHeight))
+    ? tok.losHeight
+    : poly.origin?.elevation;
   const sig = buildVisionConfigSig(
     cfg,
     cfg.externalRadius,
     cfg.priority,
     Boolean(cfg.useThreshold),
-    poly.origin?.elevation,
+    effectiveElev,
     isLight ? cfg.radius : null
   );
 
@@ -1023,7 +1087,11 @@ export function buildSyncSweepCacheKey(poly, geomVer) {
     : "";
   const etSig = serializeResolvedEdgeTypes(poly);
   const limR = cfg.hasLimitedRadius ? Math.round((Number(cfg.radius) || 0) * 4) : -1;
-  const sig = buildVisionConfigSig(cfg, cfg.externalRadius, cfg.priority, Boolean(cfg.useThreshold), poly.origin?.elevation);
+  const tokObj = cfg.source?.object;
+  const syncElev = (cfg.type === "sight" && getActiveWallHeightProvider(poly.scene) === "wh" && Number.isFinite(tokObj?.losHeight))
+    ? tokObj.losHeight
+    : poly.origin?.elevation;
+  const sig = buildVisionConfigSig(cfg, cfg.externalRadius, cfg.priority, Boolean(cfg.useThreshold), syncElev);
   return `${sceneId}|${levelId}|${geomVer}|${srcId}|${sig}|et:${etSig}|r${limR}${bbSig}|${Math.round(ox * 16)},${Math.round(oy * 16)}`;
 }
 
@@ -1087,6 +1155,12 @@ export function installVisionWorkerPatch(getGeomVer) {
 
   if (reg) {
     _workerInstalled = true;
+    if (!_deleteTokenHookBound && typeof globalThis.Hooks?.on === "function") {
+      _deleteTokenHookBound = true;
+      globalThis.Hooks.on("deleteToken", (doc) => {
+        removeVisionWorkerTokenSlot(doc?.id);
+      });
+    }
     return true;
   }
   return false;
@@ -1131,6 +1205,7 @@ export function invalidateVisionWorkerState() {
     slot.trajectory.length = 0;
     slot.lightTrajectory.length = 0;
     slot.pendingLive = null;
+    clearPendingLiveTimer(slot);
     slot.lastPrefetchKey = "";
   }
 }

@@ -45,6 +45,12 @@ export class ChatLogLimiterState {
   anchorId = null;
 
   #olderUnloaded = [];
+  #indexCacheSource = null;
+  #indexCacheLen = -1;
+  #indexCacheFirst = null;
+  #indexCacheMid = null;
+  #indexCacheLast = null;
+  #indexCacheMap = null;
   #pending = null;
   #promotion = null;
   #olderFlush = null;
@@ -95,6 +101,7 @@ export class ChatLogLimiterState {
   destroy({ restore = false } = {}) {
     this.#destroyed = true;
     this.#restoreOnDestroy = restore;
+    this.#invalidateIndexCache();
     if (this.#trimTimer !== null) {
       clearTimeout(this.#trimTimer);
       this.#trimTimer = null;
@@ -134,7 +141,9 @@ export class ChatLogLimiterState {
   }
 
   async handlePostOne(wrapped, message, options) {
+    this.#invalidateIndexCache();
     const result = await wrapped(message, options);
+    this.#invalidateIndexCache();
     if (!this.#destroyed && this.getConfig().enabled) this.trimSoon();
     return result;
   }
@@ -208,6 +217,7 @@ export class ChatLogLimiterState {
   }
 
   async handleDeleteMessage(wrapped, messageId, options = {}) {
+    this.#invalidateIndexCache();
     if (options?.deleteAll) {
       this.unloaded = [];
       this.#olderUnloaded = [];
@@ -452,12 +462,97 @@ export class ChatLogLimiterState {
     this.anchorId = null;
   }
 
+  #invalidateIndexCache() {
+    this.#indexCacheSource = null;
+    this.#indexCacheLen = -1;
+    this.#indexCacheFirst = null;
+    this.#indexCacheMid = null;
+    this.#indexCacheLast = null;
+    this.#indexCacheMap = null;
+  }
+
+  #getIndexMap(messages, probeId = null, knownContents = null) {
+    if (!knownContents && messages && typeof messages.keys === "function" && typeof messages.size === "number") {
+      const len = messages.size;
+      const first = len > 0 ? (messages.keys().next().value ?? null) : null;
+      const mapHit = this.#indexCacheMap
+        && this.#indexCacheSource === messages
+        && this.#indexCacheLen === len
+        && this.#indexCacheFirst === first
+        && (len === 0 || (
+          (this.#indexCacheLast == null || messages.has(this.#indexCacheLast)) &&
+          (this.#indexCacheMid == null || messages.has(this.#indexCacheMid))
+        ))
+        && (probeId == null || (messages.has(probeId) === this.#indexCacheMap.has(probeId)));
+      if (mapHit) return this.#indexCacheMap;
+
+      const map = new Map();
+      const midIdx = len >> 1;
+      let i = 0;
+      let mid = null;
+      let last = null;
+      for (const id of messages.keys()) {
+        if (id !== undefined) {
+          map.set(id, i);
+          if (i === midIdx) mid = id;
+          last = id;
+        }
+        i++;
+      }
+      this.#indexCacheSource = messages;
+      this.#indexCacheLen = len;
+      this.#indexCacheFirst = first;
+      this.#indexCacheMid = mid;
+      this.#indexCacheLast = last;
+      this.#indexCacheMap = map;
+      return map;
+    }
+
+    const contents = knownContents ?? (Array.isArray(messages) ? messages : (messages?.contents ?? []));
+    const sourceKey = messages ?? contents;
+    const len = contents?.length ?? 0;
+    const first = len > 0 ? (contents[0]?.id ?? null) : null;
+    const mid = len > 0 ? (contents[len >> 1]?.id ?? null) : null;
+    const last = len > 0 ? (contents[len - 1]?.id ?? null) : null;
+    let probeValid = true;
+    if (probeId != null && this.#indexCacheMap) {
+      const cachedIdx = this.#indexCacheMap.get(probeId);
+      if (cachedIdx !== undefined) {
+        probeValid = contents[cachedIdx]?.id === probeId;
+      } else if (typeof messages?.get === "function") {
+        probeValid = !messages.get(probeId);
+      }
+    }
+    if (
+      this.#indexCacheMap &&
+      this.#indexCacheSource === sourceKey &&
+      this.#indexCacheLen === len &&
+      this.#indexCacheFirst === first &&
+      this.#indexCacheMid === mid &&
+      this.#indexCacheLast === last &&
+      probeValid
+    ) {
+      return this.#indexCacheMap;
+    }
+    const map = new Map();
+    for (let i = 0; i < len; i++) {
+      const id = contents[i]?.id;
+      if (id !== undefined) map.set(id, i);
+    }
+    this.#indexCacheSource = sourceKey;
+    this.#indexCacheLen = len;
+    this.#indexCacheFirst = first;
+    this.#indexCacheMid = mid;
+    this.#indexCacheLast = last;
+    this.#indexCacheMap = map;
+    return map;
+  }
+
   #insertUnloaded(id) {
     if (this.unloaded.includes(id)) return;
-    const contents = this.deps.getMessages()?.contents ?? [];
-    const order = (mid) => contents.findIndex((m) => m.id === mid);
-    const idx = order(id);
-    const pos = this.unloaded.findIndex((other) => order(other) > idx);
+    const indexMap = this.#getIndexMap(this.deps.getMessages(), id);
+    const idx = indexMap.get(id) ?? -1;
+    const pos = this.unloaded.findIndex((other) => (indexMap.get(other) ?? -1) > idx);
     this.unloaded.splice(pos < 0 ? this.unloaded.length : pos, 0, id);
   }
 
@@ -465,22 +560,21 @@ export class ChatLogLimiterState {
     if (!message?.id) return false;
     if (this.unloaded.includes(message.id)) return true;
     if (!this.unloaded.length || findMessageEl(this.log, message.id)) return false;
-    const contents = this.deps.getMessages()?.contents ?? [];
-    const idx = contents.findIndex((m) => m.id === message.id);
+    const indexMap = this.#getIndexMap(this.deps.getMessages(), message.id);
+    const idx = indexMap.get(message.id) ?? -1;
     if (idx < 0) return false;
-    const anchorIdx = this.anchorId ? contents.findIndex((m) => m.id === this.anchorId) : -1;
-    const first = contents.findIndex((m) => m.id === this.unloaded[0]);
-    const last = contents.findIndex((m) => m.id === this.unloaded[this.unloaded.length - 1]);
+    const anchorIdx = this.anchorId ? (indexMap.get(this.anchorId) ?? -1) : -1;
+    const first = indexMap.get(this.unloaded[0]) ?? -1;
+    const last = indexMap.get(this.unloaded[this.unloaded.length - 1]) ?? -1;
     const lower = anchorIdx >= 0 ? anchorIdx : first;
     return lower >= 0 && last >= 0 && idx > lower && idx <= last;
   }
 
   #insertOlderUnloaded(id) {
     if (this.#olderUnloaded.includes(id)) return;
-    const contents = this.deps.getMessages()?.contents ?? [];
-    const order = (mid) => contents.findIndex((m) => m.id === mid);
-    const idx = order(id);
-    const pos = this.#olderUnloaded.findIndex((other) => order(other) > idx);
+    const indexMap = this.#getIndexMap(this.deps.getMessages(), id);
+    const idx = indexMap.get(id) ?? -1;
+    const pos = this.#olderUnloaded.findIndex((other) => (indexMap.get(other) ?? -1) > idx);
     this.#olderUnloaded.splice(pos < 0 ? this.#olderUnloaded.length : pos, 0, id);
   }
 
@@ -495,22 +589,22 @@ export class ChatLogLimiterState {
     if (!message?.id || !this.unloaded.length || !this.anchorId) return false;
     if (this.#olderUnloaded.includes(message.id)) return true;
     if (findMessageEl(this.log, message.id)) return false;
-    const contents = this.deps.getMessages()?.contents ?? [];
-    const idx = contents.findIndex((m) => m.id === message.id);
-    const anchorIdx = contents.findIndex((m) => m.id === this.anchorId);
+    const indexMap = this.#getIndexMap(this.deps.getMessages(), message.id);
+    const idx = indexMap.get(message.id) ?? -1;
+    const anchorIdx = indexMap.get(this.anchorId) ?? -1;
     return idx >= 0 && anchorIdx >= 0 && idx < anchorIdx;
   }
 
   async #flushOlderUnloadedIfReady() {
     if (this.unloaded.length || !this.#olderUnloaded.length || !this.#canRestore()) return;
     if (this.#olderFlush) return this.#olderFlush;
-    const findInsertBounds = (items, contents, msgIdx) => {
+    const findInsertBounds = (items, indexMap, msgIdx) => {
       let prevEl = null;
       let nextEl = null;
       let nextIdx = -1;
       for (let k = 0; k < items.length; k++) {
         const itemEl = items[k];
-        const itemIdx = contents.findIndex((m) => m.id === itemEl.dataset.messageId);
+        const itemIdx = indexMap.get(itemEl.dataset.messageId) ?? -1;
         if (itemIdx < 0) continue;
         if (itemIdx < msgIdx) {
           prevEl = itemEl;
@@ -549,10 +643,11 @@ export class ChatLogLimiterState {
             const contents = messages?.contents ?? [];
             const msg = messages?.get?.(id);
             if (!msg?.visible) continue;
-            const msgIdx = contents.findIndex((m) => m.id === id);
+            const indexMap = this.#getIndexMap(messages, id, contents);
+            const msgIdx = indexMap.get(id) ?? -1;
             if (msgIdx < 0) continue;
             const items = this.#items();
-            const { prevEl, nextEl, nextIdx } = findInsertBounds(items, contents, msgIdx);
+            const { prevEl, nextEl, nextIdx } = findInsertBounds(items, indexMap, msgIdx);
             if (!prevEl) {
               const upperIdx = nextEl ? nextIdx : contents.length;
               let hasGap = false;
@@ -579,10 +674,11 @@ export class ChatLogLimiterState {
             const liveMsg = liveMessages?.get?.(id);
             if (!liveMsg?.visible) continue;
             const liveContents = liveMessages?.contents ?? [];
-            const liveMsgIdx = liveContents.findIndex((m) => m.id === id);
+            const liveIndexMap = this.#getIndexMap(liveMessages, id, liveContents);
+            const liveMsgIdx = liveIndexMap.get(id) ?? -1;
             if (liveMsgIdx < 0) continue;
             const liveItems = this.#items();
-            const liveBounds = findInsertBounds(liveItems, liveContents, liveMsgIdx);
+            const liveBounds = findInsertBounds(liveItems, liveIndexMap, liveMsgIdx);
             if (liveBounds.nextEl) {
               if (!liveBounds.prevEl) {
                 let liveHasGap = false;

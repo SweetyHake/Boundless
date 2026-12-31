@@ -70,8 +70,7 @@ function getTokenDocBounds(doc, grid) {
 function isAlwaysMountedTokenDoc(doc, combatTokenIds = undefined) {
   if (!doc) return true;
   if (doc.actorLink) return true;
-  const base = doc.baseActor;
-  if (hasPlayerOwnerLazy(doc) || base?.type === "character") return true;
+  if (hasPlayerOwnerLazy(doc)) return true;
   if (!game.user?.isGM && hasTokenPermissionLazy(doc, game.user, "OWNER")) return true;
   if (!game.user?.isGM && (doc.sight?.enabled ?? doc._source?.sight?.enabled) && hasTokenPermissionLazy(doc, game.user, "OBSERVER")) return true;
   if (doc.flags?.[MODULE_ID]?.pinned) return true;
@@ -1596,7 +1595,7 @@ export class TokenStreamer {
    * O(K) spatial query returning every controllable TokenDocument on the current level overlapping `rect`.
    * Works at ALL zoom levels — including orbital/macro zoom when tokens are rendered via GPU Impostors.
    */
-  getControllableDocsInRect(rect) {
+  getControllableDocsInRect(rect, { minPermission = "OWNER" } = {}) {
     const out = [];
     const scene = canvas?.scene;
     if (!this.enabled || !scene?.tokens || !rect) return out;
@@ -1623,7 +1622,7 @@ export class TokenStreamer {
         if (!ids) continue;
         for (const docId of ids) {
           const doc = scene.tokens.get(docId);
-          if (!this._canUserControlDoc(doc)) continue;
+          if (!this._canUserControlDoc(doc, minPermission)) continue;
           const b = getTokenDocBounds(doc, grid);
           if (b.x + b.w < minX || b.x > maxX || b.y + b.h < minY || b.y > maxY) continue;
           out.push(doc);

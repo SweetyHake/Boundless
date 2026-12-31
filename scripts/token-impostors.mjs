@@ -979,13 +979,31 @@ export class TokenImpostorLayer {
       } catch {}
     }
 
-    // 4. Fallback via HTMLImageElement (handles SVG, special URLs, etc.)
+    // 4. Fallback via HTMLImageElement (handles SVG, special URLs, etc.) with finite timeout so broken URLs never wedge the queue
     if (typeof Image !== "undefined") {
       const img = await new Promise((resolve, reject) => {
         const el = new Image();
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          el.onload = null;
+          el.onerror = null;
+          reject(new Error("image_decode_timeout"));
+        }, 15000);
         el.crossOrigin = "anonymous";
-        el.onload = () => resolve(el);
-        el.onerror = reject;
+        el.onload = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(el);
+        };
+        el.onerror = (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        };
         el.src = resolvedSrc;
       });
       return { drawable: img, shouldClose: false };

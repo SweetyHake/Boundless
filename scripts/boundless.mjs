@@ -132,6 +132,7 @@ class MegaWorld1000 {
   _lastActorSimKey = "";
   _updatingBubbles = false;
   _patchedFilters = new Map();
+  _boundlessCapFilters = new Set();
   _origIfVoidEnabled = null;
   _origTextureGcMode = null;
   _hiddenNativeLevelBg = new Map(); // levelId -> PrimarySpriteMesh
@@ -463,8 +464,30 @@ class MegaWorld1000 {
     }, 3000);
   }
 
+  _uncapFilterResolution(filter) {
+    if (!filter || !this._patchedFilters.has(filter)) return false;
+    const origDesc = this._patchedFilters.get(filter);
+    try {
+      if (origDesc) {
+        Object.defineProperty(filter, "resolution", origDesc);
+      } else {
+        delete filter.resolution;
+      }
+    } catch {}
+    this._patchedFilters.delete(filter);
+    return true;
+  }
+
   _capFilterResolution(filter, maxRes = 1.0) {
-    if (!filter || filter.destroyed || this._patchedFilters.has(filter)) return;
+    if (!filter || filter.destroyed) return;
+    filter._blBoundlessMaxRes = maxRes;
+    this._boundlessCapFilters.add(filter);
+    if (PERF_CONFIG.perfEnabled) {
+      this._uncapFilterResolution(filter);
+      if (!this._mounting && canvas?.ready) applyLightingRenderScale(true);
+      return;
+    }
+    if (this._patchedFilters.has(filter)) return;
     // Unwrap perf-gpu's scaled getter first so origDesc always captures Foundry's true descriptor
     restoreFilterResolution(filter);
     const rendererRes = canvas.app?.renderer?.resolution || 1;
@@ -927,6 +950,9 @@ class MegaWorld1000 {
     this.selectionOverlay.mount();
 
     this._mounting = false;
+    if (PERF_CONFIG.perfEnabled && canvas?.ready) {
+      applyLightingRenderScale(true);
+    }
     if (this._pendingSceneUpdates?.length) {
       const queued = this._pendingSceneUpdates.splice(0);
       const fogMgr = this.fogManager;
@@ -1099,6 +1125,11 @@ class MegaWorld1000 {
     }
     this.tickerFn = null;
 
+    for (const filter of this._boundlessCapFilters) {
+      try { delete filter._blBoundlessMaxRes; } catch {}
+    }
+    this._boundlessCapFilters.clear();
+
     for (const [filter, origDesc] of this._patchedFilters) {
       try {
         if (origDesc) {
@@ -1117,7 +1148,7 @@ class MegaWorld1000 {
     }
 
     if (!this.active && canvas?.ready) {
-      applyLightingRenderScale();
+      applyLightingRenderScale(true);
     }
 
     if (canvas?.effects?.darkness) canvas.effects.darkness.visible = true;

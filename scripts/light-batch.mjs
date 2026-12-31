@@ -923,8 +923,11 @@ function resolveColorRgb(colorHex) {
   if (!colorHex) return null;
   const hit = _colorRgbCache.get(colorHex);
   if (hit !== undefined) return hit;
-  const c = foundry.utils.Color.from(colorHex);
-  const rgb = c?.rgb ? [c.rgb[0], c.rgb[1], c.rgb[2]] : [0, 0, 0];
+  let rgb = [0, 0, 0];
+  try {
+    const c = foundry.utils.Color.from(colorHex);
+    if (c?.rgb) rgb = [c.rgb[0], c.rgb[1], c.rgb[2]];
+  } catch {}
   if (_colorRgbCache.size >= 256) _colorRgbCache.delete(_colorRgbCache.keys().next().value);
   _colorRgbCache.set(colorHex, rgb);
   return rgb;

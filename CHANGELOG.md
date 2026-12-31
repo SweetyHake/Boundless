@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.4
+
+- Optimize standard-scene rendering, panning, and multi-level switching: skip `PrimarySpriteMesh#updateTransform` on frustum-culled static tiles, split `updateStandardSceneCulling` into per-layer dirty masks, stop unnecessary `CanvasDepthMask.renderDirty` triggers on token/vision/lighting hooks, pre-upload sibling-level tile textures to GPU in `scheduleStandardLevelPrewarm`, and skip building bottom-level CPU opacity masks on single-level/lowest Boundless levels
+- Extend `ApplicationV2` sheet render coalescing and minimized deferral to all Foundry VTT v14 game systems (`collectSystemSheetTargets`, excluding core base sheets and AppV1 sheets), preserve `createItem` priority during combat-turn coalescing, and eliminate O(M*N) `Collection#contents` scans in `ChatLogLimiterState` via cached key-index maps
+- Fix Foundry v14 parity, cross-system safety, and edge cases: suppress duplicate `CanvasEdges#delete` tracking inside `CanvasEdges#set` (with throw rollback and live `edge.a`/`edge.b` AABB checks in `applyIncrementalEdgeIntersections`), avoid lazy `ActorDelta` materialization in `applyDedupedTokenStateFlags` while tracking `zIndex`/`mesh.alpha`, guard D&D 5e HP bar batching and `Scene#prepareBaseData`/`prepareDerivedData` in `runScopedSceneReset` for non-dnd5e systems, honor `perfLightingScale` on Boundless scenes, remove `will-change: transform` from dragged AppV2 windows, fix `wall-height` `losHeight` and cadence-throttled `pendingLive` rescheduling in `perf-vision-worker.mjs`, protect `MeasuredTemplate` textures during VRAM cleanup, add idle shutdown for `TileWorkerPool`, and fix Boundless marquee `targetObjects`, elevated `hoverFade`, `tileEdits` roof/Showstopper invalidation, and sibling-level remote door validation
+
 ## 1.5.3
 
 - Remove scene baking, manifest edit baking, and scene unbaking subsystem (`scene-baker.mjs`, `config-ui.mjs`, `collectLevelSpatialData`, scene context-menu actions, progress styles, and localization strings)

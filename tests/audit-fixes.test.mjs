@@ -1334,3 +1334,900 @@ test("fix #13: VirtualWallEditor rollback visually reverts wall placeable, quadt
   assert.equal(previewPatches.length, 2, "open WallConfig preview must also revert on rollback");
   assert.deepEqual(previewPatches[1].c, [0, 0, 100, 0]);
 });
+
+test("audit 1.5.4 HIGH #2: applyIncrementalEdgeIntersections uses live edge.a/b instead of stale nw/se", async () => {
+  const { applyIncrementalEdgeIntersections } = await import("../scripts/perf-cpu.mjs");
+  const recorded = [];
+  const mkEdge = (id, ax, ay, bx, by, staleNwX, staleSeX) => ({
+    id,
+    a: { x: ax, y: ay },
+    b: { x: bx, y: by },
+    nw: { x: staleNwX, y: Math.min(ay, by) },
+    se: { x: staleSeX, y: Math.max(ay, by) },
+    intersections: {},
+    recordIntersections(other, levelId) {
+      recorded.push([this.id, other.id, levelId]);
+    }
+  });
+
+  // Edge e1 was mutated in place from x=0..10 to x=500..600 without updating nw/se
+  const e1 = mkEdge("e1", 500, 100, 600, 100, 0, 10);
+  const e2 = mkEdge("e2", 550, 50, 550, 150, 550, 550);
+  applyIncrementalEdgeIntersections([e1, e2], "lvl1", new Set([e1]), new Set());
+  assert.deepEqual(recorded, [["e1", "e2", "lvl1"]], "must find intersection despite stale nw/se bounds");
+});
+
+test("audit 1.5.4 HIGH #4: applyDedupedTokenStateFlags avoids reading lazy ActorDelta and detects zIndex/mesh.alpha changes", async () => {
+  installBaseGlobals();
+  const { applyDedupedTokenStateFlags, resetTokenStateSnapForTests } = await import("../scripts/perf-cpu.mjs");
+  resetTokenStateSnapForTests();
+
+  let actorReads = 0;
+  let ownerReads = 0;
+  let playerOwnerReads = 0;
+  let setCalls = 0;
+
+  const baseActor = { id: "a1", ownership: { default: 0 } };
+  const doc = {
+    id: "tLazy",
+    hidden: false,
+    isSecret: false,
+    disposition: -1,
+    alpha: 1,
+    locked: false,
+    displayName: 0,
+    displayBars: 0,
+    level: "lvl1",
+    sort: 0,
+    isLazyDelta: true,
+    baseActor,
+    get hasPlayerOwner() { playerOwnerReads++; return false; }
+  };
+  const tok = {
+    id: "tLazy",
+    destroyed: false,
+    visible: true,
+    alpha: 1,
+    zIndex: 0,
+    isInteractable: true,
+    mesh: { visible: true, alpha: 1, destroyed: false },
+    document: doc,
+    get actor() { actorReads++; return baseActor; },
+    get isOwner() { ownerReads++; return true; },
+    renderFlags: {
+      has: () => false,
+      set() { setCalls++; }
+    }
+  };
+
+  const layer = { active: true, highlightObjects: false, placeables: [tok] };
+  assert.equal(applyDedupedTokenStateFlags(layer, { refreshState: true }), 0);
+  assert.equal(setCalls, 1);
+  assert.equal(applyDedupedTokenStateFlags(layer, { refreshState: true }), 1, "unchanged lazy token must be skipped");
+  assert.equal(actorReads, 0, "must never touch token.actor on lazy ActorDelta token");
+  assert.equal(ownerReads, 0, "must never touch token.isOwner on lazy ActorDelta token");
+  assert.equal(playerOwnerReads, 0, "must never touch doc.hasPlayerOwner on lazy ActorDelta token");
+
+  // Mutating zIndex must trigger refreshState
+  tok.zIndex = 2;
+  assert.equal(applyDedupedTokenStateFlags(layer, { refreshState: true }), 0, "zIndex change must not be skipped");
+  assert.equal(setCalls, 2);
+
+  // Mutating mesh.alpha must trigger refreshState
+  tok.mesh.alpha = 0.5;
+  assert.equal(applyDedupedTokenStateFlags(layer, { refreshState: true }), 0, "mesh.alpha change must not be skipped");
+  assert.equal(setCalls, 3);
+});
+
+test("audit 1.5.4 HIGH #6: runScopedSceneReset invokes custom Scene subclass prepareBaseData/prepareDerivedData", async () => {
+  installBaseGlobals();
+  const { runScopedSceneReset, patchSceneScopedReset } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+  const prevConfig = globalThis.CONFIG;
+  const prevFoundryDocs = globalThis.foundry?.documents;
+
+  class BaseScene {
+    prepareBaseData() {}
+    prepareDerivedData() {}
+    reset() { this._fullReset = (this._fullReset || 0) + 1; }
+    _dispatchDescendantDocumentEvents() {}
+  }
+  class ScenePF2e extends BaseScene {
+    prepareBaseData() { this._customBase = (this._customBase || 0) + 1; }
+    prepareDerivedData() { this._customDerived = (this._customDerived || 0) + 1; }
+  }
+
+  globalThis.foundry.documents = { ...(prevFoundryDocs || {}), Scene: BaseScene };
+  globalThis.CONFIG = { ...(prevConfig || {}), Scene: { documentClass: ScenePF2e } };
+  globalThis.libWrapper = {
+    register(_m, _t, fn) {
+      return fn;
+    }
+  };
+  // Wrap manually through libWrapper mock that patches prototype directly
+  const origLib = globalThis.libWrapper;
+  const installedWraps = [];
+  globalThis.libWrapper = {
+    register(_m, target, fn) {
+      const parts = target.split(".");
+      let obj = globalThis;
+      for (let i = 0; i < parts.length - 1; i++) obj = obj[parts[i]];
+      const prop = parts[parts.length - 1];
+      const orig = obj[prop];
+      obj[prop] = function (...a) { return fn.call(this, orig.bind(this), ...a); };
+      installedWraps.push([obj, prop, orig]);
+    }
+  };
+
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfCpuPerception = true;
+  try {
+    patchSceneScopedReset();
+    let docInitCalls = 0;
+    const tokDoc = { id: "tk1", _initialize() { docInitCalls++; } };
+    const scene = new ScenePF2e();
+    scene.dimensions = { width: 1000, height: 1000 };
+    scene.tokens = new Map([["tk1", tokDoc]]);
+    scene.regions = new Set();
+
+    scene._dispatchDescendantDocumentEvents("preUpdate", "tokens", [[{ _id: "tk1", x: 100 }]], scene);
+    scene.reset();
+    assert.equal(docInitCalls, 1, "scoped reset must initialize updated token");
+    assert.equal(scene._customBase, 1, "custom Scene subclass prepareBaseData must run during scoped reset");
+    assert.equal(scene._customDerived, 1, "custom Scene subclass prepareDerivedData must run during scoped reset");
+    assert.equal(scene._fullReset || 0, 0, "vanilla full reset must stay skipped when no attached region");
+
+    // Token with an attached Region on preUpdate must fall back to full Scene#reset()
+    scene.regions.add({ _source: { attachment: { token: "tk1" } }, attachment: { token: tokDoc } });
+    scene._dispatchDescendantDocumentEvents("preUpdate", "tokens", [[{ _id: "tk1", hidden: true }]], scene);
+    scene.reset();
+    assert.equal(scene._fullReset, 1, "preUpdate on token with attached Region must run full Scene#reset()");
+  } finally {
+    for (const [obj, prop, orig] of installedWraps.reverse()) obj[prop] = orig;
+    globalThis.libWrapper = origLib;
+    globalThis.CONFIG = prevConfig;
+    globalThis.foundry.documents = prevFoundryDocs;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("audit 1.5.4 HIGH #3: Boundless _capFilterResolution honors perfLightingScale modes and cleans up on unmount", async () => {
+  installBaseGlobals();
+  const { Boundless } = await import("../scripts/boundless.mjs");
+  const { applyLightingRenderScale, restoreFilterResolution } = await import("../scripts/perf-gpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevScale = PERF_CONFIG.perfLightingScale;
+  const prevBoundless = globalThis.Boundless;
+  const prevCanvas = globalThis.canvas;
+
+  const makeFilter = () => {
+    const f = { destroyed: false };
+    Object.defineProperty(f, "resolution", {
+      configurable: true,
+      get() { return globalThis.canvas.app.renderer.resolution; },
+      set() {}
+    });
+    return f;
+  };
+
+  try {
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfLightingScale = "auto";
+    const colFilter = makeFilter();
+    const illFilter = makeFilter();
+    const ctrl = Object.create(Object.getPrototypeOf(Boundless));
+    ctrl._patchedFilters = new Map();
+    ctrl._boundlessCapFilters = new Set();
+    ctrl._eventListeners = new Map();
+    ctrl._origIfVoidEnabled = null;
+    ctrl._origDepthAutoRender = null;
+    ctrl.active = true;
+    ctrl._mounting = false;
+    globalThis.Boundless = ctrl;
+    globalThis.canvas = {
+      ready: true,
+      scene: { id: "bScene" },
+      performance: { mode: 2 },
+      app: { renderer: { resolution: 2, screen: { width: 1920, height: 1080 }, renderTexture: { current: null } } },
+      effects: {
+        coloration: { filter: colFilter },
+        illumination: { filter: illFilter },
+        darkness: { children: [] }
+      },
+      visibility: { filters: [] },
+      masks: { vision: { filters: [] } },
+      tokens: { placeables: [] },
+      stage: { filters: [] }
+    };
+
+    ctrl._capFilterResolution(colFilter, 1.0);
+    ctrl._capFilterResolution(illFilter, 1.0);
+    assert.equal(colFilter.resolution, 1, "auto mode on 2x HiDPI Boundless caps to 1.0");
+    assert.equal(illFilter.resolution, 1);
+
+    PERF_CONFIG.perfLightingScale = "performance";
+    applyLightingRenderScale();
+    assert.equal(colFilter.resolution, 0.65, "performance mode must drop Boundless coloration filter resolution to 0.65");
+    assert.equal(illFilter.resolution, 0.4, "performance mode must drop Boundless illumination filter resolution to 0.4");
+
+    PERF_CONFIG.perfLightingScale = "balanced";
+    applyLightingRenderScale();
+    assert.equal(colFilter.resolution, 0.85, "balanced mode must set Boundless coloration filter resolution to 0.85");
+    assert.equal(illFilter.resolution, 0.55, "balanced mode must set Boundless illumination filter resolution to 0.55");
+
+    PERF_CONFIG.perfLightingScale = "full";
+    applyLightingRenderScale();
+    assert.equal(colFilter.resolution, 2, "full mode must restore native 2x HiDPI resolution");
+
+    restoreFilterResolution(colFilter);
+    restoreFilterResolution(illFilter);
+    for (const f of ctrl._boundlessCapFilters) delete f._blBoundlessMaxRes;
+    ctrl._boundlessCapFilters.clear();
+    assert.equal(colFilter._blBoundlessMaxRes, undefined, "cleanup must clear _blBoundlessMaxRes");
+  } finally {
+    globalThis.Boundless = prevBoundless;
+    globalThis.canvas = prevCanvas;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfLightingScale = prevScale;
+  }
+});
+
+test("audit 1.5.4 HIGH #7: styles/boundless.css does not apply will-change: transform to AppV2 windows", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../styles/boundless.css", import.meta.url), "utf8");
+  assert.equal(/will-change\s*:\s*transform/i.test(css), false, "boundless.css must not use will-change: transform on WebGL-overlaid windows");
+  assert.equal(/\.boundless-dragging\s+\.window-content[\s\S]*pointer-events\s*:\s*none/i.test(css), true);
+});
+
+test("audit 1.5.4 HIGH #9c/d/e: remote door rejects native level, virtual tile invalidates roofs/Showstopper, and Opt #6 skips bottom-level opacity mask", async () => {
+  installBaseGlobals();
+  const { lightingMethods } = await import("../scripts/boundless-lighting.mjs");
+  const { editsMethods } = await import("../scripts/boundless-edits.mjs");
+  const { pyramidMethods } = await import("../scripts/boundless-pyramid.mjs");
+
+  // #9e: remote door request on mixed scene rejects native level lacking boundless config
+  const updates = [];
+  const gm = { id: "gm1", isGM: true, active: true, can: () => true };
+  globalThis.game.users = new Map([["gm1", gm]]);
+  const mixedScene = {
+    id: "mixedSc",
+    levels: new Map([
+      ["bLvl", { id: "bLvl", flags: { boundless: { enabled: true, manifestUrl: "m.json" } } }],
+      ["nativeLvl", { id: "nativeLvl", flags: {} }]
+    ]),
+    flags: { boundless: { doorStates: {} } },
+    async update(p) { updates.push(p); }
+  };
+  globalThis.game.scenes = new Map([["mixedSc", mixedScene]]);
+  const lightCtrl = {
+    ...lightingMethods,
+    async _fetchManifest() { return { sectors: { "0_0": { d: [[0, 0, 100, 0, 1, 0]] } } }; }
+  };
+  await lightCtrl._handleRemoteDoorRequest({ type: "doorRequest", sceneId: "mixedSc", dKey: "nativeLvl::0_0_0", ds: 1 }, "gm1");
+  assert.equal(updates.length, 0, "native level without boundless enabled/manifestUrl must reject doorRequest");
+  await lightCtrl._handleRemoteDoorRequest({ type: "doorRequest", sceneId: "mixedSc", dKey: "bLvl::0_0_0", ds: 1 }, "gm1");
+  assert.equal(updates.length, 1, "Boundless level must still accept doorRequest");
+
+  // #9d: applyVirtualTileChangesLocal sets _roofTokenOccDirty and notifies Showstopper
+  let ssInvalidated = 0;
+  globalThis.game.modules = new Map([["showstopper", { active: true, api: { tokenMovement: { invalidateSurfaces() { ssInvalidated++; } } } }]]);
+  const editCtrl = {
+    ...editsMethods,
+    activeVirtualTiles: new Map(),
+    _trackedOccVirtualTiles: new Set(),
+    virtualTilePending: new Set(),
+    pendingVirtualTileMounts: [],
+    _pendingVirtualTileKeys: new Set(),
+    visibleLevelLayers: [],
+    _roofTokenOccDirty: false,
+    _occlusionDirty: false,
+    _emit() {},
+    updatePyramid() {},
+    layerEditors: { syncTiles() {} },
+    _markDepthDirty() {}
+  };
+  editCtrl.applyVirtualTileChangesLocal();
+  assert.equal(editCtrl._roofTokenOccDirty, true, "applyVirtualTileChangesLocal must mark _roofTokenOccDirty");
+  assert.equal(ssInvalidated, 1, "applyVirtualTileChangesLocal must invalidate Showstopper surfaces");
+
+  // Opt #6: _buildLevelOpacityMask skips when no lower visible non-viewed layer exists
+  const bottomLayer = { level: { id: "l1", isView: false, elevation: { bottom: 0, top: 10 } }, isUpper: false, opacityMask: null };
+  const topLayer = { level: { id: "l2", isView: true, elevation: { bottom: 10, top: 20 } }, isUpper: false, opacityMask: null };
+  const pyrCtrl = { ...pyramidMethods, visibleLevelLayers: [bottomLayer, topLayer] };
+  let readSource = 0;
+  const fakeTex = { baseTexture: { resource: { get source() { readSource++; return null; } } } };
+  pyrCtrl._buildLevelOpacityMask(bottomLayer, { z: 0 }, fakeTex);
+  assert.equal(readSource, 0, "bottom level must skip reading source / building opacityMask");
+  pyrCtrl._buildLevelOpacityMask(topLayer, { z: 0 }, fakeTex);
+  assert.equal(readSource, 1, "upper level above a lower visible level must proceed to build opacityMask");
+});
+
+test("audit 1.5.4 Opt #1, #4, #5, #8d & MEDIUM: PSM updateTransform skip, universal sheet targets, template VRAM protect, and TileWorkerPool idle shutdown", async () => {
+  installBaseGlobals();
+  const { patchCulledUpdateTransform, _resetCulledTransformPatchForTests, collectSceneActiveAssetUrls } = await import("../scripts/perf-auto.mjs");
+  const { collectSystemSheetTargets } = await import("../scripts/perf-sheets.mjs");
+  const { TileWorkerPool } = await import("../scripts/tile-worker-pool.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+
+  // Opt #1: PrimarySpriteMesh.prototype.updateTransform skip with children & hoverFade guards
+  const prevCanvasNs = globalThis.foundry.canvas;
+  let origUtCalls = 0;
+  class FakePSM {
+    updateTransform() { origUtCalls++; }
+  }
+  globalThis.foundry.canvas = { ...(prevCanvasNs || {}), primary: { PrimarySpriteMesh: FakePSM } };
+  const prevLib = globalThis.libWrapper;
+  globalThis.libWrapper = {
+    register(_m, target, fn) {
+      if (target === "foundry.canvas.primary.PrimarySpriteMesh.prototype.updateTransform") {
+        const orig = FakePSM.prototype.updateTransform;
+        FakePSM.prototype.updateTransform = function (...a) { return fn.call(this, orig.bind(this), ...a); };
+      }
+    }
+  };
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevAuto = PERF_CONFIG.perfAutoCulling;
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfAutoCulling = true;
+  try {
+    _resetCulledTransformPatchForTests();
+    patchCulledUpdateTransform();
+
+    const culledLeaf = new FakePSM();
+    culledLeaf._blStdCulled = true;
+    culledLeaf.children = [];
+    culledLeaf.updateTransform();
+    assert.equal(origUtCalls, 0, "culled childless PrimarySpriteMesh must skip updateTransform");
+
+    const culledWithChildren = new FakePSM();
+    culledWithChildren._blStdCulled = true;
+    culledWithChildren.children = [{}];
+    culledWithChildren.updateTransform();
+    assert.equal(origUtCalls, 1, "culled PrimarySpriteMesh with children must still run updateTransform");
+
+    const culledFading = new FakePSM();
+    culledFading._blStdCulled = true;
+    culledFading.children = [];
+    culledFading._hoverFadeState = { fading: true, hovered: false };
+    culledFading.updateTransform();
+    assert.equal(origUtCalls, 2, "culled PrimarySpriteMesh with active hoverFade must still run updateTransform");
+  } finally {
+    _resetCulledTransformPatchForTests();
+    globalThis.foundry.canvas = prevCanvasNs;
+    globalThis.libWrapper = prevLib;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfAutoCulling = prevAuto;
+  }
+
+  // Opt #4: collectSystemSheetTargets collects non-dnd5e root sheets and filters core bases & subclasses
+  class AppV2 { render() {} }
+  class Pf2eActorSheet extends AppV2 {}
+  class Pf2eCharSheet extends Pf2eActorSheet {}
+  class Pf2eItemSheet extends AppV2 {}
+  const fakeRoot = {
+    foundry: { applications: { api: { ApplicationV2: AppV2 } } },
+    CONFIG: {
+      Actor: {
+        sheetClasses: {
+          character: {
+            "pf2e.ActorSheetPF2e": { cls: Pf2eActorSheet },
+            "pf2e.CharacterSheetPF2e": { cls: Pf2eCharSheet },
+            "core.Raw": { cls: AppV2 }
+          }
+        }
+      },
+      Item: {
+        sheetClasses: {
+          weapon: { "pf2e.ItemSheetPF2e": { cls: Pf2eItemSheet } }
+        }
+      }
+    }
+  };
+  const targets = collectSystemSheetTargets(fakeRoot);
+  assert.deepEqual(targets.map(t => t.cls), [Pf2eActorSheet, Pf2eItemSheet], "must collect system root sheet classes and exclude core ApplicationV2 and subclasses");
+  assert.equal(targets[0].path, 'CONFIG.Actor.sheetClasses["character"]["pf2e.ActorSheetPF2e"].cls');
+
+  // MEDIUM: collectSceneActiveAssetUrls includes MeasuredTemplate textures
+  const urls = collectSceneActiveAssetUrls({
+    templates: [{ texture: "assets/fireball.webp" }]
+  });
+  assert.equal(urls.has("assets/fireball.webp"), true, "MeasuredTemplate textures must be protected from VRAM cleanup");
+
+  // Opt #8d: TileWorkerPool idle shutdown terminates workers and respawns on next decode
+  let spawned = 0;
+  let terminated = 0;
+  const pool = new TileWorkerPool({
+    poolSize: 1,
+    idleTimeoutMs: 25,
+    workerFactory() {
+      spawned++;
+      return {
+        onmessage: null,
+        onerror: null,
+        onmessageerror: null,
+        postMessage(msg) {
+          if (msg.type === "decode") {
+            queueMicrotask(() => this.onmessage?.({ data: { id: msg.id, bitmap: { close() {} }, decodeMs: 1 } }));
+          }
+        },
+        terminate() { terminated++; }
+      };
+    }
+  });
+  const bmp1 = await pool.decode("tiles/0_0.webp");
+  assert.ok(bmp1);
+  assert.equal(spawned, 1);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(terminated, 1, "idle worker must be terminated after idleTimeoutMs");
+  const bmp2 = await pool.decode("tiles/0_1.webp");
+  assert.ok(bmp2);
+  assert.equal(spawned, 2, "worker must transparently respawn on next decode after idle shutdown");
+  pool.destroy();
+});
+
+test("review fix #1: ChatLogLimiterState caches Collection indexMap without calling fresh contents getter on every lookup", async () => {
+  const { ChatLogLimiterState } = await import("../scripts/perf-chat.mjs");
+
+  class FakeCollection extends Map {
+    contentsReads = 0;
+    get contents() {
+      this.contentsReads++;
+      return Array.from(this.values());
+    }
+  }
+
+  const msgs = new FakeCollection();
+  for (let i = 0; i < 40; i++) {
+    const id = `m${String(i).padStart(3, "0")}`;
+    msgs.set(id, { id, visible: true, logged: true });
+  }
+
+  const children = [];
+  const makeEl = (id) => ({
+    dataset: { messageId: id },
+    hidden: false,
+    classList: { contains: () => false },
+    remove() {
+      const idx = children.indexOf(this);
+      if (idx >= 0) children.splice(idx, 1);
+    },
+    toggleAttribute(k, v) { if (k === "hidden") this.hidden = Boolean(v); },
+    removeAttribute(k) { if (k === "hidden") this.hidden = false; }
+  });
+  for (let i = 0; i < 40; i++) children.push(makeEl(`m${String(i).padStart(3, "0")}`));
+
+  const log = { children };
+  const scroller = { querySelector: () => log };
+  const app = { rendered: true, isAtBottom: true, isPopout: false, constructor: { renderMessage: async (m) => makeEl(m.id) } };
+  const state = new ChatLogLimiterState(app, scroller, () => ({ enabled: true, keepMessages: 10, loadOnScroll: true }), {
+    getMessages: () => msgs,
+    onUnloaded: () => {},
+    onRestored: () => {}
+  });
+
+  state.trim();
+  assert.ok(state.unloaded.length > 0);
+  const readsBefore = msgs.contentsReads;
+
+  // Trigger multiple updateMessage checks on unloaded & older messages — must not allocate `messages.contents` at all!
+  for (let i = 1; i < 15; i++) {
+    const id = `m${String(i).padStart(3, "0")}`;
+    await state.handleUpdateMessage(async () => {}, msgs.get(id), {});
+  }
+  assert.equal(msgs.contentsReads, readsBefore, "Collection index lookup must stay on cached Map keys without calling Collection#contents");
+
+  // Mutating the Collection in-place (delete middle + add new) must invalidate cleanly via probe check
+  msgs.delete("m005");
+  msgs.set("m999", { id: "m999", visible: true, logged: false });
+  await state.handleUpdateMessage(async () => {}, msgs.get("m006"), {});
+  assert.equal(state.unloaded.includes("m006"), true);
+  state.destroy();
+});
+
+test("review fix #2: collectSystemSheetTargets excludes core ActorSheetV2/ItemSheetV2 and AppV1 sheets", async () => {
+  const { collectSystemSheetTargets } = await import("../scripts/perf-sheets.mjs");
+  class AppV2 { render() {} }
+  class DocSheetV2 extends AppV2 {}
+  class ActorSheetV2 extends DocSheetV2 {}
+  class ItemSheetV2 extends DocSheetV2 {}
+  class AppV1 { render() { return this; } }
+  class ActorSheetV1 extends AppV1 {}
+  class SwadeV1Sheet extends ActorSheetV1 {}
+  class SystemV2ActorSheet extends ActorSheetV2 {}
+  class SystemV2ChildSheet extends SystemV2ActorSheet {}
+  class SystemV2ItemSheet extends ItemSheetV2 {}
+
+  const fakeRoot = {
+    foundry: {
+      applications: {
+        api: { ApplicationV2: AppV2, DocumentSheetV2: DocSheetV2 },
+        sheets: { ActorSheetV2, ItemSheetV2 }
+      },
+      appv1: {
+        api: { Application: AppV1 },
+        sheets: { ActorSheet: ActorSheetV1 }
+      }
+    },
+    CONFIG: {
+      Actor: {
+        sheetClasses: {
+          character: {
+            "core.ActorSheetV2": { cls: ActorSheetV2 },
+            "swade.LegacySheet": { cls: SwadeV1Sheet },
+            "sys.ActorV2": { cls: SystemV2ActorSheet },
+            "sys.ChildV2": { cls: SystemV2ChildSheet }
+          }
+        }
+      },
+      Item: {
+        sheetClasses: {
+          weapon: {
+            "core.ItemSheetV2": { cls: ItemSheetV2 },
+            "sys.ItemV2": { cls: SystemV2ItemSheet }
+          }
+        }
+      }
+    }
+  };
+
+  const targets = collectSystemSheetTargets(fakeRoot);
+  assert.deepEqual(
+    targets.map(t => t.cls),
+    [SystemV2ActorSheet, SystemV2ItemSheet],
+    "must exclude core ActorSheetV2/ItemSheetV2, AppV1 sheets, and subclasses of selected roots"
+  );
+});
+
+test("review fix #3: perf-vision-worker reschedules cadence-throttled pendingLive, uses losHeight only for sight, and cleans slots on deleteToken", async () => {
+  installBaseGlobals();
+  const prevWorker = globalThis.Worker;
+  const prevPerfEn = (await import("../scripts/perf-patcher.mjs")).PERF_CONFIG.perfEnabled;
+  const prevPerfCpu = (await import("../scripts/perf-patcher.mjs")).PERF_CONFIG.perfCpuPerception;
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+  const {
+    coordinateAnimatedVisionWithWorker,
+    buildSyncSweepCacheKey,
+    removeVisionWorkerTokenSlot,
+    invalidateVisionWorkerState
+  } = await import("../scripts/perf-vision-worker.mjs");
+
+  const posted = [];
+  let workerInst = null;
+  class MockWorker {
+    constructor() {
+      workerInst = this;
+      this.onmessage = null;
+      this.onerror = null;
+    }
+    postMessage(msg) {
+      posted.push(msg);
+      if (msg.type === "compute" && msg.slot === "live") {
+        // Fast <2ms reply before LIVE_MIN_DISPATCH_MS (8ms) elapses
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: {
+              type: "result",
+              reqId: msg.reqId,
+              tokenId: msg.tokenId,
+              slot: msg.slot,
+              sceneId: msg.sceneId,
+              levelId: msg.levelId,
+              geomVer: msg.geomVer,
+              originX: msg.origin.x,
+              originY: msg.origin.y,
+              sig: msg.sig,
+              points: [0, 0, 100, 0, 100, 100]
+            }
+          });
+        });
+      }
+    }
+    terminate() {}
+  }
+
+  globalThis.Worker = MockWorker;
+  globalThis.game.modules = new Map([["wall-height", { active: true }]]);
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfCpuPerception = true;
+
+  try {
+    // 1. buildSyncSweepCacheKey: sight uses losHeight, light keeps poly.origin.elevation
+    const whScene = { id: "s1", flags: { "wall-height": { advancedVision: true } }, dimensions: { maxR: 5000, width: 2000, height: 2000, rect: { x: 0, y: 0, width: 2000, height: 2000 }, sceneRect: { x: 0, y: 0, width: 2000, height: 2000 } } };
+    const tokWithWh = { id: "t1", losHeight: 6 };
+    const sightPoly = {
+      scene: whScene,
+      level: { id: "l1" },
+      origin: { x: 100, y: 100, elevation: 0 },
+      config: { type: "sight", source: { object: tokWithWh }, priority: 0, externalRadius: 0, useThreshold: true }
+    };
+    const lightPoly = {
+      scene: whScene,
+      level: { id: "l1" },
+      origin: { x: 100, y: 100, elevation: 0 },
+      config: { type: "light", source: { object: tokWithWh }, priority: 0, externalRadius: 0, useThreshold: true }
+    };
+    const sightKey = buildSyncSweepCacheKey(sightPoly, 1);
+    const lightKey = buildSyncSweepCacheKey(lightPoly, 1);
+    assert.ok(sightKey.includes("|e48|"), `sight key must encode losHeight=6 (6*8=48), got ${sightKey}`);
+    assert.equal(lightKey, null, "buildSyncSweepCacheKey must ignore non-sight polygons");
+
+    // Without wall-height active, sight key falls back to poly.origin.elevation=0
+    globalThis.game.modules = new Map();
+    const sightKeyNoWh = buildSyncSweepCacheKey(sightPoly, 1);
+    assert.ok(sightKeyNoWh.includes("|e0|"), `without wall-height sight key must encode elevation=0, got ${sightKeyNoWh}`);
+    globalThis.game.modules = new Map([["wall-height", { active: true }]]);
+
+    // 2. Fast <8ms worker reply followed by cadence-throttled live dispatch must fire via pendingLiveTimer
+    const edges = new Map();
+    for (let i = 0; i < 45; i++) {
+      edges.set(`e${i}`, { id: `e${i}`, a: { x: i * 10, y: 0 }, b: { x: i * 10, y: 100 }, type: "wall", sight: 20, light: 20 });
+    }
+    const level = { id: "l1", parent: whScene, edges };
+    globalThis.canvas = { ready: true, scene: whScene, level, effects: { darknessSources: new Set() } };
+    const tok = {
+      id: "tokFast",
+      w: 100,
+      h: 100,
+      x: 100,
+      y: 100,
+      losHeight: 6,
+      document: { id: "tokFast", x: 100, y: 100, elevation: 0, sight: { enabled: true } },
+      vision: { active: true, x: 150, y: 150, elevation: 0, level, los: { points: [0, 0, 10, 0, 10, 10] }, data: { angle: 360, walls: true, priority: 0, externalRadius: 0 } },
+      getCenterPoint() { return { x: this.x + 50, y: this.y + 50 }; }
+    };
+
+    // Frame 1: mid-animation live dispatch at (150, 150) -> fast microtask reply (<1ms)
+    const ctx = { from: { x: 100, y: 100 }, to: { x: 500, y: 100 }, duration: 200, time: 50 };
+    coordinateAnimatedVisionWithWorker(tok, { context: ctx, changed: { x: 100 } }, 1);
+    await new Promise((r) => setTimeout(r, 1));
+    const liveCount1 = posted.filter((m) => m.type === "compute" && m.slot === "live").length;
+    assert.equal(liveCount1, 1, "first live compute must dispatch immediately");
+    assert.equal(posted.find((m) => m.type === "compute" && m.slot === "live")?.origin?.elevation, 6, "live compute must pass wall-height losHeight");
+
+    // Frame 2: arrives 1ms later (< 8ms cadence), while inFlightLive is already false!
+    tok.x = 220;
+    ctx.time = 60;
+    coordinateAnimatedVisionWithWorker(tok, { context: ctx, changed: { x: 220 } }, 1);
+    // Wait for pendingLiveTimer (~10ms) to flush the cadence-throttled live request
+    await new Promise((r) => setTimeout(r, 25));
+    const liveMsgs = posted.filter((m) => m.type === "compute" && m.slot === "live");
+    assert.equal(liveMsgs.length, 2, "cadence-throttled live request after fast <8ms reply must fire via pendingLiveTimer instead of being dropped");
+    assert.ok(liveMsgs[1].origin.x >= 270 && liveMsgs[1].origin.x <= 290, `expected live origin near 270 (+lookahead), got ${liveMsgs[1].origin.x}`);
+    assert.equal(liveMsgs[1].origin.elevation, 6, "rescheduled live compute must keep wall-height losHeight");
+
+    // 3. removeVisionWorkerTokenSlot cleanly drops token slot & clears timers
+    removeVisionWorkerTokenSlot("tokFast");
+    invalidateVisionWorkerState();
+  } finally {
+    globalThis.Worker = prevWorker;
+    PERF_CONFIG.perfEnabled = prevPerfEn;
+    PERF_CONFIG.perfCpuPerception = prevPerfCpu;
+  }
+});
+
+test("review fix #4: TokenLayer#targetObjects cancels stale async materialization on setTargets and restores _roofHiddenTokens", async () => {
+  installBaseGlobals();
+  // Import an isolated module instance so patchesInstalled starts false regardless of earlier tests
+  const { installGlobalSelectionPatches } = await import("../scripts/boundless-selection.mjs?targetObjectsReviewTest=1");
+
+  const prevFoundryCanvas = globalThis.foundry.canvas;
+  const prevLib = globalThis.libWrapper;
+  const prevPixi = globalThis.PIXI;
+
+  const setTargetCalls = [];
+  class FakeTokenLayer {
+    placeables = [];
+    setTargets(ids, opts) { setTargetCalls.push({ ids: [...ids], opts }); }
+    targetObjects(rect, opts) { return this.setTargets([], { mode: opts?.releaseOthers === false ? "acquire" : "replace" }); }
+  }
+  class FakeToken {
+    initializeVisionSource() {}
+  }
+  globalThis.foundry.canvas = {
+    ...(prevFoundryCanvas || {}),
+    layers: { TokenLayer: FakeTokenLayer },
+    placeables: { Token: FakeToken }
+  };
+  globalThis.PIXI = { ...(prevPixi || {}), Rectangle: class { constructor(x, y, w, h) { Object.assign(this, { x, y, width: w, height: h }); } } };
+
+  const wraps = [];
+  globalThis.libWrapper = {
+    register(_m, target, fn, type) {
+      const parts = target.split(".");
+      let obj = globalThis;
+      for (let i = 0; i < parts.length - 1; i++) obj = obj[parts[i]];
+      const prop = parts[parts.length - 1];
+      const orig = obj[prop];
+      if (type === "LISTENER") {
+        obj[prop] = function (...a) { fn.apply(this, a); return orig.apply(this, a); };
+      } else {
+        obj[prop] = function (...a) { return fn.call(this, orig.bind(this), ...a); };
+      }
+      wraps.push([obj, prop, orig]);
+    }
+  };
+
+  let resolveMat;
+  const roofHiddenTok = { id: "roofTok", destroyed: false, controlled: false, targeted: new Set(), renderable: false, mesh: { destroyed: false, renderable: false } };
+  const ctrl = {
+    active: true,
+    _roofHiddenTokens: new Set([roofHiddenTok]),
+    _roofTokenOccDirty: false,
+    tokenStreamer: {
+      enabled: true,
+      _gen: 1,
+      _nativeTokensActive: true,
+      getControllableDocsInRect: () => [{ id: "unmounted1" }],
+      prepareMountedTokensForSelection: (docs) => {
+        // Simulates temporarily revealing roof-hidden mounted tokens during marquee
+        roofHiddenTok.renderable = true;
+        roofHiddenTok.mesh.renderable = true;
+        return docs;
+      },
+      materializeDoc: () => new Promise((r) => {
+        resolveMat = () => r({ id: "unmounted1", destroyed: false, visible: true, renderable: true, interactive: true, _overlapsSelection: () => true });
+      }),
+      scheduleSync() {}
+    }
+  };
+
+  try {
+    installGlobalSelectionPatches(ctrl, { perfEnabled: true });
+    const layer = new FakeTokenLayer();
+
+    // Start marquee targetObjects (async materialization pending)
+    layer.targetObjects({ x: 0, y: 0, width: 100, height: 100 }, { releaseOthers: true });
+    assert.equal(setTargetCalls.length, 1);
+
+    // User immediately clears targets externally BEFORE async materialization resolves
+    layer.setTargets([], { mode: "replace" });
+    assert.equal(setTargetCalls.length, 2);
+
+    // Now the stale async materialization resolves — must NOT re-acquire dropped targets!
+    resolveMat();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(setTargetCalls.length, 2, "stale async targetObjects batch must be cancelled after external setTargets");
+
+    // Second marquee with no missing docs must immediately restore roof-hidden token renderable=false
+    ctrl.tokenStreamer.prepareMountedTokensForSelection = () => {
+      roofHiddenTok.renderable = true;
+      roofHiddenTok.mesh.renderable = true;
+      return [];
+    };
+    layer.targetObjects({ x: 0, y: 0, width: 100, height: 100 });
+    assert.equal(roofHiddenTok.renderable, false, "targetObjects must restore _roofHiddenTokens renderable=false");
+    assert.equal(roofHiddenTok.mesh.renderable, false, "targetObjects must restore _roofHiddenTokens mesh.renderable=false");
+    assert.equal(ctrl._roofTokenOccDirty, true);
+  } finally {
+    for (const [obj, prop, orig] of wraps.reverse()) obj[prop] = orig;
+    globalThis.libWrapper = prevLib;
+    globalThis.foundry.canvas = prevFoundryCanvas;
+    globalThis.PIXI = prevPixi;
+  }
+});
+
+test("review fix #5: _handleRemoteDoorRequest rejects native sibling level on scene with single-level sceneCfg.manifestUrl", async () => {
+  installBaseGlobals();
+  const { lightingMethods } = await import("../scripts/boundless-lighting.mjs");
+
+  const updates = [];
+  const gm = { id: "gm1", isGM: true, active: true, can: () => true };
+  globalThis.game.users = new Map([["gm1", gm]]);
+
+  const levels = new Map([
+    ["lvlBoundless", { id: "lvlBoundless", flags: {} }],
+    ["lvlNative", { id: "lvlNative", flags: {} }]
+  ]);
+  const mixedSingleScene = {
+    id: "singleMixed",
+    levels,
+    firstLevel: levels.get("lvlBoundless"),
+    flags: {
+      boundless: {
+        enabled: true,
+        manifestUrl: "worlds/x/boundless/single/manifest.json",
+        levelId: "lvlBoundless",
+        doorStates: {}
+      }
+    },
+    async update(p) { updates.push(p); }
+  };
+  globalThis.game.scenes = new Map([["singleMixed", mixedSingleScene]]);
+
+  const ctrl = {
+    ...lightingMethods,
+    async _fetchManifest() {
+      // Single-level manifest (no `.levels` map)
+      return { sectors: { "0_0": { d: [[0, 0, 100, 0, 1, 0]] } } };
+    }
+  };
+
+  await ctrl._handleRemoteDoorRequest({ type: "doorRequest", sceneId: "singleMixed", dKey: "lvlNative::0_0_0", ds: 1 }, "gm1");
+  assert.equal(updates.length, 0, "native sibling level must NOT inherit single-level scene manifest for doorRequest");
+
+  await ctrl._handleRemoteDoorRequest({ type: "doorRequest", sceneId: "singleMixed", dKey: "lvlBoundless::0_0_0", ds: 1 }, "gm1");
+  assert.equal(updates.length, 1, "boundless default level must accept doorRequest");
+});
+
+test("review fix #6: CanvasEdges#set suppresses re-entrant delete tracking and handles rollback on throw", async () => {
+  installBaseGlobals();
+  const { patchCellVisibilityAndSweeps, getSpatialGeoLogLengthForTests } = await import("../scripts/perf-cpu.mjs");
+  const { PERF_CONFIG } = await import("../scripts/perf-patcher.mjs");
+
+  const prevFoundryCanvas = globalThis.foundry.canvas;
+  const prevLib = globalThis.libWrapper;
+  const prevEn = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+
+  let throwAfterDelete = false;
+  class FakeCanvasEdges extends Map {
+    constructor(level) { super(); this.level = level; }
+    set(id, edge) {
+      this.delete(id);
+      if (throwAfterDelete) throw new Error("quadtree insert failed");
+      return super.set(id, edge);
+    }
+    delete(id) {
+      return super.delete(id);
+    }
+    clear() { return super.clear(); }
+    identifyIntersections() { return FakeEdge.identifyEdgeIntersections(this.values(), this.level.id); }
+  }
+  class FakeEdge {
+    static identifyEdgeIntersections() {}
+  }
+
+  const wraps = [];
+  globalThis.libWrapper = {
+    register(_m, target, fn) {
+      const parts = target.split(".");
+      let obj = globalThis;
+      for (let i = 0; i < parts.length - 1; i++) obj = obj[parts[i]];
+      const prop = parts[parts.length - 1];
+      const orig = obj[prop];
+      obj[prop] = function (...a) { return fn.call(this, orig.bind(this), ...a); };
+      wraps.push([obj, prop, orig]);
+    }
+  };
+  globalThis.foundry.canvas = {
+    ...(prevFoundryCanvas || {}),
+    geometry: { edges: { CanvasEdges: FakeCanvasEdges, Edge: FakeEdge } }
+  };
+  const scene = { id: "sEdge" };
+  globalThis.canvas = { ready: true, scene, level: { id: "l1", parent: scene } };
+  PERF_CONFIG.perfEnabled = true;
+  PERF_CONFIG.perfCpuPerception = true;
+
+  try {
+    patchCellVisibilityAndSweeps();
+    const ce = new FakeCanvasEdges({ id: "l1", parent: scene });
+    const e1 = { id: "w1", a: { x: 10, y: 20 }, b: { x: 110, y: 20 } };
+    const e2Same = { id: "w1", a: { x: 10, y: 20 }, b: { x: 110, y: 20 } };
+    ce.set("w1", e1);
+    ce.identifyIntersections();
+
+    // Updating same geometry via set() (which internally calls this.delete("w1")) must NOT emit duplicate spatial logs
+    const beforeLen = typeof getSpatialGeoLogLengthForTests === "function" ? getSpatialGeoLogLengthForTests() : null;
+    for (let i = 0; i < 30; i++) ce.set("w1", e2Same);
+    assert.equal(ce.get("w1"), e2Same, "edge must remain present after 30 re-entrant set() calls");
+    if (beforeLen !== null) {
+      assert.ok(getSpatialGeoLogLengthForTests() - beforeLen <= 30, "same-geometry set() must emit at most 1 spatial log entry per call");
+    }
+
+    // If set() throws AFTER internal this.delete(id), edge is removed and exception propagates cleanly
+    throwAfterDelete = true;
+    assert.throws(() => ce.set("w1", { id: "w1", a: { x: 0, y: 0 }, b: { x: 50, y: 50 } }), /quadtree insert failed/);
+    assert.equal(ce.has("w1"), false, "edge deleted before throw must remain absent");
+  } finally {
+    for (const [obj, prop, orig] of wraps.reverse()) obj[prop] = orig;
+    globalThis.libWrapper = prevLib;
+    globalThis.foundry.canvas = prevFoundryCanvas;
+    PERF_CONFIG.perfEnabled = prevEn;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});

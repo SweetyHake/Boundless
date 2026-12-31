@@ -31,10 +31,12 @@ function resolveAbsoluteUrl(src) {
 }
 
 export class TileWorkerPool {
-  constructor({ poolSize, workerFactory } = {}) {
+  constructor({ poolSize, workerFactory, idleTimeoutMs } = {}) {
     const hw = typeof navigator !== "undefined" ? (navigator.hardwareConcurrency || 4) : 4;
     this.poolSize = Math.max(1, Math.min(4, poolSize ?? Math.max(2, Math.floor(hw / 2))));
     this._workerFactory = workerFactory || null;
+    this.idleTimeoutMs = idleTimeoutMs !== undefined ? Math.max(0, Number(idleTimeoutMs) || 0) : (workerFactory ? 0 : 30000);
+    this._idleTimer = null;
     this._workers = [];
     this._workerLoad = [];
     this._respawnCounts = [];
@@ -170,7 +172,34 @@ export class TileWorkerPool {
    * Decode an image URL into an `ImageBitmap` off the main thread.
    * Resolves to `ImageBitmap` or rejects with `{ aborted: true }` / Error.
    */
+  _clearIdleTimer() {
+    if (this._idleTimer != null) {
+      clearTimeout(this._idleTimer);
+      this._idleTimer = null;
+    }
+  }
+
+  _scheduleIdleShutdown() {
+    if (this.idleTimeoutMs <= 0 || this._active.size > 0 || this._queue.length > 0) return;
+    if (!this._initialized || !this._workers.some(Boolean)) return;
+    this._clearIdleTimer();
+    this._idleTimer = setTimeout(() => {
+      this._idleTimer = null;
+      if (this._active.size > 0 || this._queue.length > 0) return;
+      for (const w of this._workers) {
+        if (!w) continue;
+        try { w.onmessage = null; w.onerror = null; w.onmessageerror = null; } catch {}
+        try { w.terminate?.(); } catch {}
+      }
+      this._workers = [];
+      this._workerLoad = [];
+      this._respawnCounts = [];
+      this._initialized = false;
+    }, this.idleTimeoutMs);
+  }
+
   decode(src, { priority = 1, premultiply = true, maxDim = 0 } = {}) {
+    this._clearIdleTimer();
     if (!isWorkerDecodableUrl(src) || !this._ensureWorkers()) {
       return Promise.reject(new Error("worker_unsupported"));
     }
@@ -325,6 +354,7 @@ export class TileWorkerPool {
     for (const id of Array.from(this._active.keys())) {
       if (this._cancelById(id) !== null) total++;
     }
+    this._scheduleIdleShutdown();
     return total;
   }
 
@@ -424,6 +454,9 @@ export class TileWorkerPool {
     }
 
     this._dispatch();
+    if (this._active.size === 0 && this._queue.length === 0) {
+      this._scheduleIdleShutdown();
+    }
   }
 
   _onWorkerError(workerIdx, err) {
@@ -449,6 +482,9 @@ export class TileWorkerPool {
       this._supported = false;
     }
     this._dispatch();
+    if (this._active.size === 0 && this._queue.length === 0) {
+      this._scheduleIdleShutdown();
+    }
   }
 
   getStats() {
@@ -468,7 +504,9 @@ export class TileWorkerPool {
   }
 
   destroy() {
+    this._clearIdleTimer();
     this.cancelAll();
+    this._clearIdleTimer();
     for (const w of this._workers) {
       if (!w) continue;
       try { w.onmessage = null; w.onerror = null; w.onmessageerror = null; } catch {}

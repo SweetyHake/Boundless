@@ -415,6 +415,12 @@ export const pyramidMethods = {
    */
   _buildLevelOpacityMask(layer, e, tex) {
     if (!layer || layer.isUpper || layer.opacityMask || e.z !== 0) return;
+    // Skip building the 512x512 CPU opacity mask (~1.3 MB + getImageData) when there is no lower
+    // non-viewed visible level beneath this layer that could ever query `_isRectOccludedByUpperLevels`.
+    const hasLowerVisibleLayer = Array.isArray(this.visibleLevelLayers) && this.visibleLevelLayers.some(
+      (other) => other && other !== layer && !other.level?.isView && !other.isUpper && isLevelAbove(layer.level, other.level)
+    );
+    if (!hasLowerVisibleLayer) return;
     const src = tex?.baseTexture?.resource?.source;
     if (!src) return;
     try {

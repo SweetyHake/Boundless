@@ -2,7 +2,7 @@ import { PERF_CONFIG } from "./perf-patcher.mjs";
 
 /**
  * Boundless UI & Window Performance Optimizer (Foundry VTT v14+).
- *  - Window drag & resize optimization: disables hit-testing on `.window-content` and hints `will-change: transform`
+ *  - Window drag & resize optimization: disables hit-testing on `.window-content`
  *    during active drag/resize gestures.
  */
 

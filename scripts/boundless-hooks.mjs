@@ -121,9 +121,14 @@ export function installHoverFadeHitTestPatch(controller) {
     function (wrapped, ...args) {
       if (_inHoverFadeHitTest) {
         if (controller?.active && this._boundlessMesh) {
-          if (!this.hoverFade && !this.occlusionMode) return false;
-          if (this._boundlessTile && !this.hoverFade) return false;
           if (controller.isActivelyMoving()) return false;
+          const baseElev = Number.isFinite(canvas?.level?.elevation?.base)
+            ? canvas.level.elevation.base
+            : (Number.isFinite(canvas?.level?.elevation?.bottom) ? canvas.level.elevation.bottom : 0);
+          if ((this.elevation ?? 0) <= baseElev) {
+            if (!this.hoverFade && !this.occlusionMode) return false;
+            if (this._boundlessTile && !this.hoverFade) return false;
+          }
         } else if (PERF_CONFIG.perfEnabled) {
           // On standard scenes, skip synchronous gl.readPixels() alpha-map stall only for non-hoverFade, non-occludable
           // scene background meshes (SORT_LAYERS.SCENE), preserving opaque native tiles that block hoverFade to lower roofs.

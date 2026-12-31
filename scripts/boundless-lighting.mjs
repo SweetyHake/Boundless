@@ -1391,8 +1391,19 @@ export const lightingMethods = {
 
     const lvl = targetScene.levels?.get?.(levelId);
     if (targetScene.levels?.size && !lvl) return;
+    const sceneCfg = targetScene.flags?.[MODULE_ID] || {};
     const lvlCfg = lvl?.flags?.[MODULE_ID] || {};
-    if (lvlCfg.enabled === false) return;
+    const hasLevelBoundless = Boolean(lvlCfg.enabled === true || lvlCfg.manifestUrl);
+    const hasSceneBoundless = Boolean(sceneCfg.enabled === true || sceneCfg.manifestUrl);
+    const defaultLevelId = sceneCfg.levelId
+      || (typeof targetScene.initialLevel === "string" ? targetScene.initialLevel : targetScene.initialLevel?.id)
+      || targetScene.firstLevel?.id
+      || (targetScene.levels?.sorted?.[0]?.id)
+      || null;
+    const lvlEnabled = lvl
+      ? (lvlCfg.enabled !== false && (hasLevelBoundless || hasSceneBoundless))
+      : hasSceneBoundless;
+    if (!lvlEnabled) return;
 
     const sk = `${sx}_${sy}`;
     const kind = isConvertedWall ? "w" : "d";
@@ -1403,17 +1414,27 @@ export const lightingMethods = {
     let doorType = 0;
     let defaultDs = 0;
     if (wallEdit && typeof wallEdit === "object") {
+      if (!hasLevelBoundless && sceneCfg.levelId && sceneCfg.levelId !== levelId) return;
       doorType = Number(wallEdit.door) || 0;
       defaultDs = this._normalizeDoorState(wallEdit.ds, 0);
     } else if (!isConvertedWall) {
-      // Resolve raw door entry from cached/fetched manifest or chunk JSON
+      // Resolve raw door entry matching `_resolveSingleLevelLayer` so a single-level scene manifest never applies to native sibling levels
       let spec = null;
-      const sceneCfg = targetScene.flags?.[MODULE_ID] || {};
-      const url = lvlCfg.manifestUrl || sceneCfg.manifestUrl || null;
-      if (url && typeof this._fetchManifest === "function") {
+      const lvlUrl = lvlCfg.manifestUrl || null;
+      const sceneUrl = sceneCfg.manifestUrl || null;
+      if (lvlUrl && typeof this._fetchManifest === "function") {
         try {
-          const m = await this._fetchManifest(url);
+          const m = await this._fetchManifest(lvlUrl);
           spec = m?.levels?.[levelId] || m || null;
+        } catch {}
+      } else if (sceneUrl && typeof this._fetchManifest === "function") {
+        try {
+          const m = await this._fetchManifest(sceneUrl);
+          if (m?.levels) {
+            spec = m.levels[levelId] || null;
+          } else if (!targetScene.levels?.size || !defaultLevelId || levelId === defaultLevelId) {
+            spec = m || null;
+          }
         } catch {}
       }
       let raw = spec?.sectors?.[sk]?.d?.[idx];

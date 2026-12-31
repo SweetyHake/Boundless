@@ -1244,6 +1244,7 @@ function isBarbrawlActive() {
 let _hpBarsPatched = false;
 function patchDnd5eHpBars() {
   if (_hpBarsPatched || isBarbrawlActive()) return true;
+  if (typeof globalThis.dnd5e?.documents?.Actor5e?.getHPColor !== "function") return false;
   const targetPath = globalThis.dnd5e?.canvas?.Token5e?.prototype?._drawHPBar
     ? "dnd5e.canvas.Token5e.prototype._drawHPBar"
     : (globalThis.CONFIG?.Token?.objectClass?.prototype?._drawHPBar ? "CONFIG.Token.objectClass.prototype._drawHPBar" : null);
@@ -1253,6 +1254,7 @@ function patchDnd5eHpBars() {
     const rawMax = Number(hp?.max) || 0;
     const effMax = Number(hp?.effectiveMax ?? hp?.max) || 0;
     const hasTemp = Boolean(hp && ((Number(hp.temp) || 0) > 0 || (Number(hp.tempmax) || 0) !== 0 || (rawMax > 0 && effMax !== rawMax)));
+    const Actor5e = globalThis.dnd5e?.documents?.Actor5e;
     if (
       !PERF_CONFIG.perfEnabled ||
       !PERF_CONFIG.perfTokenUiBatching ||
@@ -1261,17 +1263,21 @@ function patchDnd5eHpBars() {
       hasTemp ||
       !bar || bar.destroyed ||
       (bar !== this.bars?.bar1 && bar !== this.bars?.bar2) ||
-      !hp || !(effMax > 0)
+      !hp || !(effMax > 0) ||
+      typeof Actor5e?.getHPColor !== "function"
     ) {
       hideBar3SliceSprites(bar);
       return wrapped(number, bar, data, ...rest);
     }
     const val = Math.max(0, Math.min(effMax, Number(hp.value) || 0));
     const pct = val / effMax;
-    const Actor5e = globalThis.dnd5e?.documents?.Actor5e;
-    const rawCol = Actor5e?.getHPColor ? Actor5e.getHPColor(val, effMax) : null;
-    const colorVal = rawCol != null ? (typeof rawCol === "number" ? rawCol : rawCol.valueOf()) : 0x00ff00;
-    if (!drawBatched3SliceBar(this, number, bar, pct, colorVal)) {
+    const rawCol = Actor5e.getHPColor(val, effMax);
+    if (rawCol == null) {
+      hideBar3SliceSprites(bar);
+      return wrapped(number, bar, data, ...rest);
+    }
+    const colorVal = typeof rawCol === "number" ? rawCol : rawCol.valueOf();
+    if (!Number.isFinite(colorVal) || !drawBatched3SliceBar(this, number, bar, pct, colorVal)) {
       hideBar3SliceSprites(bar);
       return wrapped(number, bar, data, ...rest);
     }
@@ -1566,7 +1572,8 @@ export function applyLightingRenderScale(force = false) {
   const darkCount = effects.darkness?.children?.length ?? 0;
   const tokCount = globalThis.canvas?.tokens?.placeables?.length ?? 0;
   const stageFilterCount = globalThis.canvas?.stage?.filters?.length ?? 0;
-  const fastSig = `${globalThis.canvas?.scene?.id ?? ""}|${mode}|${perfMode}|${rendererRes}|${aaMode}|${illumUid}|${visUid}|${darkCount}|${tokCount}|${stageFilterCount}`;
+  const boundlessActive = Boolean(globalThis.Boundless?.active);
+  const fastSig = `${globalThis.canvas?.scene?.id ?? ""}|${mode}|${perfMode}|${rendererRes}|${aaMode}|${illumUid}|${visUid}|${darkCount}|${tokCount}|${stageFilterCount}|${boundlessActive ? 1 : 0}`;
   if (!force && effects === _lastLightingScaleEffects && fastSig === _lastLightingScaleFastSig) return;
   _lastLightingScaleEffects = effects;
   _lastLightingScaleFastSig = fastSig;
@@ -1577,14 +1584,23 @@ export function applyLightingRenderScale(force = false) {
   const applyOne = (layer, mult, maxRes = 0) => {
     const filter = layer?.filter;
     if (!filter || filter.destroyed) return;
-    if (globalThis.Boundless?._patchedFilters?.has?.(filter)) return;
+    if (globalThis.Boundless?._patchedFilters?.has?.(filter)) {
+      if (!PERF_CONFIG.perfEnabled) return;
+      globalThis.Boundless._uncapFilterResolution?.(filter);
+    }
     try {
-      const needsHiDpiCap = maxRes > 0 && rendererRes > maxRes;
+      const boundlessCap = (mode !== "full" && Number(filter._blBoundlessMaxRes) > 0)
+        ? Number(filter._blBoundlessMaxRes)
+        : 0;
+      const effectiveMaxRes = boundlessCap > 0
+        ? (maxRes > 0 ? Math.min(maxRes, boundlessCap) : boundlessCap)
+        : maxRes;
+      const needsHiDpiCap = effectiveMaxRes > 0 && rendererRes > effectiveMaxRes;
       if (mult >= 0.999 && !needsHiDpiCap) {
         restoreFilterResolution(filter);
         return;
       }
-      const sig = `${mult}:${maxRes}`;
+      const sig = `${mult}:${effectiveMaxRes}:${boundlessCap}`;
       if (filter._blResSig === sig && _origFilterResDescs.has(filter)) return;
       if (!_origFilterResDescs.has(filter)) {
         const hadOwn = Object.prototype.hasOwnProperty.call(filter, "resolution");
@@ -1599,8 +1615,9 @@ export function applyLightingRenderScale(force = false) {
           const base = (rt && !rt.destroyed && rt.baseTexture)
             ? rt.resolution
             : (globalThis.canvas?.app?.renderer?.resolution || 1);
-          const scaled = base * mult;
-          const effective = maxRes > 0 ? Math.min(scaled, maxRes) : scaled;
+          const effBase = boundlessCap > 0 ? Math.min(base, boundlessCap) : base;
+          const scaled = effBase * mult;
+          const effective = effectiveMaxRes > 0 ? Math.min(scaled, effectiveMaxRes) : scaled;
           return Math.max(0.25, Math.round(effective * 1000) / 1000);
         },
         set() {}

@@ -110,6 +110,44 @@ export function collectDnd5eAndTidySheetTargets(root = globalThis) {
   return selectRootSheetTargets(candidates);
 }
 
+export function collectSystemSheetTargets(root = globalThis) {
+  const candidates = [...collectDnd5eAndTidySheetTargets(root)];
+  const AppV2 = root?.foundry?.applications?.api?.ApplicationV2;
+  const requireAppV2 = typeof AppV2 === "function";
+  const coreBases = new Set([
+    AppV2,
+    root?.foundry?.applications?.api?.DocumentSheetV2,
+    root?.foundry?.applications?.sheets?.ActorSheetV2,
+    root?.foundry?.applications?.sheets?.ItemSheetV2,
+    root?.foundry?.appv1?.api?.Application,
+    root?.foundry?.appv1?.api?.FormApplication,
+    root?.foundry?.appv1?.sheets?.ActorSheet,
+    root?.foundry?.appv1?.sheets?.ItemSheet,
+    root?.Application,
+    root?.FormApplication,
+    root?.ActorSheet,
+    root?.ItemSheet
+  ].filter((c) => typeof c === "function"));
+
+  for (const [docName, cfg] of [["Actor", root?.CONFIG?.Actor], ["Item", root?.CONFIG?.Item]]) {
+    const sheetClasses = cfg?.sheetClasses;
+    if (!sheetClasses || typeof sheetClasses !== "object") continue;
+    for (const [typeKey, typeMap] of Object.entries(sheetClasses)) {
+      if (!typeMap || typeof typeMap !== "object") continue;
+      for (const [sheetId, entry] of Object.entries(typeMap)) {
+        const cls = entry?.cls;
+        if (typeof cls !== "function" || coreBases.has(cls)) continue;
+        // Skip AppV1 sheets whose synchronous `render(force, options)` contract is incompatible with AppV2 render merging
+        if (requireAppV2 && !(cls.prototype instanceof AppV2)) continue;
+        const path = `CONFIG.${docName}.sheetClasses[${JSON.stringify(typeKey)}][${JSON.stringify(sheetId)}].cls`;
+        candidates.push({ path, cls });
+      }
+    }
+  }
+
+  return selectRootSheetTargets(candidates);
+}
+
 export function collectMultiplayerUiWidgetTargets(root = globalThis) {
   const candidates = [];
   const uiCfg = root?.CONFIG?.ui;
@@ -182,10 +220,16 @@ export function createSheetRenderMerger({
 
     const mergedOpt = (() => {
       if (pending.count === 1) return pending.args;
+      if (pending.createItem) {
+        const opt = { renderContext: "createItem" };
+        if (pending.renamedName !== undefined) opt.renderData = { name: pending.renamedName };
+        if (pending.soft) opt.tidy = { soft: true };
+        return [opt, {}];
+      }
       if (pending.combatTurn) {
         return [{ renderContext: "updateCombat", renderData: pending.combatTurn, ...(pending.soft ? { tidy: { soft: true } } : {}) }, {}];
       }
-      const opt = { renderContext: pending.createItem ? "createItem" : MERGED_CONTEXT };
+      const opt = { renderContext: MERGED_CONTEXT };
       if (pending.renamedName !== undefined) opt.renderData = { name: pending.renamedName };
       if (pending.soft) opt.tidy = { soft: true };
       return [opt, {}];
@@ -318,12 +362,14 @@ export function createSheetRenderMerger({
       if (!state.pending) touched.delete(sheet);
       if (sheet.rendered) {
         try {
-          if (semantic?.combatTurn) {
-            sheet.render({ renderContext: "updateCombat", renderData: semantic.combatTurn });
-          } else if (semantic?.renamedName !== undefined || semantic?.createItem) {
-            const opt = { renderContext: semantic.createItem ? "createItem" : MERGED_CONTEXT };
+          if (semantic?.createItem) {
+            const opt = { renderContext: "createItem" };
             if (semantic.renamedName !== undefined) opt.renderData = { name: semantic.renamedName };
             sheet.render(opt);
+          } else if (semantic?.combatTurn) {
+            sheet.render({ renderContext: "updateCombat", renderData: semantic.combatTurn });
+          } else if (semantic?.renamedName !== undefined) {
+            sheet.render({ renderContext: MERGED_CONTEXT, renderData: { name: semantic.renamedName } });
           } else {
             sheet.render();
           }
@@ -333,6 +379,10 @@ export function createSheetRenderMerger({
       return false;
     },
 
+    getTouchedSheets() {
+      return new Set(touched);
+    },
+
     settleAll() {
       for (const sheet of Array.from(touched)) {
         const state = states.get(sheet);
@@ -340,6 +390,7 @@ export function createSheetRenderMerger({
         if (state) {
           state.pending = null;
           state.dirty = false;
+          state.deferredSemantic = null;
         }
         if (!sheet.rendered) {
           pending?.resolve(sheet);
@@ -1583,7 +1634,7 @@ export function createLazyHiddenTabsController({
       return Boolean(dirtyBySheet.get(sheet)?.has(tab));
     },
 
-    flushAll() {
+    flushAll(skipRenderSheets = null) {
       for (const sheet of Array.from(activeSheets)) {
         const dirty = dirtyBySheet.get(sheet);
         restoreAllTabHides(sheet);
@@ -1596,6 +1647,7 @@ export function createLazyHiddenTabsController({
           const sec = sheet.element?.querySelector?.(`[data-application-part="${tabId}"]`);
           if (sec) restoreStaleSectionInputs(sec);
         }
+        if (skipRenderSheets?.has?.(sheet)) continue;
         try {
           sheet.render({ parts: Array.from(dirty) });
         } catch {}
@@ -2238,7 +2290,7 @@ export function _resetItemListControlsPatchForTests() {
 
 function patchDiscoveredSheetClasses() {
   const targets = [
-    ...collectDnd5eAndTidySheetTargets(globalThis).map(t => ({ ...t, merger: _merger, prefix: "sheets" })),
+    ...collectSystemSheetTargets(globalThis).map(t => ({ ...t, merger: _merger, prefix: "sheets" })),
     ...collectMultiplayerUiWidgetTargets(globalThis).map(t => ({ ...t, merger: _widgetMerger, prefix: "widgets" }))
   ];
   let patched = 0;
@@ -2292,7 +2344,8 @@ function patchDiscoveredSheetClasses() {
 
 export function refreshSheetPerfSettings() {
   if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfSheetRenderMerge) {
-    _lazyHiddenTabs.flushAll();
+    const fullPending = _merger.getTouchedSheets();
+    _lazyHiddenTabs.flushAll(fullPending);
     _merger.settleAll();
     _widgetMerger.settleAll();
     _sheetReleaser.clearAll();

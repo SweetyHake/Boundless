@@ -1,4 +1,5 @@
 import { extractLightStyle } from "./light-batch.mjs";
+import { notifyShowstopperSurfacesInvalidated } from "./module-compat.mjs";
 import { MODULE_ID, getLevelBaseElevation } from "./utils.mjs";
 
 export const editsMethods = {
@@ -398,6 +399,8 @@ export const editsMethods = {
     this.updatePyramid();
     this.layerEditors.syncTiles(true);
     this._occlusionDirty = true;
+    this._roofTokenOccDirty = true;
+    notifyShowstopperSurfacesInvalidated(this);
     this._markDepthDirty({ syncElev: true });
   },
 

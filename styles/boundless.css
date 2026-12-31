@@ -35,11 +35,6 @@ body.boundless-ui-perf .dnd5e2.sheet.actor .items-list:not(.gv-grid):not(.gv-inv
 }
 
 /* Lightweight window drag and resize */
-.boundless-dragging,
-.boundless-resizing {
-  will-change: transform;
-}
-
 .boundless-dragging .window-content,
 .boundless-resizing .window-content {
   pointer-events: none;

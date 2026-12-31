@@ -1,4 +1,4 @@
-import { MODULE_ID, hasTokenPermissionLazy } from "./utils.mjs";
+import { MODULE_ID, hasTokenPermissionLazy, hasPlayerOwnerLazy } from "./utils.mjs";
 import {
   PERF_CONFIG,
   perfStats,
@@ -283,8 +283,8 @@ export function applyIncrementalEdgeIntersections(edgesIterable, levelId, added,
   const allLen = allEdges.length;
   for (let i = 0; i < addedArr.length; i++) {
     const e1 = addedArr[i];
-    const x0 = e1.nw ? e1.nw.x : Math.min(e1.a.x, e1.b.x);
-    const x1 = e1.se ? e1.se.x : Math.max(e1.a.x, e1.b.x);
+    const x0 = e1.a.x < e1.b.x ? e1.a.x : e1.b.x;
+    const x1 = e1.a.x < e1.b.x ? e1.b.x : e1.a.x;
     const y0 = e1.a.y < e1.b.y ? e1.a.y : e1.b.y;
     const y1 = e1.a.y < e1.b.y ? e1.b.y : e1.a.y;
     for (let j = 0; j < allLen; j++) {
@@ -292,8 +292,8 @@ export function applyIncrementalEdgeIntersections(edgesIterable, levelId, added,
       if (!other || other === e1 || !other.a || !other.b) continue;
       const otherIdx = addedIdx.get(other);
       if (otherIdx !== undefined && otherIdx <= i) continue;
-      const ox0 = other.nw ? other.nw.x : Math.min(other.a.x, other.b.x);
-      const ox1 = other.se ? other.se.x : Math.max(other.a.x, other.b.x);
+      const ox0 = other.a.x < other.b.x ? other.a.x : other.b.x;
+      const ox1 = other.a.x < other.b.x ? other.b.x : other.a.x;
       if (ox0 > x1 || ox1 < x0) continue;
       const oy0 = other.a.y < other.b.y ? other.a.y : other.b.y;
       const oy1 = other.a.y < other.b.y ? other.b.y : other.a.y;
@@ -2275,19 +2275,23 @@ export function applyDedupedTokenStateFlags(layer, flags) {
     }
 
     // Read cached `t.visible` instead of invoking `t.isVisible` (which mutates `t.detectionFilter = null`
-    // and breaks vision-5e imprecise detection / silhouette filters).
+    // and breaks vision-5e imprecise detection / silhouette filters), and avoid touching `t.actor` / `doc.hasPlayerOwner`
+    // / `t.isOwner` on lazy ActorDelta tokens so pressing Alt never materializes unlinked synthetic actors.
     const vis = Boolean(t.visible);
     const det = t.detectionFilter ?? t._detectionFilter ?? null;
     const detLvl = t._detectionLevel ?? null;
     const meshVis = Boolean(t.mesh.visible);
+    const meshAlpha = t.mesh.alpha ?? 1;
+    const zIndex = t.zIndex ?? 0;
     const hidden = Boolean(doc?.hidden);
     const isSecret = Boolean(doc?.isSecret);
-    const hasActor = Boolean(t.actor);
+    const isLazy = Boolean(doc?.isLazyDelta);
+    const hasActor = isLazy ? Boolean(doc.baseActor) : Boolean(t.actor);
     const disp = doc?.disposition ?? 0;
     const alpha = doc?.alpha ?? 1;
     const alphaObj = t.alpha ?? 1;
     const locked = Boolean(doc?.locked);
-    const hasPlayerOwner = Boolean(doc?.hasPlayerOwner);
+    const hasPlayerOwner = isLazy ? hasPlayerOwnerLazy(doc) : Boolean(doc?.hasPlayerOwner);
     const dispName = doc?.displayName ?? 0;
     const dispBars = doc?.displayBars ?? 0;
     const level = doc?.level ?? "";
@@ -2295,7 +2299,9 @@ export function applyDedupedTokenStateFlags(layer, flags) {
     const sort = doc?.sort ?? 0;
     const interactable = Boolean(t.isInteractable);
     const rulerVis = Boolean(t.ruler?.isVisible);
-    const isOwner = Boolean(t.isOwner);
+    const isOwner = isLazy
+      ? Boolean(globalThis.game?.user?.isGM || hasTokenPermissionLazy(doc, globalThis.game?.user, "OWNER"))
+      : Boolean(t.isOwner);
 
     const prev = _tokenStateSnap.get(t);
     if (
@@ -2304,6 +2310,8 @@ export function applyDedupedTokenStateFlags(layer, flags) {
       prev.det === det &&
       prev.detLvl === detLvl &&
       prev.meshVis === meshVis &&
+      prev.meshAlpha === meshAlpha &&
+      prev.zIndex === zIndex &&
       prev.hidden === hidden &&
       prev.isSecret === isSecret &&
       prev.hasActor === hasActor &&
@@ -2332,6 +2340,8 @@ export function applyDedupedTokenStateFlags(layer, flags) {
       prev.det = det;
       prev.detLvl = detLvl;
       prev.meshVis = meshVis;
+      prev.meshAlpha = meshAlpha;
+      prev.zIndex = zIndex;
       prev.hidden = hidden;
       prev.isSecret = isSecret;
       prev.hasActor = hasActor;
@@ -2352,26 +2362,8 @@ export function applyDedupedTokenStateFlags(layer, flags) {
       prev.highlight = highlight;
     } else {
       _tokenStateSnap.set(t, {
-        vis, det, detLvl, meshVis, hidden, isSecret, hasActor, disp, alpha, alphaObj, locked, hasPlayerOwner, dispName, dispBars, level, canvasLevelId, sort, interactable, rulerVis, isOwner, layerActive, highlight
+        vis, det, detLvl, meshVis, meshAlpha, zIndex, hidden, isSecret, hasActor, disp, alpha, alphaObj, locked, hasPlayerOwner, dispName, dispBars, level, canvasLevelId, sort, interactable, rulerVis, isOwner, layerActive, highlight
       });
-    }
-
-    // On dense scenes (>= 24 tokens), defer far off-screen refreshState broadcasts into the chunked queue
-    // so the very first token selection never spikes 120+ off-screen Token._applyRenderFlags in a single frame.
-    if (offscreenVp && !t.vision?.active) {
-      const tx = Number(t.x ?? doc?.x ?? 0);
-      const ty = Number(t.y ?? doc?.y ?? 0);
-      const tw = Number(t.w ?? t.bounds?.width ?? 100) || 100;
-      const th = Number(t.h ?? t.bounds?.height ?? 100) || 100;
-      const pad = Math.max(tw, th);
-      if (tx + tw + pad < offscreenVp.minX || tx - pad > offscreenVp.maxX || ty + th + pad < offscreenVp.minY || ty - pad > offscreenVp.maxY) {
-        const saved = _deferredOffscreenVisTokens.get(t) || {};
-        saved.refreshState = true;
-        _deferredOffscreenVisTokens.set(t, saved);
-        deferredOffscreen++;
-        skipped++;
-        continue;
-      }
     }
 
     t.renderFlags.set(flags);
@@ -2762,6 +2754,11 @@ export function patchCellVisibilityAndSweeps() {
 
   // Track direct runtime mutations to `CanvasEdges` (e.g. doors opening/closing, Showstopper animations)
   // so the off-thread vision worker, light/visibility caches, and incremental intersection updates stay in sync.
+  // Foundry v14 `CanvasEdges#set(id, edge)` internally calls `this.delete(id)` first; suppress our duplicate
+  // delete hook for that exact re-entrant `(this, id)` so each `set` emits a single dynamic mutation and at most
+  // 1-2 spatial log entries instead of 3.
+  let _inCanvasEdgesSetTarget = null;
+  let _inCanvasEdgesSetId = undefined;
   const ceProto = globalThis.foundry?.canvas?.geometry?.edges?.CanvasEdges?.prototype;
   const EdgeCls = globalThis.foundry?.canvas?.geometry?.edges?.Edge;
   if (typeof ceProto?.set === "function") {
@@ -2770,34 +2767,76 @@ export function patchCellVisibilityAndSweeps() {
       const sizeBefore = typeof this?.size === "number" ? this.size : 0;
       const stBefore = _edgeIncState.get(this);
       const expectedBefore = stBefore ? stBefore.expectedSize : 0;
-      const res = wrapped(id, edge);
-      const st = _edgeIncState.get(this);
-      if (st && st.initialized && !st.fullRebuild) {
-        if (st === stBefore && typeof this?.size === "number") {
-          st.expectedSize = expectedBefore + (this.size - sizeBefore);
-        }
-        if (prevEdge) {
-          st.removed.add(prevEdge);
-          st.added.delete(prevEdge);
-        }
-        if (edge) st.added.add(edge);
-        if ((st.added.size + st.removed.size) > EDGE_INC_MAX_DIRTY) {
-          st.fullRebuild = true;
-          st.added.clear();
-          st.removed.clear();
-        }
-      }
-      if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && globalThis.canvas?.ready && this.level?.parent === globalThis.canvas.scene) {
-        const skipSpatialLog = _suppressEdgeSpatialLogDepth > 0;
-        if (!skipSpatialLog && prevEdge) {
-          const prevSnap = stBefore?.coords?.get?.(prevEdge);
-          if (prevSnap) {
-            recordSpatialGeometryMutation(prevSnap.ax, prevSnap.ay, prevSnap.bx, prevSnap.by);
-          } else if (prevEdge.a && prevEdge.b) {
-            recordSpatialGeometryMutation(prevEdge.a.x, prevEdge.a.y, prevEdge.b.x, prevEdge.b.y);
+      const outerTarget = _inCanvasEdgesSetTarget;
+      const outerId = _inCanvasEdgesSetId;
+      _inCanvasEdgesSetTarget = this;
+      _inCanvasEdgesSetId = id;
+      let res;
+      let threw = false;
+      try {
+        res = wrapped(id, edge);
+      } catch (err) {
+        threw = true;
+        // If inner `this.delete(id)` already removed `prevEdge` before `set` threw, still record the deletion.
+        if (prevEdge && (typeof this?.has !== "function" || !this.has(id))) {
+          const stErr = _edgeIncState.get(this);
+          if (stErr && stErr.initialized && !stErr.fullRebuild) {
+            if (stErr === stBefore && typeof this?.size === "number") {
+              stErr.expectedSize = Math.max(0, expectedBefore + (this.size - sizeBefore));
+            }
+            stErr.added.delete(prevEdge);
+            stErr.removed.add(prevEdge);
+            if ((stErr.added.size + stErr.removed.size) > EDGE_INC_MAX_DIRTY) {
+              stErr.fullRebuild = true;
+              stErr.added.clear();
+              stErr.removed.clear();
+            }
+          }
+          if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && globalThis.canvas?.ready && this.level?.parent === globalThis.canvas.scene) {
+            notifyDynamicEdgeMutation(performance.now(), prevEdge, { skipSpatialLog: _suppressEdgeSpatialLogDepth > 0 });
           }
         }
-        notifyDynamicEdgeMutation(performance.now(), edge, { skipSpatialLog });
+        throw err;
+      } finally {
+        _inCanvasEdgesSetTarget = outerTarget;
+        _inCanvasEdgesSetId = outerId;
+      }
+      if (!threw) {
+        const st = _edgeIncState.get(this);
+        if (st && st.initialized && !st.fullRebuild) {
+          if (st === stBefore && typeof this?.size === "number") {
+            st.expectedSize = expectedBefore + (this.size - sizeBefore);
+          }
+          if (prevEdge) {
+            st.removed.add(prevEdge);
+            st.added.delete(prevEdge);
+          }
+          if (edge) st.added.add(edge);
+          if ((st.added.size + st.removed.size) > EDGE_INC_MAX_DIRTY) {
+            st.fullRebuild = true;
+            st.added.clear();
+            st.removed.clear();
+          }
+        }
+        if (PERF_CONFIG.perfEnabled && PERF_CONFIG.perfCpuPerception && globalThis.canvas?.ready && this.level?.parent === globalThis.canvas.scene) {
+          const skipSpatialLog = _suppressEdgeSpatialLogDepth > 0;
+          if (!skipSpatialLog && prevEdge) {
+            const prevSnap = stBefore?.coords?.get?.(prevEdge);
+            const px1 = prevSnap ? prevSnap.ax : prevEdge.a?.x;
+            const py1 = prevSnap ? prevSnap.ay : prevEdge.a?.y;
+            const px2 = prevSnap ? prevSnap.bx : prevEdge.b?.x;
+            const py2 = prevSnap ? prevSnap.by : prevEdge.b?.y;
+            const sameGeom = Boolean(
+              edge?.a && edge?.b &&
+              px1 === edge.a.x && py1 === edge.a.y &&
+              px2 === edge.b.x && py2 === edge.b.y
+            );
+            if (!sameGeom && Number.isFinite(px1) && Number.isFinite(py1) && Number.isFinite(px2) && Number.isFinite(py2)) {
+              recordSpatialGeometryMutation(px1, py1, px2, py2);
+            }
+          }
+          notifyDynamicEdgeMutation(performance.now(), edge, { skipSpatialLog });
+        }
       }
       return res;
     }, { key: "cpu:trackCanvasEdgesSet", type: "WRAPPER", perfMode: "FAST" });
@@ -2805,6 +2844,9 @@ export function patchCellVisibilityAndSweeps() {
 
   if (typeof ceProto?.delete === "function") {
     wrapPathMethod("foundry.canvas.geometry.edges.CanvasEdges.prototype.delete", function (wrapped, id) {
+      if (this === _inCanvasEdgesSetTarget && id === _inCanvasEdgesSetId) {
+        return wrapped(id);
+      }
       const prevEdge = typeof this?.get === "function" ? this.get(id) : null;
       const sizeBefore = typeof this?.size === "number" ? this.size : 0;
       const stBefore = _edgeIncState.get(this);
@@ -4281,6 +4323,26 @@ const SCOPED_SCENE_CREATE_DELETE_COLLECTIONS = new Set([
 /** @type {WeakMap<object, { collection: string, ids: string[] | null, ts: number }>} */
 const _pendingScopedSceneResets = new WeakMap();
 
+function hasTokenAttachedRegion(scene, batch) {
+  if (!scene?.regions?.size || !batch?.length) return false;
+  const batchIds = new Set();
+  for (let i = 0; i < batch.length; i++) {
+    const item = batch[i];
+    const id = typeof item === "string" ? item : item?._id;
+    if (typeof id === "string" && id) batchIds.add(id);
+  }
+  if (batchIds.size === 0) return true;
+  for (const reg of scene.regions) {
+    const srcTok = reg?._source?.attachment?.token;
+    const liveTok = reg?.attachment?.token;
+    const liveTokId = typeof liveTok === "string" ? liveTok : liveTok?.id;
+    if ((srcTok && batchIds.has(srcTok)) || (liveTokId && batchIds.has(liveTokId))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function runScopedSceneReset(scene, wrapped) {
   const entry = scene ? _pendingScopedSceneResets.get(scene) : null;
   if (!entry) return wrapped();
@@ -4295,6 +4357,12 @@ export function runScopedSceneReset(scene, wrapped) {
   }
   const coll = scene[entry.collection];
   if (!coll || typeof coll.get !== "function") return wrapped();
+  const baseSceneProto = globalThis.foundry?.documents?.Scene?.prototype;
+  const hasCustomBaseData = typeof scene.prepareBaseData === "function"
+    && (!baseSceneProto || scene.prepareBaseData !== baseSceneProto.prepareBaseData);
+  const hasCustomDerivedData = typeof scene.prepareDerivedData === "function"
+    && (!baseSceneProto || scene.prepareDerivedData !== baseSceneProto.prepareDerivedData);
+  if (hasCustomBaseData) scene.prepareBaseData();
   if (entry.collection === "tokens" && "_availableLevels" in scene) {
     scene._availableLevels = null;
   }
@@ -4313,6 +4381,7 @@ export function runScopedSceneReset(scene, wrapped) {
       }
     }
   }
+  if (hasCustomDerivedData) scene.prepareDerivedData();
   perfStats.sceneResetsScoped++;
 }
 
@@ -4331,7 +4400,8 @@ export function patchSceneScopedReset() {
           _pendingScopedSceneResets.delete(this);
         } else if (event === "preUpdate" && SCOPED_SCENE_RESET_COLLECTIONS.has(collection)) {
           const updates = Array.isArray(args?.[0]) ? args[0] : null;
-          if (updates?.length && updates.length <= 24) {
+          const attachedRegion = collection === "tokens" && hasTokenAttachedRegion(this, updates);
+          if (!attachedRegion && updates?.length && updates.length <= 24) {
             const ids = [];
             for (let i = 0; i < updates.length; i++) {
               const id = updates[i]?._id;
@@ -4348,28 +4418,7 @@ export function patchSceneScopedReset() {
         } else if ((event === "preCreate" || event === "preDelete") && SCOPED_SCENE_CREATE_DELETE_COLLECTIONS.has(collection)) {
           const batch = Array.isArray(args?.[0]) ? args[0] : null;
           // If creating/deleting tokens referenced by a token-attached Region, let vanilla Scene#reset() re-bind RegionDocument.attachment.token
-          let hasAttachedRegion = false;
-          if (collection === "tokens" && this.regions?.size && batch?.length) {
-            const batchIds = new Set();
-            for (let i = 0; i < batch.length; i++) {
-              const item = batch[i];
-              const id = typeof item === "string" ? item : item?._id;
-              if (typeof id === "string" && id) batchIds.add(id);
-            }
-            if (batchIds.size === 0) {
-              hasAttachedRegion = true;
-            } else {
-              for (const reg of this.regions) {
-                const srcTok = reg?._source?.attachment?.token;
-                const liveTok = reg?.attachment?.token;
-                const liveTokId = typeof liveTok === "string" ? liveTok : liveTok?.id;
-                if ((srcTok && batchIds.has(srcTok)) || (liveTokId && batchIds.has(liveTokId))) {
-                  hasAttachedRegion = true;
-                  break;
-                }
-              }
-            }
-          }
+          const hasAttachedRegion = collection === "tokens" && hasTokenAttachedRegion(this, batch);
           if (!hasAttachedRegion && batch?.length && batch.length <= 24) {
             const entry = { collection, ids: null, ts: performance.now() };
             _pendingScopedSceneResets.set(this, entry);

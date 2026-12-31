@@ -384,6 +384,121 @@ export function installGlobalSelectionPatches(controller, PERF_CONFIG) {
     );
   }
 
+  // 1b. Marquee `targetObjects`: support impostors & unmounted TokenDocuments when drag-targeting at macro zoom
+  let targetMarqueeSeq = 0;
+  let inBoundlessAsyncTarget = false;
+  if (typeof TokenLayerCls.prototype.setTargets === "function") {
+    registerWrapper(
+      "foundry.canvas.layers.TokenLayer.prototype.setTargets",
+      function () {
+        if (!inBoundlessAsyncTarget) targetMarqueeSeq++;
+      },
+      { key: "selection:setTargetsSeq", type: "LISTENER" }
+    );
+  }
+  if (typeof TokenLayerCls.prototype.targetObjects === "function") {
+    registerWrapper(
+      "foundry.canvas.layers.TokenLayer.prototype.targetObjects",
+      function (wrapped, ...args) {
+        const streamer = controller?.tokenStreamer;
+        if (!controller?.active || !streamer?.enabled) return wrapped(...args);
+        const callArgs = args.slice();
+        const rect = callArgs[0];
+        let missing = null;
+        let normRect = null;
+        if (
+          rect &&
+          Number.isFinite(rect.x) &&
+          Number.isFinite(rect.y) &&
+          Number.isFinite(rect.width) &&
+          Number.isFinite(rect.height) &&
+          rect.width !== 0 &&
+          rect.height !== 0
+        ) {
+          normRect = (rect.width < 0 || rect.height < 0)
+            ? {
+                ...rect,
+                x: rect.width < 0 ? rect.x + rect.width : rect.x,
+                y: rect.height < 0 ? rect.y + rect.height : rect.y,
+                width: Math.abs(rect.width),
+                height: Math.abs(rect.height)
+              }
+            : rect;
+          callArgs[0] = normRect;
+          const docs = streamer.getControllableDocsInRect(normRect, { minPermission: null });
+          if (docs.length > 0) {
+            const m = streamer.prepareMountedTokensForSelection(docs);
+            if (m.length > 0) missing = m;
+          }
+        }
+        const mySeq = ++targetMarqueeSeq;
+        inBoundlessAsyncTarget = true;
+        let res;
+        try {
+          res = wrapped(...callArgs);
+        } finally {
+          inBoundlessAsyncTarget = false;
+        }
+        const restoreRoofHidden = () => {
+          if (!controller._roofHiddenTokens?.size) return;
+          let restoredRoof = false;
+          for (const tok of controller._roofHiddenTokens) {
+            if (tok && !tok.destroyed && !tok.controlled && !(tok.targeted?.size > 0) && tok.renderable) {
+              tok.renderable = false;
+              if (tok.mesh && !tok.mesh.destroyed) tok.mesh.renderable = false;
+              restoredRoof = true;
+            }
+          }
+          if (restoredRoof) controller._roofTokenOccDirty = true;
+        };
+        if (missing?.length && normRect) {
+          const gen = streamer._gen;
+          const batch = missing.slice(0, MAX_MARQUEE_MATERIALIZE);
+          const selRect = typeof PIXI?.Rectangle === "function"
+            ? new PIXI.Rectangle(normRect.x, normRect.y, normRect.width, normRect.height)
+            : normRect;
+          Promise.all(batch.map((doc) => Promise.resolve(streamer.materializeDoc?.(doc)).catch(() => null))).then((tokens) => {
+            if (!controller.active || !streamer.enabled || streamer._gen !== gen || targetMarqueeSeq !== mySeq) return;
+            const acquireIds = [];
+            for (let i = 0; i < tokens.length; i++) {
+              const tok = tokens[i];
+              if (!tok || tok.destroyed || !tok.visible || !tok.renderable || !tok.interactive) continue;
+              if (typeof tok._overlapsSelection === "function" && !tok._overlapsSelection(selRect)) continue;
+              if (tok.id) acquireIds.push(tok.id);
+            }
+            if (acquireIds.length > 0 && typeof this.setTargets === "function") {
+              inBoundlessAsyncTarget = true;
+              try {
+                this.setTargets(acquireIds, { mode: "acquire" });
+              } finally {
+                inBoundlessAsyncTarget = false;
+              }
+            }
+            if (!streamer._nativeTokensActive) {
+              queueMicrotask(() => {
+                if (controller.active && streamer.enabled && !streamer._nativeTokensActive) {
+                  streamer.scheduleSync(null, true);
+                }
+              });
+            } else {
+              restoreRoofHidden();
+            }
+          }).catch(() => {});
+        } else if (!streamer._nativeTokensActive) {
+          queueMicrotask(() => {
+            if (controller.active && streamer.enabled && !streamer._nativeTokensActive) {
+              streamer.scheduleSync(null, true);
+            }
+          });
+        } else {
+          restoreRoofHidden();
+        }
+        return res;
+      },
+      { key: "selection:targetObjects", type: "WRAPPER" }
+    );
+  }
+
   // 2. `releaseAll`: cancel pending async selection and smoothly hand macro-zoom tokens back to Impostors
   wrapBulkMethod("releaseAll", {
     before() {
