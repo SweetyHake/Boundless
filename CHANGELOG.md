@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.2
+
+- Eliminate combat and deferred stat-tracker freezes on unlinked and linked actors in `perf-cpu.mjs`: allow `ForcedReplacement` operators wrapping plain data (while still rejecting `ForcedDeletion`) for `flags.showstopper.statTracker`, allow `bloodied` and `system.favorites` in safe resource updates, and extend `isSafeNoItemImpactEffectData` for `concentrating`, `midi-qol.conditionRules`, DAE boilerplate (`stackable`, `showIcon`, `autoCreated`), movement / `dnd5e.advantage` / roll-mode / save-fail / `flags.midi-qol.(grants|advantage|disadvantage).*`, and flat `system.attributes.ac.bonus` changes
+- Add safe local `Item` update fast-path (`system.uses.spent`, `system.quantity` with parent container chain invalidation, `flags.dnd5e.last.*`, `flags.showstopper.statTracker.*`, `flags.sgeh-2024-ru.lastAttackMode`) that re-initializes and prepares only the modified item(s) instead of rebuilding all actor items
+- Add batched `computeBatch` sight and dynamic token-light sweeps with trajectory ring caching to the off-thread `Vision Worker` (`perf-vision-worker.mjs`, `vision-worker.mjs`)
+- Honor D&D 5e `actorSizes[size].dynamicTokenScale`, `tokenSizeSync`, and `flags.dnd5e.lockScale` in macro-zoom `TokenImpostorLayer` rendering
+
 ## 1.5.1
 
 - Remove World Optimizer subsystem (UI, world settings, styles, and localization strings) and remove F5 camera position persistence from `localStorage`

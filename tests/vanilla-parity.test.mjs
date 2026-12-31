@@ -2849,13 +2849,17 @@ test("perf-cpu patchActorFastResourceReset skips unchanged Item prep on safe HP 
     assert.equal(actor.identifiedItems.has("longsword"), true, "identifiedItems index must be preserved");
     assert.equal(actor.sourcedItems.has("Compendium.dnd5e.items.1"), true, "sourcedItems index must be preserved");
 
-    assert.equal(isSafeResourceOnlyActorChanges(actor, { system: { attributes: { hp: { value: 40 } } } }), false);
-    actor.updateSource({ system: { attributes: { hp: { value: 40 } } } });
-    actor.reset();
-    assert.equal(itemInitCalls, 12, "crossing bloodied threshold must run full item _initialize");
-    assert.equal(itemPrepCalls, 12, "crossing bloodied threshold must run full item _safePrepareData");
+    // 50% HP crossing still skips unchanged items (bloodied-formula items/effects are guarded individually)
+    assert.equal(isSafeResourceOnlyActorChanges(actor, { system: { attributes: { hp: { value: 40 } } } }), true);
+    assert.equal(isSafeResourceOnlyActorChanges(actor, { system: { favorites: [] } }), true);
+    assert.equal(isSafeResourceOnlyActorChanges(actor, { system: { favorites: null } }), false);
 
+    // 0 HP crossing must still run full item _initialize and _safePrepareData
     assert.equal(isSafeResourceOnlyActorChanges(actor, { system: { attributes: { hp: { value: 0 } } } }), false);
+    actor.updateSource({ system: { attributes: { hp: { value: 0 } } } });
+    actor.reset();
+    assert.equal(itemInitCalls, 12, "crossing 0 HP threshold must run full item _initialize");
+    assert.equal(itemPrepCalls, 12, "crossing 0 HP threshold must run full item _safePrepareData");
   } finally {
     _resetWrapperRegistryForTests();
     globalThis.CONFIG = prevConfig;
@@ -2950,9 +2954,15 @@ test("perf-cpu ActorDelta safe resource update skips redundant updateSyntheticAc
     assert.equal(synPrepCalls, 1, "syntheticActor still runs 1 final prepareData");
     assert.equal(syn.system.attributes.hp.value, 88);
 
-    // 2. Unsafe update (crossing 50% bloodied threshold, recursive:false, or null reset) runs full updateSyntheticActor()
+    // 2. 50% HP crossing and system.favorites skip redundant updateSyntheticActor(), while 0 HP / recursive:false run full sync
     delta.updateSource({ system: { attributes: { hp: { value: 40 } } } });
-    assert.equal(applyCalls, 1, "bloodied threshold crossing must run full updateSyntheticActor()");
+    assert.equal(applyCalls, 0, "50% HP crossing without bloodied-sensitive effects skips redundant updateSyntheticActor()");
+
+    delta.updateSource({ system: { favorites: [] } });
+    assert.equal(applyCalls, 0, "empty system.favorites update skips redundant updateSyntheticActor()");
+
+    delta.updateSource({ system: { attributes: { hp: { value: 0 } } } });
+    assert.equal(applyCalls, 1, "0 HP crossing must run full updateSyntheticActor()");
 
     applyCalls = 0;
     delta.updateSource({ system: { attributes: { hp: { value: 35 } } } }, { recursive: false });
@@ -3182,8 +3192,59 @@ test("perf-cpu patchActorFastResourceReset skips unchanged items on pure status 
     PERF_CONFIG.perfCpuPerception = true;
 
     assert.equal(isSafeNoItemImpactEffectData({ type: "condition", changes: null, statuses: ["poisoned"], system: { changes: [] }, flags: { dae: { specialDuration: [] } } }), true, "empty DAE boilerplate flag must still allow fast status path");
+    assert.equal(isSafeNoItemImpactEffectData({ type: "base", changes: [], statuses: ["bloodied"], flags: { dae: { stackable: "noneName", showIcon: false, specialDuration: [] } } }), true, "bloodied with DAE boilerplate must allow fast status path");
+    assert.equal(isSafeNoItemImpactEffectData({
+      type: "base",
+      statuses: [],
+      system: {
+        changes: [
+          { key: "system.attributes.movement.speeds.walk", value: 0.5, type: "multiply", conditions: "{}" },
+          { key: "attack", value: -1, type: "dnd5e.advantage", conditions: "{}" }
+        ]
+      },
+      flags: { dae: { stackable: "noneName", macroRepeat: "none", specialDuration: [] } }
+    }), true, "movement + dnd5e.advantage effect (e.g. Gut Shot) must allow fast path");
+    assert.equal(isSafeNoItemImpactEffectData({
+      type: "base",
+      statuses: [],
+      changes: [{ key: "system.attributes.movement.speeds.walk", value: "@abilities.dex.mod", type: "add" }]
+    }), false, "formula-driven movement change must not be skipped");
     assert.equal(isSafeNoItemImpactEffectData({ type: "enchantment", changes: [], statuses: ["poisoned"] }), false, "enchantment effect must not be skipped");
-    assert.equal(isSafeNoItemImpactEffectData({ changes: [], statuses: ["concentrating"] }), false, "concentrating affects item derived data and must not be skipped");
+    assert.equal(isSafeNoItemImpactEffectData({ type: "condition", changes: [], statuses: ["concentrating"], flags: { dae: { specialDuration: [] } } }), true, "concentrating does not affect non-status-formula item derived data (lazy actor.concentration)");
+    assert.equal(isSafeNoItemImpactEffectData({
+      type: "condition",
+      statuses: ["prone"],
+      changes: [
+        { key: "system.rolls.attack.mode", type: "add", value: "-1", conditions: {} },
+        { key: "flags.midi-qol.grants.advantage.attack.all", type: "custom", value: "checkDistance(workflow.token, workflow.targets.tokens[0], 5)", conditions: {} }
+      ],
+      flags: { dae: { specialDuration: [] }, "midi-qol": { conditionRules: true } }
+    }), true, "midi-qol conditionRules prone effect must allow fast path");
+    assert.equal(isSafeNoItemImpactEffectData({
+      type: "condition",
+      statuses: ["stunned", "incapacitated"],
+      changes: [
+        { key: "system.abilities.str.save.roll.fail", type: "override", value: "true" },
+        { key: "flags.midi-qol.grants.advantage.attack.all", type: "custom", value: "true" }
+      ],
+      flags: { dae: { autoCreated: true, specialDuration: [] }, "midi-qol": { conditionRules: true } }
+    }), true, "midi-qol conditionRules stunned + dae autoCreated must allow fast path");
+    assert.equal(isSafeNoItemImpactEffectData({
+      type: "base",
+      statuses: [],
+      changes: [{ key: "system.attributes.ac.bonus", mode: 2, value: "+2" }]
+    }), true, "flat AC bonus effect must allow fast path");
+    assert.equal(isSafeNoItemImpactEffectData({
+      type: "base",
+      statuses: [],
+      changes: [{ key: "system.attributes.ac.bonus", mode: 2, value: "@abilities.dex.mod" }]
+    }), false, "formula-driven AC bonus must not be skipped");
+    assert.equal(isSafeNoItemImpactEffectData({
+      type: "condition",
+      statuses: ["prone"],
+      changes: [],
+      flags: { "midi-qol": { conditionRules: true, onUseMacroName: "foo" } }
+    }), false, "non-boilerplate midi-qol flags must still block fast path");
     assert.equal(isSafeNoItemImpactEffectData({ changes: [], statuses: ["poisoned"], flags: { dae: { specialDuration: ["1Attack"] } } }), false, "DAE-flagged effect must not be skipped");
     assert.equal(isSafeNoItemImpactEffectData({ changes: [{ key: "system.ac", value: "1" }], statuses: ["poisoned"] }), false);
     assert.equal(isSafeNoItemImpactEffectData({ changes: [], statuses: ["exhaustion"] }), false);
@@ -3217,14 +3278,43 @@ test("perf-cpu patchActorFastResourceReset skips unchanged items on pure status 
     assert.equal(itemInitCalls, 10, "bubbled item effect create must run full item _initialize");
     assert.equal(itemPrepCalls, 10, "bubbled item effect create must run full item _safePrepareData");
 
-    // 2c. A subsequent `items` descendant event invalidates any pending fast-reset from an earlier effect preCreate
+    // 2c. Unsafe `items` update (`name`) invalidates any pending fast-reset and re-prepares all items
     itemInitCalls = 0;
     itemPrepCalls = 0;
     actor._dispatchDescendantDocumentEvents("preCreate", "effects", [[poisonedData]], actor);
     actor._dispatchDescendantDocumentEvents("preUpdate", "items", [[{ _id: "i0", name: "Updated" }]], actor);
     actor.reset();
-    assert.equal(itemInitCalls, 10, "items collection event must invalidate pending fast reset");
-    assert.equal(itemPrepCalls, 10, "items collection event must re-prepare all items");
+    assert.equal(itemInitCalls, 10, "unsafe items collection event must invalidate pending fast reset");
+    assert.equal(itemPrepCalls, 10, "unsafe items collection event must re-prepare all items");
+
+    // 2d. Safe local `items` update (`system.uses.spent`, `flags.dnd5e.last.*`, `flags.showstopper.statTracker.*`, `system.quantity`)
+    // re-initializes and prepares ONLY the updated item (and parent container on quantity change), skipping the rest
+    itemInitCalls = 0;
+    itemPrepCalls = 0;
+    actor._dispatchDescendantDocumentEvents("preUpdate", "items", [[{ _id: "i0", system: { uses: { spent: 1 } } }]], actor);
+    actor.reset();
+    actor._dispatchDescendantDocumentEvents("onUpdate", "items", [[actor.items.get("i0")]], actor);
+    assert.equal(itemInitCalls, 1, "safe item uses.spent update must re-initialize only the dirty item");
+    assert.equal(itemPrepCalls, 1, "safe item uses.spent update must re-prepare only the dirty item");
+
+    itemInitCalls = 0;
+    itemPrepCalls = 0;
+    actor._dispatchDescendantDocumentEvents("preUpdate", "items", [[{ _id: "i1", flags: { dnd5e: { last: { act1: { attackMode: "oneHanded" } } } } }]], actor);
+    actor.reset();
+    actor._dispatchDescendantDocumentEvents("onUpdate", "items", [[actor.items.get("i1")]], actor);
+    assert.equal(itemInitCalls, 1, "safe dnd5e.last flag update must re-initialize only the dirty item");
+    assert.equal(itemPrepCalls, 1, "safe dnd5e.last flag update must re-prepare only the dirty item");
+
+    // Quantity change inside a container also marks parent container dirty
+    actor.items.get("i2").system = { container: "i3" };
+    itemInitCalls = 0;
+    itemPrepCalls = 0;
+    actor._dispatchDescendantDocumentEvents("preUpdate", "items", [[{ _id: "i2", system: { quantity: 4 } }]], actor);
+    actor.reset();
+    actor._dispatchDescendantDocumentEvents("onUpdate", "items", [[actor.items.get("i2")]], actor);
+    assert.equal(itemInitCalls, 2, "safe item quantity inside container must re-initialize item + parent container");
+    assert.equal(itemPrepCalls, 2, "safe item quantity inside container must re-prepare item + parent container");
+    delete actor.items.get("i2").system;
 
     // 3. Create exhaustion effect -> runs full item init & prep
     itemInitCalls = 0;
@@ -4362,11 +4452,34 @@ test("perf-cpu B2/B4: respects dnd5e v6 system.conditions, ch.conditions, statTr
 
   const actor = { system: { attributes: { hp: { value: 30, effectiveMax: 40 } } } };
 
-  // statTracker deletion syntax (-= / ==) and DataFieldOperator (ForcedDeletion) must reject fast-path
+  // statTracker deletion syntax (-= / ==) and DataFieldOperator (ForcedDeletion) must reject fast-path,
+  // while Foundry ForcedReplacement wrapping plain data must allow fast-path
   class FakeForcedDeletion {}
   assert.equal(isSafeResourceOnlyActorChanges(actor, { "flags.showstopper.statTracker.dmg": 5 }), true);
   assert.equal(isSafeResourceOnlyActorChanges(actor, { "flags.showstopper.statTracker.-=dmg": null }), false);
   assert.equal(isSafeResourceOnlyActorChanges(actor, { "flags.showstopper.statTracker.dmg": new FakeForcedDeletion() }), false);
+  const prevFoundryOps = globalThis.foundry;
+  try {
+    const OP_VAL = Symbol("opVal");
+    class FakeDataFieldOperator {
+      constructor(v) { this[OP_VAL] = v; }
+      static get(v) { return v instanceof FakeDataFieldOperator ? v[OP_VAL] : v; }
+    }
+    class FakeForcedReplacement extends FakeDataFieldOperator {}
+    class FakeRealForcedDeletion extends FakeDataFieldOperator {}
+    globalThis.foundry = { data: { operators: { DataFieldOperator: FakeDataFieldOperator, ForcedReplacement: FakeForcedReplacement, ForcedDeletion: FakeRealForcedDeletion } } };
+    assert.equal(isSafeResourceOnlyActorChanges(actor, {
+      flags: { showstopper: { statTracker: { session: new FakeForcedReplacement({ turns: 5 }), lifetime: new FakeForcedReplacement({ damage: { dealt: 42 } }) } } }
+    }), true, "ForcedReplacement wrapping plain statTracker data must allow fast-path");
+    assert.equal(isSafeResourceOnlyActorChanges(actor, {
+      flags: { showstopper: { statTracker: { session: new FakeRealForcedDeletion() } } }
+    }), false, "ForcedDeletion on statTracker must reject fast-path");
+    assert.equal(isSafeResourceOnlyActorChanges(actor, {
+      flags: { showstopper: { statTracker: { session: new FakeForcedReplacement({ nested: new FakeRealForcedDeletion() }) } } }
+    }), false, "ForcedReplacement containing nested ForcedDeletion must reject fast-path");
+  } finally {
+    globalThis.foundry = prevFoundryOps;
+  }
 
   // dnd5e v6 plural `system.conditions`, per-change `conditions`, and third-party module flags must reject safe effect shortcut
   assert.equal(isSafeNoItemImpactEffectData({ type: "base", statuses: ["prone"], changes: [] }), true);

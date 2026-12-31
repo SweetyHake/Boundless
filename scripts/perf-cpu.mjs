@@ -644,7 +644,7 @@ function hasAnimatingVisionSource() {
 
 function fogVisionMovedFar() {
   const gridSz = Number(globalThis.canvas?.grid?.size) || 0;
-  const px = gridSz > 0 ? Math.max(100, Math.round(gridSz * 1.25)) : 100;
+  const px = gridSz > 0 ? Math.max(28, Math.round(gridSz * 0.3)) : 30;
   for (const vs of canvas.effects?.visionSources ?? []) {
     if (!vs.active || vs.isPreview) continue;
     const id = vs.sourceId ?? vs.uuid;
@@ -689,7 +689,7 @@ const _fogThrottle = makeTickerThrottle(
   "commit",
   () => {
     if (!PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfFogOcclusionThrottle) return 0;
-    return hasAnimatingVisionSource() ? 110 : 50;
+    return hasAnimatingVisionSource() ? 18 : 33;
   },
   { run: "fogCommitted", skip: "fogSkipped", trail: "fogTrailing" },
   {
@@ -1875,10 +1875,20 @@ export function shouldThrottleAnimInitializeSources(token, ctx, state, now) {
   if (!(context.time > 0)) {
     return (dx * dx + dy * dy) < 9 && (now - state.lastMs) < 120;
   }
-  // On heavy wall scenes (>= 2.2ms sweep or >= 250 scene walls), scale distance cap with grid size
+  // Live scene adaptive budget: instead of a cliff at 150 walls, stay 100% synchronous
+  // whenever real `initializeSources()` cost is under 2.2ms (including heavy scenes where
+  // the Vision Worker already offloaded sweeps), and ramp smoothly from 16ms (~60Hz) when heavy.
   const wallCount = Number(globalThis.canvas?.walls?.placeables?.length) || 0;
-  const isHeavySweep = state.lastCostMs >= 2.2 || wallCount >= 250;
   const gridSz = Number(globalThis.canvas?.grid?.size) || 0;
+  if (wallCount > 0) {
+    const cost = Number(state.lastCostMs) || 0;
+    if (cost < 2.2) return false;
+    const maxDist = gridSz > 0 ? Math.max(20, Math.min(28, gridSz * 0.25)) : 24;
+    if ((dx * dx + dy * dy) >= maxDist * maxDist) return false;
+    const windowMs = Math.min(56, Math.max(16, (cost - 1.5) * 14));
+    return (now - state.lastMs) < windowMs;
+  }
+  const isHeavySweep = state.lastCostMs >= 2.2;
   const maxDist = (isHeavySweep && gridSz > 0) ? Math.max(45, Math.min(120, gridSz * 0.72)) : 45;
   if ((dx * dx + dy * dy) >= maxDist * maxDist) return false;
   const windowMs = isHeavySweep
@@ -2003,11 +2013,8 @@ function patchAnimVisionThrottle() {
         ? "sync"
         : coordinateAnimatedVisionWithWorker(this, ctx, workerGeomVer);
       if (workerAction === "defer") {
-        // Keep bounded token light source smooth every frame (~0.5ms) even while unbounded sight
-        // runs off-thread in the Vision Worker.
-        if ((this.emitsLight || this.light?.active) && typeof this.initializeLightSource === "function") {
-          try { this.initializeLightSource(); } catch {}
-        }
+        // Keep token light and vision strictly in lockstep (do not advance light shadows
+        // ahead of the deferred vision polygon, which caused double wall shadows mid-walk).
         perfStats.animSourcesSkipped++;
         return;
       }
@@ -2017,9 +2024,9 @@ function patchAnimVisionThrottle() {
           perfStats.animSourcesSkipped++;
           if (state && !state.timerId) {
             const targetWin = state.lastCostMs >= 2.2
-              ? Math.min(72, Math.max(36, state.lastCostMs * 16))
-              : Math.max(22, Math.min(35, state.lastCostMs * 12));
-            const delay = Math.max(24, Math.min(84, Math.ceil(targetWin) + 12));
+              ? Math.min(56, Math.max(16, (state.lastCostMs - 1.5) * 14))
+              : Math.max(16, Math.min(28, state.lastCostMs * 10));
+            const delay = Math.max(18, Math.min(68, Math.ceil(targetWin) + 8));
             const tok = this;
             const tid = setTimeout(() => {
               _animFlushTimers.delete(tid);
@@ -5188,16 +5195,55 @@ const FAST_RESOURCE_SKIP_SAFE_TYPES = new Set([
   "weapon", "equipment", "consumable", "tool", "loot", "container", "backpack", "spell", "feat", "race", "background"
 ]);
 const FAST_RESOURCE_SAFE_STATUSES = new Set([
-  "blinded", "charmed", "deafened", "dead", "dodging",
+  "blinded", "bloodied", "charmed", "concentrating", "deafened", "dead", "dodging",
   "frightened", "grappled", "hiding", "incapacitated", "invisible",
   "marked", "paralyzed", "petrified", "poisoned", "prone", "restrained",
   "silenced", "sleeping", "stable", "stunned", "surprised", "unconscious",
   "bleeding", "burning", "cursed", "burrowing", "ethereal", "flying", "hovering"
 ]);
-/** @type {WeakMap<object, { ts: number, itemsCount: number }>} */
+const SAFE_NO_ITEM_EFFECT_CHANGE_TYPES = new Set(["add", "multiply", "override", "upgrade", "downgrade"]);
+const SAFE_ADVANTAGE_CHANGE_KEYS = new Set(["attack", "check", "save", "skill", "tool", "concentration", "initiative"]);
+const SAFE_DAE_BOILERPLATE_KEYS = new Set(["stackable", "showIcon", "autoCreated"]);
+const SAFE_MIDI_BOILERPLATE_KEYS = new Set(["conditionRules"]);
+const SAFE_ROLL_MODE_KEY_RE = /^system\.rolls\.(?:attack|ability\.check|ability\.save|skill|concentration|death)\.mode$/;
+const SAFE_ABILITY_SAVE_ROLL_KEY_RE = /^system\.abilities\.(?:str|dex|con|int|wis|cha)\.save\.roll\.(?:fail|mode)$/;
+const SAFE_MIDI_ROLL_CHANGE_KEY_RE = /^flags\.midi-qol\.(?:grants|advantage|disadvantage)\./;
+/** @type {WeakMap<object, { ts: number, itemsCount: number, identifiedItems: any, sourcedItems: any, dirtyItemIds?: Set<string> | null, itemsInitSkipped?: boolean }>} */
 const _pendingFastResourceActorReset = new WeakMap();
-/** @type {Map<object, { identifiedItems: any, sourcedItems: any }>} */
+/** @type {Map<object, { identifiedItems: any, sourcedItems: any, dirtyItemIds?: Set<string> | null, itemsInitSkipped?: boolean }>} */
 const _activeFastResourceActors = new Map();
+
+function isForcedReplacementOperator(val) {
+  const FR = globalThis.foundry?.data?.operators?.ForcedReplacement;
+  return Boolean(FR && val instanceof FR);
+}
+
+function isSafeStatTrackerValue(val, depth = 0) {
+  if (depth > 8) return false;
+  if (val == null) return true;
+  const t = typeof val;
+  if (t === "boolean" || t === "string") return true;
+  if (t === "number") return Number.isFinite(val);
+  if (t !== "object") return false;
+  if (isForcedReplacementOperator(val)) {
+    const DFO = globalThis.foundry?.data?.operators?.DataFieldOperator;
+    const inner = typeof DFO?.get === "function" ? DFO.get(val) : undefined;
+    return inner !== undefined && isSafeStatTrackerValue(inner, depth + 1);
+  }
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i++) {
+      if (!isSafeStatTrackerValue(val[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const proto = Object.getPrototypeOf(val);
+  if (proto !== Object.prototype && proto !== null) return false;
+  for (const k of Object.keys(val)) {
+    if (k.includes("-=") || k.includes("==")) return false;
+    if (!isSafeStatTrackerValue(val[k], depth + 1)) return false;
+  }
+  return true;
+}
 
 function isPlainObj(v) {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
@@ -5283,10 +5329,14 @@ export function isSafeResourceOnlyActorChanges(actor, changes) {
       resourceKeyCount++;
       continue;
     }
+    if (k === "system.favorites") {
+      if (!Array.isArray(val)) return false;
+      resourceKeyCount++;
+      continue;
+    }
     if (k === "flags.showstopper.statTracker" || k.startsWith("flags.showstopper.statTracker.")) {
-      if (typeof val === "function") return false;
       if (k.includes("-=") || k.includes("==")) return false;
-      if (val && typeof val === "object" && !Array.isArray(val) && val.constructor && val.constructor !== Object) return false;
+      if (!isSafeStatTrackerValue(val)) return false;
       resourceKeyCount++;
       continue;
     }
@@ -5298,14 +5348,11 @@ export function isSafeResourceOnlyActorChanges(actor, changes) {
   if (touchesHpValue) {
     const hp = actor.system?.attributes?.hp;
     const prevHp = Number(hp?.value);
-    const effMax = Number(hp?.effectiveMax ?? hp?.max) || 0;
     if (!Number.isFinite(prevHp) || !Number.isFinite(nextHpVal)) return false;
-    // Never shortcut when crossing 0 HP (dead/unconscious) or 50% HP (bloodied) thresholds
+    // Never shortcut when crossing 0 HP (dead/unconscious/concentration edge cases).
+    // 50% HP (bloodied) is safe here because hasResourceSensitiveEffects() and
+    // hasResourceSensitiveItemFormulas() already guard bloodied-dependent effects/items.
     if (prevHp <= 0 || nextHpVal <= 0) return false;
-    if (effMax > 0) {
-      const half = Math.floor(effMax / 2);
-      if ((prevHp <= half) !== (nextHpVal <= half)) return false;
-    }
   }
   return true;
 }
@@ -5375,17 +5422,141 @@ function hasEffectConditions(eff) {
   return false;
 }
 
+function hasActiveDaeFlags(daeFlags) {
+  if (!daeFlags || typeof daeFlags !== "object") return false;
+  for (const k of Object.keys(daeFlags)) {
+    const v = daeFlags[k];
+    if (v == null || v === false || v === "" || v === "none") continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    if (SAFE_DAE_BOILERPLATE_KEYS.has(k)) {
+      if (k === "stackable" && typeof v === "string") continue;
+      if ((k === "showIcon" || k === "autoCreated") && typeof v === "boolean") continue;
+    }
+    if (typeof v === "object" && !Array.isArray(v) && !hasNonEmptyFlagObject(v)) continue;
+    return true;
+  }
+  return false;
+}
+
+function hasActiveMidiFlags(midiFlags) {
+  if (!midiFlags || typeof midiFlags !== "object") return false;
+  for (const k of Object.keys(midiFlags)) {
+    const v = midiFlags[k];
+    if (v == null || v === false || v === "" || v === "none") continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    if (SAFE_MIDI_BOILERPLATE_KEYS.has(k) && typeof v === "boolean") continue;
+    if (typeof v === "object" && !Array.isArray(v) && !hasNonEmptyFlagObject(v)) continue;
+    return true;
+  }
+  return false;
+}
+
+function isSimpleFiniteNumberValue(val) {
+  if (typeof val === "number") return Number.isFinite(val);
+  if (typeof val === "string") {
+    const s = val.trim();
+    if (!s || s.includes("@")) return false;
+    const n = Number(s);
+    return Number.isFinite(n);
+  }
+  return false;
+}
+
+function isSimpleBooleanValue(val) {
+  if (typeof val === "boolean") return true;
+  if (typeof val === "string") {
+    const s = val.trim().toLowerCase();
+    return s === "true" || s === "false";
+  }
+  return false;
+}
+
+function isSafeNoItemImpactEffectChange(ch) {
+  if (!ch || typeof ch !== "object") return false;
+  if (hasNonEmptyConditionValue(ch.conditions) || hasNonEmptyConditionValue(ch.condition)) return false;
+  const key = typeof ch.key === "string" ? ch.key : "";
+  if (!key) return false;
+  const type = ch.type;
+  if (type === "dnd5e.advantage") {
+    return SAFE_ADVANTAGE_CHANGE_KEYS.has(key) && isSimpleFiniteNumberValue(ch.value);
+  }
+  const modeOk = typeof type === "string"
+    ? SAFE_NO_ITEM_EFFECT_CHANGE_TYPES.has(type)
+    : (typeof ch.mode === "number" && ch.mode >= 1 && ch.mode <= 5);
+  if (key.startsWith("system.attributes.movement.") || key === "system.attributes.ac.bonus" || SAFE_ROLL_MODE_KEY_RE.test(key)) {
+    return modeOk && isSimpleFiniteNumberValue(ch.value);
+  }
+  if (SAFE_ABILITY_SAVE_ROLL_KEY_RE.test(key)) {
+    if (!modeOk) return false;
+    return key.endsWith(".fail") ? isSimpleBooleanValue(ch.value) : isSimpleFiniteNumberValue(ch.value);
+  }
+  if (SAFE_MIDI_ROLL_CHANGE_KEY_RE.test(key)) {
+    const midiModeOk = typeof type === "string"
+      ? (type === "custom" || SAFE_NO_ITEM_EFFECT_CHANGE_TYPES.has(type))
+      : (typeof ch.mode === "number" && ch.mode >= 0 && ch.mode <= 5);
+    const valOk = typeof ch.value === "boolean" || typeof ch.value === "number" || typeof ch.value === "string";
+    return midiModeOk && valOk;
+  }
+  return false;
+}
+
+export function isSafeLocalItemUpdateChanges(item, change) {
+  if (!item || !isPlainObj(change)) return false;
+  if (!FAST_RESOURCE_SKIP_SAFE_TYPES.has(item.type)) return false;
+  if (hasConditionalOrResourceSensitiveEffect(item)) return false;
+  const flatKeys = collectFlattenedChangeKeys(change);
+  if (flatKeys.length === 0 || flatKeys.length > 32) return false;
+  let safeKeyCount = 0;
+  for (let i = 0; i < flatKeys.length; i++) {
+    const k = flatKeys[i];
+    if (k === "_id" || k === "_stats" || k.startsWith("_stats.")) continue;
+    if (k.includes("-=") || k.includes("==")) return false;
+    const val = getChangePathValue(change, k);
+    if (k === "system.uses.spent" || k === "system.quantity") {
+      if (typeof val !== "number" || !Number.isFinite(val)) return false;
+      safeKeyCount++;
+      continue;
+    }
+    if (k === "flags.dnd5e.last" || k.startsWith("flags.dnd5e.last.")) {
+      if (!isSafeStatTrackerValue(val)) return false;
+      safeKeyCount++;
+      continue;
+    }
+    if (k === "flags.showstopper.statTracker" || k.startsWith("flags.showstopper.statTracker.")) {
+      if (!isSafeStatTrackerValue(val)) return false;
+      safeKeyCount++;
+      continue;
+    }
+    if (k === "flags.sgeh-2024-ru.lastAttackMode") {
+      if (val !== null && typeof val !== "string") return false;
+      safeKeyCount++;
+      continue;
+    }
+    return false;
+  }
+  return safeKeyCount > 0;
+}
+
 export function isSafeNoItemImpactEffectData(eff) {
   if (!eff || typeof eff !== "object") return false;
   if (eff.type && eff.type !== "base" && eff.type !== "condition") return false;
-  if (Array.isArray(eff.changes) && eff.changes.length > 0) return false;
-  if (Array.isArray(eff.system?.changes) && eff.system.changes.length > 0) return false;
   if (hasEffectConditions(eff)) return false;
+  const directChanges = Array.isArray(eff.changes) ? eff.changes : [];
+  const sysChanges = Array.isArray(eff.system?.changes) && eff.system.changes !== eff.changes
+    ? eff.system.changes
+    : [];
+  const changeCount = directChanges.length + sysChanges.length;
+  for (let i = 0; i < directChanges.length; i++) {
+    if (!isSafeNoItemImpactEffectChange(directChanges[i])) return false;
+  }
+  for (let i = 0; i < sysChanges.length; i++) {
+    if (!isSafeNoItemImpactEffectChange(sysChanges[i])) return false;
+  }
   const flags = eff.flags;
   if (flags && typeof flags === "object") {
     if (
-      hasNonEmptyFlagObject(flags.dae) ||
-      hasNonEmptyFlagObject(flags["midi-qol"]) ||
+      hasActiveDaeFlags(flags.dae) ||
+      hasActiveMidiFlags(flags["midi-qol"]) ||
       hasNonEmptyFlagObject(flags.cat) ||
       hasNonEmptyFlagObject(flags.auraeffects) ||
       hasNonEmptyFlagObject(flags["chris-premades"]) ||
@@ -5403,13 +5574,14 @@ export function isSafeNoItemImpactEffectData(eff) {
     }
   }
   const rawStatuses = eff.statuses;
-  if (!rawStatuses) return false;
   let statusCount = 0;
-  for (const st of rawStatuses) {
-    if (typeof st !== "string" || !FAST_RESOURCE_SAFE_STATUSES.has(st)) return false;
-    statusCount++;
+  if (rawStatuses) {
+    for (const st of rawStatuses) {
+      if (typeof st !== "string" || !FAST_RESOURCE_SAFE_STATUSES.has(st)) return false;
+      statusCount++;
+    }
   }
-  return statusCount > 0;
+  return statusCount > 0 || changeCount > 0;
 }
 
 function hasConditionalOrResourceSensitiveEffect(item) {
@@ -5426,7 +5598,7 @@ function hasConditionalOrResourceSensitiveEffect(item) {
   return false;
 }
 
-const RESOURCE_ITEM_FORMULA_RE = /@(?:attributes\.hp\b|spells\.|currency\.|details\.xp\b|attributes\.inspiration\b|statuses\b)|\bbloodied\b/;
+const RESOURCE_ITEM_FORMULA_RE = /@(?:attributes\.hp\b|attributes\.ac\b|spells\.|currency\.|details\.xp\b|attributes\.inspiration\b|statuses\b)|\bbloodied\b/;
 let _itemFormulaCacheGen = 0;
 /** @type {WeakMap<object, { gen: number, sensitive: boolean }>} */
 const _itemFormulaSensitivityCache = new WeakMap();
@@ -5508,7 +5680,7 @@ function hasResourceSensitiveChangeValue(val, depth = 0) {
   if (val == null || depth > 6) return false;
   if (typeof val === "string") {
     return (
-      val.includes("attributes.hp") || val.includes("spells.") || val.includes("bloodied") ||
+      val.includes("attributes.hp") || val.includes("attributes.ac") || val.includes("spells.") || val.includes("bloodied") ||
       val.includes("currency.") || val.includes("details.xp") || val.includes("attributes.inspiration") ||
       val.includes("statuses")
     );
@@ -5654,6 +5826,7 @@ export function patchActorFastResourceReset() {
     _activeFastResourceActors.set(actor, {
       identifiedItems: pending.identifiedItems ?? actor.identifiedItems,
       sourcedItems: pending.sourcedItems ?? actor.sourcedItems,
+      dirtyItemIds: pending.dirtyItemIds ?? null,
       itemsInitSkipped: pending.itemsInitSkipped
     });
     try {
@@ -5680,10 +5853,11 @@ export function patchActorFastResourceReset() {
       this._source?.length === this.size
     ) {
       const activeSaved = _activeFastResourceActors.get(this.model);
-      // Only re-initialize items that will NOT be skipped in `_safePrepareData` (e.g. classes/subclasses or items with active transfer effects)
+      const dirtyItemIds = activeSaved?.dirtyItemIds;
+      // Only re-initialize items that will NOT be skipped in `_safePrepareData` (e.g. classes/subclasses, dirty items, or items with active transfer effects)
       for (const doc of this.values()) {
         if (!doc) continue;
-        if (!isSkippableResourceItem(doc)) {
+        if (dirtyItemIds?.has(doc.id) || !isSkippableResourceItem(doc)) {
           if (typeof doc._initialize === "function") doc._initialize(options);
         } else if (activeSaved) {
           activeSaved.itemsInitSkipped = true;
@@ -5704,7 +5878,8 @@ export function patchActorFastResourceReset() {
   }, { key: "cpu:actorFastResourceRestoreIndexes", type: "WRAPPER", perfMode: "FAST" });
 
   const okItemPrep = wrapPathMethod(`${itemPath}._safePrepareData`, function (wrapped, ...args) {
-    if (this?.parent && _activeFastResourceActors.has(this.parent) && isSkippableResourceItem(this)) {
+    const activeSaved = this?.parent ? _activeFastResourceActors.get(this.parent) : null;
+    if (activeSaved && !activeSaved.dirtyItemIds?.has(this.id) && isSkippableResourceItem(this)) {
       perfStats.actorItemsPrepSkipped++;
       return;
     }
@@ -5713,7 +5888,8 @@ export function patchActorFastResourceReset() {
 
   if (typeof ItemCls.prototype.prepareFinalAttributes === "function") {
     wrapPathMethod(`${itemPath}.prepareFinalAttributes`, function (wrapped, ...args) {
-      if (this?.parent && _activeFastResourceActors.has(this.parent) && isSkippableResourceItem(this)) {
+      const activeSaved = this?.parent ? _activeFastResourceActors.get(this.parent) : null;
+      if (activeSaved && !activeSaved.dirtyItemIds?.has(this.id) && isSkippableResourceItem(this)) {
         // Replay O(1) actor/class side-effect counters reset during Actor#reset() / ClassData#prepareBaseData()
         if (this.system?.attuned && this.parent.system?.attributes?.attunement) {
           this.parent.system.attributes.attunement.value += 1;
@@ -5732,7 +5908,62 @@ export function patchActorFastResourceReset() {
 
   const markSafeStatusEffectDispatch = (targetActor, event, collection, args, parent, expectedParent) => {
     if (!targetActor || !PERF_CONFIG.perfEnabled || !PERF_CONFIG.perfCpuPerception) return;
-    if (collection !== "effects" || (parent && parent !== expectedParent)) {
+    if (parent && parent !== expectedParent) {
+      _pendingFastResourceActorReset.delete(targetActor);
+      return;
+    }
+    if (collection === "items") {
+      const opts = args?.[1];
+      if (
+        event === "preUpdate" &&
+        !opts?.restoreDelta &&
+        opts?.recursive !== false &&
+        opts?.diff !== false &&
+        targetActor.items?.size >= 8 &&
+        targetActor.items._initialized === true &&
+        targetActor.identifiedItems &&
+        !hasResourceSensitiveEffects(targetActor)
+      ) {
+        const batch = Array.isArray(args?.[0]) ? args[0] : null;
+        let allSafe = Boolean(batch?.length && batch.length <= 8);
+        const dirtyItemIds = allSafe ? new Set() : null;
+        if (allSafe) {
+          for (let i = 0; i < batch.length; i++) {
+            const ch = batch[i];
+            const id = ch?._id;
+            const item = id ? targetActor.items.get?.(id) : null;
+            if (!isSafeLocalItemUpdateChanges(item, ch)) {
+              allSafe = false;
+              break;
+            }
+            dirtyItemIds.add(id);
+            if (getChangePathValue(ch, "system.quantity") !== undefined) {
+              let cid = item.system?.container;
+              let hops = 0;
+              while (cid && !dirtyItemIds.has(cid) && hops++ < 16) {
+                dirtyItemIds.add(cid);
+                cid = targetActor.items.get?.(cid)?.system?.container;
+              }
+            }
+          }
+        }
+        if (allSafe && dirtyItemIds.size > 0) {
+          _pendingFastResourceActorReset.set(targetActor, {
+            ts: performance.now(),
+            itemsCount: targetActor.items.size,
+            identifiedItems: targetActor.identifiedItems,
+            sourcedItems: targetActor.sourcedItems,
+            dirtyItemIds
+          });
+        } else {
+          _pendingFastResourceActorReset.delete(targetActor);
+        }
+      } else {
+        _pendingFastResourceActorReset.delete(targetActor);
+      }
+      return;
+    }
+    if (collection !== "effects") {
       _pendingFastResourceActorReset.delete(targetActor);
       return;
     }

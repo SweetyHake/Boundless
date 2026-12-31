@@ -4556,3 +4556,255 @@ test("updateStandardSceneCulling restores token mesh.visible cleared by Foundry 
     PERF_CONFIG.perfAutoCulling = prevCull;
   }
 });
+
+test("Vision Worker precomputes trajectory batch for both sight and circular token light for zero-defer smooth walks", async () => {
+  const {
+    coordinateAnimatedVisionWithWorker,
+    installVisionWorkerPatch,
+    clearActiveWorkerApply,
+    _resetVisionWorkerForTests
+  } = await import("../scripts/perf-vision-worker.mjs");
+  const { PERF_CONFIG, perfStats } = await import("../scripts/perf-patcher.mjs");
+  const { computeWorkerClockwiseSweep } = await import("../scripts/vision-sweep-core.mjs");
+
+  const prevWorker = globalThis.Worker;
+  const prevCanvas = globalThis.canvas;
+  const prevFoundry = globalThis.foundry;
+  const prevLw = globalThis.libWrapper;
+  const prevEnabled = PERF_CONFIG.perfEnabled;
+  const prevCpu = PERF_CONFIG.perfCpuPerception;
+
+  let syncedScene = null;
+  const posted = [];
+  class SyncEchoWorker {
+    constructor() { this.onmessage = null; this.onerror = null; }
+    postMessage(msg) {
+      posted.push(msg);
+      if (msg.type === "sync") {
+        syncedScene = msg;
+        return;
+      }
+      if (msg.type === "compute" && syncedScene && this.onmessage) {
+        const points = computeWorkerClockwiseSweep(syncedScene, msg.origin, msg.config);
+        this.onmessage({
+          data: {
+            type: "result",
+            reqId: msg.reqId,
+            tokenId: msg.tokenId,
+            slot: msg.slot,
+            sceneId: msg.sceneId,
+            levelId: msg.levelId,
+            geomVer: msg.geomVer,
+            originX: Math.round(msg.origin.x),
+            originY: Math.round(msg.origin.y),
+            sig: msg.sig,
+            points
+          }
+        });
+      } else if (msg.type === "computeBatch" && syncedScene && this.onmessage) {
+        const results = msg.items.map((it) => ({
+          kind: it.kind || it.config.type,
+          originX: Math.round(it.origin.x),
+          originY: Math.round(it.origin.y),
+          sig: it.sig,
+          points: computeWorkerClockwiseSweep(syncedScene, it.origin, it.config)
+        }));
+        this.onmessage({
+          data: {
+            type: "batchResult",
+            reqId: msg.reqId,
+            tokenId: msg.tokenId,
+            slot: msg.slot,
+            sceneId: msg.sceneId,
+            levelId: msg.levelId,
+            geomVer: msg.geomVer,
+            results
+          }
+        });
+      }
+    }
+    terminate() {}
+  }
+
+  try {
+    _resetVisionWorkerForTests();
+    _resetWrapperRegistryForTests();
+    globalThis.libWrapper = {
+      register(_mod, target, fn) {
+        const parts = target.split(".");
+        const prop = parts.pop();
+        let host = globalThis;
+        for (const p of parts) host = host[p];
+        const orig = host[prop];
+        host[prop] = function (...args) {
+          return fn.call(this, (...a) => orig.apply(this, a), ...args);
+        };
+      },
+      unregister() {}
+    };
+    globalThis.Worker = SyncEchoWorker;
+    PERF_CONFIG.perfEnabled = true;
+    PERF_CONFIG.perfCpuPerception = true;
+
+    let fallbackComputeCalls = 0;
+    class FakeCSP {
+      constructor(scene, level, origin, config, edgeTypes) {
+        this.scene = scene;
+        this.level = level;
+        this.origin = origin;
+        this.config = config;
+        this._edgeTypes = edgeTypes;
+        this.points = [];
+        this.rays = [];
+        this.vertices = new Set();
+        this.edges = new Set();
+        this.constrained = false;
+      }
+      _compute() {
+        fallbackComputeCalls++;
+      }
+      _constrainBoundaryShapes() {
+        this.constrained = true;
+      }
+    }
+    globalThis.foundry = {
+      canvas: { geometry: { ClockwiseSweepPolygon: FakeCSP } }
+    };
+    assert.equal(installVisionWorkerPatch(() => 1), true);
+
+    const edges = new Map();
+    edges.set("inner.top", { id: "inner.top", a: { x: 0, y: 0 }, b: { x: 1000, y: 0 }, type: "innerBounds" });
+    edges.set("inner.right", { id: "inner.right", a: { x: 1000, y: 0 }, b: { x: 1000, y: 1000 }, type: "innerBounds" });
+    edges.set("inner.bottom", { id: "inner.bottom", a: { x: 1000, y: 1000 }, b: { x: 0, y: 1000 }, type: "innerBounds" });
+    edges.set("inner.left", { id: "inner.left", a: { x: 0, y: 1000 }, b: { x: 0, y: 0 }, type: "innerBounds" });
+    edges.set("outer.top", { id: "outer.top", a: { x: 0, y: 0 }, b: { x: 1000, y: 0 }, type: "outerBounds" });
+    edges.set("outer.right", { id: "outer.right", a: { x: 1000, y: 0 }, b: { x: 1000, y: 1000 }, type: "outerBounds" });
+    edges.set("outer.bottom", { id: "outer.bottom", a: { x: 1000, y: 1000 }, b: { x: 0, y: 1000 }, type: "outerBounds" });
+    edges.set("outer.left", { id: "outer.left", a: { x: 0, y: 1000 }, b: { x: 0, y: 0 }, type: "outerBounds" });
+    for (let i = 0; i < 82; i++) {
+      edges.set(`w${i}`, { id: `w${i}`, a: { x: 800, y: i * 10 }, b: { x: 800, y: i * 10 + 8 }, type: "wall", sight: 20, light: 20 });
+    }
+    const scene = {
+      id: "scTraj",
+      dimensions: {
+        maxR: 2000, width: 1000, height: 1000,
+        sceneRect: { x: 0, y: 0, width: 1000, height: 1000 },
+        rect: { x: 0, y: 0, width: 1000, height: 1000 }
+      }
+    };
+    const level = { id: "lv1", parent: scene, edges };
+    globalThis.canvas = { ready: true, scene, level };
+
+    const tok = {
+      id: "tokTraj",
+      destroyed: false,
+      w: 100,
+      h: 100,
+      document: { x: 200, y: 300, elevation: 0 },
+      hasLimitedSourceAngle: false,
+      getCenterPoint() { return { x: this.document.x + 50, y: this.document.y + 50 }; },
+      vision: {
+        active: true,
+        level,
+        x: 250,
+        y: 350,
+        elevation: 0,
+        los: { points: [0, 0, 1000, 0, 1000, 1000, 0, 1000] },
+        data: { disabled: false, walls: true, angle: 360, priority: 0, externalRadius: 0 },
+        _getPolygonBackend() { return FakeCSP; }
+      },
+      light: {
+        active: true,
+        radius: 300,
+        elevation: 0,
+        data: { disabled: false, walls: true, angle: 360, priority: 0, externalRadius: 0, negative: false },
+        _getPolygonBackend() { return FakeCSP; }
+      }
+    };
+
+    const ctx = { time: 0, duration: 250, from: { x: 200, y: 300 }, to: { x: 340, y: 300 } };
+    assert.equal(coordinateAnimatedVisionWithWorker(tok, { token: tok, changed: { x: 200 }, context: ctx }, 1), "defer");
+    const batches = posted.filter((m) => m.type === "computeBatch" && m.slot === "trajectory");
+    assert.equal(batches.length, 1, "dispatches one trajectory batch with sight + light waypoints");
+    assert.ok(batches[0].items.some((it) => it.kind === "sight"), "batch includes sight waypoints");
+    assert.ok(batches[0].items.some((it) => it.kind === "light"), "batch includes light waypoints");
+
+    // Mid-animation frame: hits precomputed trajectory waypoint immediately with zero defer!
+    const hitsBefore = perfStats.visionWorkerHits;
+    ctx.time = 125;
+    tok.document.x = 270;
+    assert.equal(coordinateAnimatedVisionWithWorker(tok, { token: tok, changed: { x: 270 }, context: ctx }, 1), "ready");
+
+    const sightPoly = new FakeCSP(
+      scene,
+      level,
+      { x: 320, y: 350, elevation: 0 },
+      { type: "sight", source: { object: tok }, useThreshold: true, priority: 0, externalRadius: 0, hasLimitedAngle: false, hasLimitedRadius: false, boundaryShapes: [] },
+      { wall: { mode: 1, priority: -Infinity }, source: { mode: 1, priority: 0 }, innerBounds: { mode: 2, priority: -Infinity }, outerBounds: { mode: 0, priority: -Infinity } }
+    );
+    sightPoly._compute();
+    assert.ok(sightPoly.points.length >= 6, "sight polygon filled from worker trajectory cache");
+
+    const lightPoly = new FakeCSP(
+      scene,
+      level,
+      { x: 320, y: 350, elevation: 0 },
+      {
+        type: "light",
+        source: { object: tok },
+        useThreshold: true,
+        priority: 0,
+        externalRadius: 0,
+        radius: 300,
+        hasLimitedAngle: false,
+        hasLimitedRadius: true,
+        boundaryShapes: [{ x: 320, y: 350, radius: 300 }]
+      },
+      { wall: { mode: 1, priority: -Infinity }, source: { mode: 1, priority: 0 }, innerBounds: { mode: 0, priority: -Infinity }, outerBounds: { mode: 2, priority: -Infinity } }
+    );
+    lightPoly._compute();
+    assert.ok(lightPoly.points.length >= 6, "light polygon filled from worker trajectory cache");
+    assert.equal(lightPoly.constrained, true, "circular boundary constraint applied after worker light sweep");
+    assert.equal(fallbackComputeCalls, 0, "neither sight nor light fell back to synchronous sweep");
+    assert.equal(perfStats.visionWorkerHits - hitsBefore, 2, "both sight and light recorded worker hits");
+    clearActiveWorkerApply();
+  } finally {
+    _resetVisionWorkerForTests();
+    _resetWrapperRegistryForTests();
+    globalThis.Worker = prevWorker;
+    globalThis.canvas = prevCanvas;
+    globalThis.foundry = prevFoundry;
+    globalThis.libWrapper = prevLw;
+    PERF_CONFIG.perfEnabled = prevEnabled;
+    PERF_CONFIG.perfCpuPerception = prevCpu;
+  }
+});
+
+test("shouldThrottleAnimInitializeSources uses smooth adaptive cost budget on live scenes without a 150-wall cliff", () => {
+  const prevCanvas = globalThis.canvas;
+  globalThis.canvas = {
+    grid: { size: 140 },
+    walls: { placeables: new Array(300) }
+  };
+  try {
+    const tok = { document: { x: 115, y: 100 }, hasLimitedSourceAngle: false };
+    // Even with 300 walls, when Vision Worker keeps main-thread cost < 2.2ms, never throttle!
+    const fastState = { lastMs: 1000, lastX: 100, lastY: 100, lastCostMs: 1.4 };
+    assert.equal(
+      shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 115 }, context: { time: 50, duration: 250 } }, fastState, 1007),
+      false
+    );
+    // When real main-thread cost >= 2.2ms, ramp smoothly from 16ms (~60Hz) instead of jumping to 36-72ms
+    const modState = { lastMs: 1000, lastX: 100, lastY: 100, lastCostMs: 2.5 };
+    assert.equal(
+      shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 115 }, context: { time: 50, duration: 250 } }, modState, 1010),
+      true
+    );
+    assert.equal(
+      shouldThrottleAnimInitializeSources(tok, { token: tok, changed: { x: 115 }, context: { time: 50, duration: 250 } }, modState, 1018),
+      false
+    );
+  } finally {
+    globalThis.canvas = prevCanvas;
+  }
+});

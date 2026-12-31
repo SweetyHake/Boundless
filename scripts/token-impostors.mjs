@@ -217,6 +217,30 @@ function getFoundryRingAssetInfo(sizeUnits, ringPack = "", liveRing = null) {
   }
 }
 
+function getSystemTokenScaleLazy(doc) {
+  try {
+    const sizes = globalThis.CONFIG?.DND5E?.actorSizes;
+    if (!sizes || !doc) return 1;
+    const sync = globalThis.dnd5e?.settings?.tokenSizeSync
+      ?? globalThis.game?.settings?.get?.("dnd5e", "tokenSizeSync")
+      ?? true;
+    if (!sync) return 1;
+    const srcObj = doc._source || {};
+    if (srcObj.flags?.dnd5e?.lockScale ?? doc.flags?.dnd5e?.lockScale) return 1;
+    const baseActor = doc.baseActor ?? (!doc.isLazyDelta ? doc.actor : null);
+    if (baseActor?.system && baseActor.system.isCreature === false) return 1;
+    const size = srcObj.delta?.system?.traits?.size
+      ?? doc.delta?._source?.system?.traits?.size
+      ?? baseActor?._source?.system?.traits?.size
+      ?? baseActor?.system?.traits?.size;
+    if (!size) return 1;
+    const scale = Number(sizes[size]?.dynamicTokenScale);
+    return Number.isFinite(scale) && scale > 0 ? scale : 1;
+  } catch {
+    return 1;
+  }
+}
+
 function getTokenRenderSpec(doc) {
   const srcObj = doc._source || {};
   const ringEnabled = Boolean(srcObj.ring?.enabled);
@@ -250,9 +274,10 @@ function getTokenRenderSpec(doc) {
   const maxAbsScale = Math.max(absSx, absSy);
   const scaleAspectX = absSx / maxAbsScale;
   const scaleAspectY = absSy / maxAbsScale;
-  const texScale = ringEnabled
+  const sysScale = getSystemTokenScaleLazy(doc);
+  const texScale = (ringEnabled
     ? popoutQuadScale
-    : Math.min(4.0, maxAbsScale);
+    : Math.min(4.0, maxAbsScale)) * sysScale;
 
   const rawTint = srcObj.texture?.tint ?? doc.texture?.tint;
   const texTint = (rawTint && rawTint !== "#ffffff" && rawTint !== "#FFFFFF" && rawTint !== 0xffffff)
