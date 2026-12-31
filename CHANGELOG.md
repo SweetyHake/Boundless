@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.3
+
+- Remove scene baking, manifest edit baking, and scene unbaking subsystem (`scene-baker.mjs`, `config-ui.mjs`, `collectLevelSpatialData`, scene context-menu actions, progress styles, and localization strings)
+
 ## 1.5.2
 
 - Eliminate combat and deferred stat-tracker freezes on unlinked and linked actors in `perf-cpu.mjs`: allow `ForcedReplacement` operators wrapping plain data (while still rejecting `ForcedDeletion`) for `flags.showstopper.statTracker`, allow `bloodied` and `system.favorites` in safe resource updates, and extend `isSafeNoItemImpactEffectData` for `concentrating`, `midi-qol.conditionRules`, DAE boilerplate (`stackable`, `showIcon`, `autoCreated`), movement / `dnd5e.advantage` / roll-mode / save-fail / `flags.midi-qol.(grants|advantage|disadvantage).*`, and flat `system.attributes.ac.bonus` changes

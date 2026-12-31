@@ -6,7 +6,6 @@ import { TokenStreamer, installLazyTokenLayerPatch } from "./token-streamer.mjs"
 import { ChunkStreamer } from "./chunk-streamer.mjs";
 import { LRUTextureManager } from "./texture-manager.mjs";
 import { MegaLightBatch } from "./light-batch.mjs";
-import { registerConfigUI } from "./config-ui.mjs";
 import { PERF_CONFIG, perfStats, resetPerfStats, getPerfStatus } from "./perf-patcher.mjs";
 import { applyLightingRenderScale, restoreFilterResolution, syncStageAntiAliasing } from "./perf-gpu.mjs";
 import { invalidateCpuGeometry } from "./perf-cpu.mjs";
@@ -1334,7 +1333,6 @@ controller.perf = {
     }
   }
 };
-registerConfigUI(controller);
 registerWallEditorControls(controller);
 registerLayerEditorControls(controller);
 registerBoundlessHooks(controller);

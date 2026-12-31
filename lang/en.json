@@ -43,52 +43,6 @@
       "WebpUploadHint": "Converts uploaded PNG, JPEG, and BMP images over 100 KB to WebP in the browser. Animated PNG files and files that do not shrink are uploaded unchanged.",
       "WebpConverted": "Converted {name} to WebP from {from} to {to}."
     },
-    "Optimize": {
-      "ContextMenu": "Optimize with Boundless",
-      "DialogTitle": "Optimize with Boundless",
-      "DialogBody": "Scene \"{scene}\" will be optimized in place for fast loading and smooth performance at any zoom level. You can restore it back to a standard Foundry scene at any time from the context menu.",
-      "StartButton": "Optimize",
-      "ProgressTitle": "Optimizing Scene",
-      "Done": "Scene \"{scene}\" optimized with Boundless.",
-      "Cancelled": "Scene optimization cancelled.",
-      "Failed": "Scene optimization failed. {error}"
-    },
-    "BakeEdits": {
-      "ContextMenu": "Bake Edits into Boundless Manifest",
-      "DialogTitle": "Bake Edits into Boundless Manifest",
-      "DialogBody": "All virtual wall, light, sound, and tile edits on scene \"{scene}\" will be merged into a clean manifest file and temporary scene flags cleared.",
-      "AbsorbNative": "Absorb newly drawn native objects",
-      "AbsorbNativeHint": "Move newly added native walls, lights, sounds, and tiles into the manifest and remove their duplicates from the scene.",
-      "StartButton": "Bake Edits",
-      "ProgressTitle": "Updating Manifest",
-      "StepLevel": "Merging level \"{level}\"...",
-      "Done": "Edits on \"{scene}\" baked into manifest ({walls} walls, {lights} lights, {sounds} sounds, {tiles} tiles).",
-      "Cancelled": "Manifest update cancelled.",
-      "Failed": "Failed to bake edits into manifest. {error}"
-    },
-    "Unbake": {
-      "ContextMenu": "Unbake Scene from Boundless",
-      "DialogTitle": "Unbake Scene from Boundless",
-      "DialogBody": "Scene \"{scene}\" will be restored in place as a standard native Foundry scene with all walls, doors, lights, sounds, tiles, and original images.",
-      "RestoreImages": "Restore background and foreground images",
-      "RestoreImagesHint": "Restores the original lossless level images, or stitches pyramid tiles back into WebP if the originals are unavailable.",
-      "StartButton": "Unbake",
-      "ProgressTitle": "Unbaking Scene",
-      "StepLevel": "Preparing level \"{level}\"...",
-      "StepDocuments": "Creating documents ({done} / {total})...",
-      "Done": "Scene \"{scene}\" unbaked ({walls} walls, {lights} lights, {sounds} sounds, {tiles} tiles).",
-      "Cancelled": "Scene unbake cancelled.",
-      "Failed": "Failed to unbake scene. {error}"
-    },
-    "Baker": {
-      "CancelButton": "Cancel",
-      "StepPreparing": "Preparing scene...",
-      "StepLoadingBg": "Loading map for level \"{level}\"...",
-      "StepUploading": "Optimizing map ({done} / {total})...",
-      "StepManifest": "Saving scene data...",
-      "StepUpdatingScene": "Applying optimization...",
-      "StepDone": "Done!"
-    },
     "Selection": {
       "ViewportSelected": "Selected objects in view ({selected} of {total}). Press Ctrl+A again to select all on this level.",
       "ViewportEmpty": "No objects in view. Press Ctrl+A again to select all on this level ({total}).",

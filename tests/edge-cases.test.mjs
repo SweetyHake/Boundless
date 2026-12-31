@@ -298,43 +298,6 @@ test("VirtualLayerEditors cancels queued rAF mounts cleanly on layer deactivatio
   assert.equal(mounted, 0, "cancelled mount queue must not mount stale lights");
 });
 
-test("computeStitchPyramidPlan aligns padded scenes to (0,0) over pyramidSpan instead of padded worldPx", async () => {
-  installBaseGlobals();
-  const { computeStitchPyramidPlan } = await import("../scripts/scene-baker.mjs");
-
-  // Typical Foundry scene: 4000x4000 map with 0.25 padding -> worldPx = 6000, bounds.x/y = 1000
-  const plan = computeStitchPyramidPlan({
-    maxZoomZ: 3,
-    worldPx: 6000,
-    tilePx: 512,
-    bounds: { x: 1000, y: 1000, w: 4000, h: 4000 },
-    maxDim: 4096
-  });
-  assert.equal(plan.pyramidSpan, 4000);
-  assert.equal(plan.chosenZ, 3);
-  assert.equal(plan.outW, 4096);
-  assert.equal(plan.outH, 4096);
-  assert.equal(plan.x0, 0);
-  assert.equal(plan.y0, 0);
-  assert.equal(plan.x1, 7);
-  assert.equal(plan.y1, 7);
-
-  // Portrait scene (2000x4000) with padding -> x1 = 3, y1 = 7, outW = 2048, outH = 4096
-  const portrait = computeStitchPyramidPlan({
-    maxZoomZ: 3,
-    worldPx: 6000,
-    tilePx: 512,
-    bounds: { x: 500, y: 1000, w: 2000, h: 4000 },
-    maxDim: 4096
-  });
-  assert.equal(portrait.pyramidSpan, 4000);
-  assert.equal(portrait.outW, 2048);
-  assert.equal(portrait.outH, 4096);
-  assert.equal(portrait.x0, 0);
-  assert.equal(portrait.x1, 3);
-  assert.equal(portrait.y1, 7);
-});
-
 test("ChunkStreamer enforces MAX_LOADED_CHUNKS budget, aborts stale fetches, and refcounts shared sectors", async () => {
   installBaseGlobals();
   globalThis.canvas = { tokens: { placeables: [] }, level: { id: "lvl1" }, grid: { size: 100 } };
@@ -1051,85 +1014,6 @@ test("ChunkStreamer._fetchChunk protects newer request from stale abort race", a
     assert.equal(st.loaded.has("0_0"), true);
   } finally {
     globalThis.fetch = prevFetch;
-  }
-});
-
-test("scene-baker decodes URL-encoded filenames, preserves radius 0, and deduplicates shared multi-level manifestUrl", async () => {
-  installBaseGlobals();
-  const prevFetch = globalThis.fetch;
-  const prevFP = globalThis.FilePicker;
-  const prevUser = globalThis.game.user;
-  const { getDirAndFilename, virtualSoundToDocData, bakeSceneEditsToManifest } = await import("../scripts/scene-baker.mjs");
-
-  const parsed = getDirAndFilename("worlds/my%20world/maps/%D0%9A%D0%B0%D1%80%D1%82%D0%B0%201.json?v=2", "fallback");
-  assert.equal(parsed.dir, "worlds/my world/maps");
-  assert.equal(parsed.filename, "Карта 1.json");
-  assert.equal(parsed.redirected, false);
-
-  const zeroSound = virtualSoundToDocData({ x: 10, y: 20, elevation: 5, radius: 0, path: "a.ogg" }, "lvl1");
-  assert.equal(zeroSound.radius, 0, "radius 0 must not be coerced to 20");
-
-  let uploadCount = 0;
-  let uploadedManifest = null;
-  try {
-    globalThis.game.user = { isGM: true };
-    globalThis.game.i18n = { localize: (k) => k, format: (k) => k };
-    globalThis.fetch = async () => ({
-      ok: true,
-      json: async () => ({
-        format: "boundless-pyramid-v1",
-        levels: {
-          lvlA: { worldPx: 4000, simGrid: 2, simSectorPx: 2000, tiles: [], sectors: { "0_0": { w: [], d: [], l: [[100, 100, 20, 10, "#fff", 0.5, ""]], s: [], t: [], o: [] } } },
-          lvlB: { worldPx: 4000, simGrid: 2, simSectorPx: 2000, tiles: [], sectors: { "0_0": { w: [], d: [], l: [[200, 200, 20, 10, "#fff", 0.5, ""]], s: [], t: [], o: [] } } }
-        }
-      })
-    });
-    globalThis.FilePicker = {
-      createDirectory: async () => {},
-      browse: async () => {},
-      upload: async (_src, dir, file) => {
-        uploadCount++;
-        uploadedManifest = JSON.parse(await file.text());
-        return { path: `${dir}/${file.name}` };
-      }
-    };
-    globalThis.foundry = { applications: { apps: { FilePicker: globalThis.FilePicker } }, utils: { getRoute: (p) => p } };
-    globalThis.canvas = { scene: { id: "other" }, dimensions: { size: 100, distance: 5 } };
-
-    const levels = [
-      { id: "lvlA", name: "Floor A", elevation: { base: 0 }, flags: { boundless: { enabled: true, manifestUrl: "worlds/w/shared.json" } }, async update() {} },
-      { id: "lvlB", name: "Floor B", elevation: { base: 10 }, flags: { boundless: { enabled: true, manifestUrl: "worlds/w/shared.json" } }, async update() {} }
-    ];
-    const scene = {
-      id: "scShared",
-      name: "Shared",
-      levels,
-      flags: {
-        boundless: {
-          lightEdits: {
-            lvlA: { "0_0:l:0": { x: 111, y: 111, dim: 30, bright: 15, color: "#f00", alpha: 0.5, anim: "", elevation: 6 } },
-            lvlB: { "0_0:l:0": { x: 222, y: 222, dim: 30, bright: 15, color: "#0f0", alpha: 0.5, anim: "", elevation: 16 } }
-          }
-        }
-      },
-      async update() {},
-      async deleteEmbeddedDocuments() {}
-    };
-    const controller = {
-      manifestCache: new Map(),
-      lightBatch: { clearPolyCacheDB: async () => {} },
-      collectLevelSpatialData: () => ({ sectors: {}, tiles: [], tileIdsToDelete: [], wallIdsToDelete: [], lightIdsToDelete: [], soundIdsToDelete: [] }),
-      mount: async () => {}
-    };
-
-    await bakeSceneEditsToManifest(controller, scene, { absorbNative: false });
-    assert.equal(uploadCount, 1, "shared manifestUrl across 2 levels must upload once without clobbering");
-    assert.equal(uploadedManifest.levels.lvlA.sectors["0_0"].l[0][0], 111);
-    assert.equal(uploadedManifest.levels.lvlB.sectors["0_0"].l[0][0], 222);
-  } finally {
-    globalThis.fetch = prevFetch;
-    globalThis.FilePicker = prevFP;
-    globalThis.game.user = prevUser;
   }
 });
 
@@ -1866,47 +1750,6 @@ test("TokenStreamer.materializeAndSelect calls applyRenderFlags before hex _over
   assert.equal(controlled, true, "freshly materialized hex token overlapping selectionRect must be controlled");
 });
 
-test("editsMethods skips video tiles during baking", async () => {
-  installBaseGlobals();
-  globalThis.CONST.OCCLUSION_MODES = { NONE: 0, FADE: 1, RADIAL: 2, VISION: 3 };
-  globalThis.foundry = { utils: { deepClone: (o) => structuredClone(o) } };
-  const { editsMethods } = await import("../scripts/boundless-edits.mjs");
-
-  const scene = {
-    id: "scVideo",
-    width: 4000,
-    height: 4000,
-    flags: { boundless: { manifestUrl: "worlds/w/m.json" } },
-    tiles: [
-      { id: "tImg", x: 100, y: 100, width: 200, height: 200, texture: { src: "img/table.webp" }, elevation: 0 },
-      { id: "tVid", x: 300, y: 300, width: 200, height: 200, texture: { src: "vfx/fire.webm" }, elevation: 0 }
-    ],
-    walls: [],
-    lights: [],
-    sounds: []
-  };
-  const level = { id: "lvl1", elevation: { base: 0 } };
-  const spatial = editsMethods.collectLevelSpatialData(scene, level);
-  assert.equal(spatial.tiles.length, 1, "video tile must NOT be absorbed into static manifest");
-  assert.deepEqual(spatial.tileIdsToDelete, ["tImg"]);
-});
-
-test("bakeSceneToBoundless rejects direct API re-baking of an already-baked scene", async () => {
-  installBaseGlobals();
-  const { bakeSceneToBoundless } = await import("../scripts/scene-baker.mjs");
-
-  const bakedScene = {
-    id: "scBaked",
-    name: "Baked Map",
-    flags: { boundless: { enabled: true, manifestUrl: "worlds/w/boundless/m.json" } },
-    levels: [{ id: "lvl1", background: { src: null }, foreground: null, flags: { boundless: { enabled: true, manifestUrl: "worlds/w/boundless/m.json" } } }]
-  };
-  await assert.rejects(
-    bakeSceneToBoundless({}, bakedScene, { createCopy: false }),
-    /already baked/i
-  );
-});
-
 test("TokenStreamer.onCombatChanged queues unmounted combatants using _queuedIds and { doc, distSq } format", async () => {
   installBaseGlobals();
   const { TokenStreamer } = await import("../scripts/token-streamer.mjs");
@@ -1989,25 +1832,6 @@ test("ChunkedFogManager discards stale user-flag fog via fogResetId and rejects 
     [0, 0, 50000, 0, 50000, 50000]
   ]);
   assert.equal(filtered.length, 1, "oversized spoofed fogReveal polygon must be dropped");
-});
-
-test("scene-baker handles elongated aspect ratio, maxDim < tilePx stitch scaling, and literal % in getDirAndFilename", async () => {
-  const { computePyramidPlan, computeStitchPyramidPlan, getDirAndFilename } = await import("../scripts/scene-baker.mjs");
-
-  // 8000x2000 bounds with 4000x4000 fill image -> vertical density needs z=4 (not z=2)
-  const plan = computePyramidPlan(8000, 2000, 4000, 4000, 1024);
-  assert.equal(plan.maxZoomZ, 4, "elongated bounds with high vertical source resolution must preserve vertical zoom detail");
-
-  // Stitch when maxDim < tilePx must scale down instead of cropping 75%
-  const stitch = computeStitchPyramidPlan({ maxZoomZ: 0, worldPx: 4000, tilePx: 1024, bounds: { x: 0, y: 0, w: 4000, h: 4000 }, maxDim: 512 });
-  assert.equal(stitch.outW, 512);
-  assert.equal(stitch.outH, 512);
-  assert.ok(Math.abs(stitch.tileWorld * stitch.scaleZ - 512) < 0.01, "stitched tile width must fit maxDim when maxDim < tilePx");
-
-  // Literal % in one path segment must not prevent decoding %20 in other segments
-  const parsed = getDirAndFilename("worlds/my%20world/100%_map/pyramid_manifest.json", "fallback");
-  assert.equal(parsed.dir, "worlds/my world/100%_map");
-  assert.equal(parsed.filename, "pyramid_manifest.json");
 });
 
 test("Boundless.mount does not set _mounting on standard scenes, and TokenImpostorLayer destroys VBO buffers", async () => {
@@ -2969,38 +2793,6 @@ test("isWorkerDecodableUrl rejects svg with raster query/hash and hasPlayerOwner
   assert.equal(hasPlayerOwnerLazy(revokedDoc), false, "explicit delta NONE must revoke baseActor player ownership");
 });
 
-test("mergeEditsIntoLevelSpec preserves multi-level gid on lights/tiles and subdivides long edited walls", async () => {
-  installBaseGlobals();
-  const { mergeEditsIntoLevelSpec } = await import("../scripts/scene-baker.mjs");
-  const spec = {
-    worldPx: 4000,
-    simGrid: 4,
-    simSectorPx: 1000,
-    tiles: [{ src: "floor.webp", x: 0, y: 0, w: 100, h: 100, elevation: 0, gid: "tileShared1" }],
-    sectors: {
-      "0_0": {
-        w: [[0, 0, 500, 0, 20, 20, 20, 20, 0]],
-        d: [],
-        l: [[100, 100, 40, 20, "#ffaa00", 0.5, "torch", 6, { gid: "lightShared1" }]],
-        t: [0],
-        o: [],
-        s: []
-      }
-    }
-  };
-  const out = mergeEditsIntoLevelSpec(spec, {
-    levelId: "lvl1",
-    wallEdits: { "0_0:w:0": { c: [0, 0, 2500, 0], move: 20, sight: 20, light: 20, sound: 20, dir: 0, door: 0, ds: 0 } },
-    lightEdits: { "0_0:l:0": { x: 150, y: 150, dim: 60, bright: 30, color: "#ffffff", alpha: 0.5 } },
-    tileEdits: { "t:0": { src: "floor.webp", x: 10, y: 10, w: 100, h: 100, elevation: 0 } }
-  });
-  assert.equal(out.spec.tiles[0].gid, "tileShared1", "tile gid must survive tileEdits merge");
-  const allLights = Object.values(out.spec.sectors).flatMap(s => s.l || []);
-  assert.equal(allLights[0]?.[8]?.gid, "lightShared1", "light gid must survive lightEdits merge");
-  const allWalls = Object.values(out.spec.sectors).flatMap(s => s.w || []);
-  assert.equal(allWalls.length, 3, "2500px wall in 1000px sectors must subdivide into 3 segments");
-});
-
 test("ChunkStreamer reserves viewport slots even when dispersed tokens exceed MAX_LOADED_CHUNKS", async () => {
   installBaseGlobals();
   const { ChunkStreamer } = await import("../scripts/chunk-streamer.mjs");
@@ -3123,40 +2915,6 @@ test("MegaLightBatch resolves multi-level sharedLightAlias and suppresses other-
   assert.equal(lb._computeEffectiveWeight(sameLvlIndoor), 1, "same-level indoor light uses shader bakedRoofMask");
   assert.equal(lb._computeEffectiveWeight(otherLvlIndoor), 0, "other-level indoor light must be suppressed when bakedRoofMask belongs to lvl1");
   assert.equal(lb._computeEffectiveWeight(otherLvlOutdoor), 1, "other-level outdoor light remains visible");
-});
-
-test("getUnbakedSceneLevels detects partially baked multi-level scenes and extractNativeDocsFromLevelSpec exposes gids", async () => {
-  installBaseGlobals();
-  const { getUnbakedSceneLevels, extractNativeDocsFromLevelSpec } = await import("../scripts/scene-baker.mjs");
-
-  const scene = {
-    width: 8000,
-    height: 8000,
-    flags: { boundless: { enabled: true } },
-    levels: [
-      { id: "l1", flags: { boundless: { enabled: true } } },
-      { id: "l2", flags: { boundless: { enabled: false } } }
-    ]
-  };
-  const unbaked = getUnbakedSceneLevels(scene);
-  assert.deepEqual(unbaked.map(l => l.id), ["l2"]);
-
-  const allBaked = {
-    ...scene,
-    levels: [{ id: "l1", flags: { boundless: { enabled: true } } }]
-  };
-  assert.deepEqual(getUnbakedSceneLevels(allBaked), []);
-
-  const extracted = extractNativeDocsFromLevelSpec({
-    tiles: [{ src: "roof.webp", x: 100, y: 200, w: 300, h: 300, elevation: 10, gid: "tg_1" }],
-    sectors: {
-      "0_0": {
-        l: [[50, 60, 40, 20, "#ffaa00", 0.5, "torch", 6, { gid: "lg_1" }]]
-      }
-    }
-  }, { levelId: "l1", baseElevation: 0 });
-  assert.deepEqual(extracted.tileGids, ["tg_1"]);
-  assert.deepEqual(extracted.lightGids, ["lg_1"]);
 });
 
 test("LRUTextureManager._loadFallback uses transient backoff instead of permanent missingSrcs on load failures", async () => {
@@ -3438,49 +3196,6 @@ test("overlayMethods.isTokenUnderBakedRoof preserves negative underground elevat
   };
   ctrl.isTokenUnderBakedRoof(tok);
   assert.equal(observedElev, -10, "null _ssVisualElevation must fall back to tok.document.elevation (-10), not Number(null) === 0");
-});
-
-test("scene-baker getSceneManifestInfo avoids demo URL with per-level manifests, preserves wall/sound gids, and subdivides nativeSpatial long walls", async () => {
-  installBaseGlobals();
-  const { getSceneManifestInfo, extractNativeDocsFromLevelSpec, mergeEditsIntoLevelSpec } = await import("../scripts/scene-baker.mjs");
-
-  const kartografScene = {
-    flags: { boundless: { enabled: true } },
-    levels: [{ id: "lvl1", flags: { boundless: { enabled: true, manifestUrl: "worlds/w/lvl1.json" } } }]
-  };
-  assert.equal(getSceneManifestInfo(kartografScene).sceneManifestUrl, "", "per-level manifest scenes must not fall back to demo pyramid_manifest.json");
-
-  const extracted = extractNativeDocsFromLevelSpec({
-    sectors: {
-      "0_0": {
-        w: [[0, 0, 100, 0, 20, 20, 20, 20, 0, { gid: "wallGid1" }]],
-        d: [[100, 0, 200, 0, 1, 0, { gid: "doorGid1" }]],
-        s: [[50, 50, 20, "sfx/wind.ogg", 0.5, true, true, 0, 1, 5, { gid: "sndGid1" }]],
-        l: []
-      }
-    },
-    tiles: []
-  }, { levelId: "lvl1", targetLevelId: "lvl1" });
-  assert.deepEqual(extracted.wallGids, ["wallGid1", "doorGid1"]);
-  assert.deepEqual(extracted.soundGids, ["sndGid1"]);
-
-  // Long native wall absorbed into smaller simSectorPx must be subdivided
-  const merged = mergeEditsIntoLevelSpec({
-    worldPx: 4000,
-    simGrid: 4,
-    simSectorPx: 1000,
-    sectors: {},
-    tiles: []
-  }, {
-    levelId: "lvl1",
-    nativeSpatial: {
-      sectors: {
-        "0_0": { w: [[0, 100, 2500, 100, 20, 20, 20, 20, 0, { gid: "longW" }]] }
-      },
-      tiles: []
-    }
-  });
-  assert.equal(merged.counts.walls, 3, "2500px native wall in 1000px sectors must be subdivided into 3 segments");
 });
 
 test("regression fixes: per-scene _suppressAutoMountCounts", async () => {
